@@ -1938,11 +1938,14 @@ public:
     for (size_t i = 0; i < tensors.size(); ++i) {
       auto inputType = cast<RankedTensorType>(tensors[i].getType());
       if (inputType.getElementType() != outElemType) {
-        tensors[i] = torch_to_linalg::convertTensorToElementType(
+        FailureOr<Value> converted = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, tensors[i], outElemType,
             /*srcOriginalDtype=*/
             cast<BaseTensorType>(tensorsTorchType[i].getType()).getDtype(),
             /*dstOriginalDtype=*/outDtype);
+        if (failed(converted))
+          return failure();
+        tensors[i] = *converted;
       }
     }
 
