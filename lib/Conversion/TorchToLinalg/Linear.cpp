@@ -279,8 +279,6 @@ public:
           rewriter, loc, lhs, rhs, zeroFill, lhsTorchType.getDtype(),
           rhsTorchType.getDtype());
     }
-    if (auto matmulOp = matmul.getDefiningOp())
-      forwardUserDiscardableAttrs(op, matmulOp);
 
     if (accumulatorDType != resultType.getElementType()) {
       matmul = torch_to_linalg::convertTensorToElementType(
