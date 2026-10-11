@@ -102,10 +102,11 @@ Value removeSizeInformation(OpBuilder &b, Location loc, Value tensor);
 // `convertScalarToDtype`. Fails if the per-element conversion is not
 // supported (e.g. converting to a byte or char destination without an
 // original Torch dtype for range-checking).
-FailureOr<Value> convertTensorToElementType(
-    OpBuilder &b, Location loc, Value tensor, Type elementType,
-    std::optional<Type> srcOriginalDtype = std::nullopt,
-    std::optional<Type> dstOriginalDtype = std::nullopt);
+FailureOr<Value>
+convertTensorToElementType(OpBuilder &b, Location loc, Value tensor,
+                           Type elementType,
+                           std::optional<Type> srcOriginalDtype = std::nullopt,
+                           std::optional<Type> dstOriginalDtype = std::nullopt);
 
 // Convert a scalar type to the corresponding builtin type in the
 // linalg-on-tensors backend.
