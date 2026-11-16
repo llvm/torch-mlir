@@ -587,14 +587,13 @@ public:
                               int64_t groups) const {
     auto inputTy = cast<RankedTensorType>(input.getType());
     auto weightTy = cast<RankedTensorType>(weight.getType());
-    auto weightShape = weightTy.getShape();
+    ArrayRef<int64_t> weightShape = weightTy.getShape();
 
-    auto nDims = inputTy.getRank();
-    auto weightDims = weightTy.getRank();
-    auto kernelDims = weightDims - 2;
+    int64_t nDims = inputTy.getRank();
+    int64_t weightDims = weightTy.getRank();
+    int64_t kernelDims = weightDims - 2;
 
-    auto nSpatialDims = nDims - 2;
-    auto convOutTy = outType;
+    int64_t nSpatialDims = nDims - 2;
 
     // Transpose weight
     SmallVector<int64_t> perm(nDims);
@@ -602,7 +601,7 @@ public:
     // 1d: kernelDims = 1, [0, 1, 2] => [2, 1, 0]
     // 2d: kernelDims = 2, [0, 1, 2, 3] => [2, 3, 1, 0]
     // 3d: kernelDims = 3, [0, 1, 2, 3, 4] => [2, 3, 4, 1, 0]
-    for (int i = 0; i < weightDims; i++) {
+    for (int i = 0; i < weightDims; ++i) {
       if (i < kernelDims)
         perm[i] = 2 + i;
       else
@@ -619,26 +618,21 @@ public:
 
     // Prepare for transposed convolution
     SmallVector<int64_t> stablehloStrideVec(nSpatialDims, 1);
-    auto stablehloStride = rewriter.getDenseI64ArrayAttr(stablehloStrideVec);
+    DenseI64ArrayAttr stablehloStride =
+        rewriter.getDenseI64ArrayAttr(stablehloStrideVec);
     SmallVector<int64_t> stablehloPaddingVec(nSpatialDims * 2, 0);
     for (int i = 0; i < nSpatialDims; ++i) {
       int64_t padInt = dilation[i] * (weightShape[i + 2] - 1) - padding[i];
       stablehloPaddingVec[i * 2] = padInt;
-      stablehloPaddingVec[i * 2 + 1] =
-          padInt + outputPadding[outputPadding.size() - i - 1];
+      stablehloPaddingVec[i * 2 + 1] = padInt + outputPadding[i];
     }
     DenseIntElementsAttr stablehloPadding = DenseIntElementsAttr::get(
         RankedTensorType::get({nSpatialDims, 2}, rewriter.getI64Type()),
         stablehloPaddingVec);
-    SmallVector<int64_t> stablehloLhsDilationVec(nSpatialDims);
-    std::copy(stride.begin(), stride.end(), stablehloLhsDilationVec.begin());
-    auto stablehloLhsDilation =
-        rewriter.getDenseI64ArrayAttr(stablehloLhsDilationVec);
-    SmallVector<int64_t> stablehloRhsDilationVec(nSpatialDims);
-    std::copy(dilation.begin(), dilation.end(),
-              stablehloRhsDilationVec.begin());
-    auto stablehloRhsDilation =
-        rewriter.getDenseI64ArrayAttr(stablehloRhsDilationVec);
+    DenseI64ArrayAttr stablehloLhsDilation =
+        rewriter.getDenseI64ArrayAttr(stride);
+    DenseI64ArrayAttr stablehloRhsDilation =
+        rewriter.getDenseI64ArrayAttr(dilation);
 
     DenseBoolArrayAttr windowReversal;
     ArrayAttr precisionConfig;
@@ -662,13 +656,12 @@ public:
             /*outputSpatialDimensions=*/spatialDims);
 
     Value weightInput = reverseOp.getResult();
-    if (groups != 1) {
+    if (groups != 1)
       weightInput = reshapeConvWeight(rewriter, op, reverseOp, groups);
-    }
 
     // Create transposed convolution
     auto transposedConvOp = stablehlo::ConvolutionOp::create(
-        rewriter, op->getLoc(), convOutTy, input, weightInput, stablehloStride,
+        rewriter, op->getLoc(), outType, input, weightInput, stablehloStride,
         stablehloPadding, stablehloLhsDilation, stablehloRhsDilation,
         windowReversal, dimensionNumbers, static_cast<uint64_t>(groups), 1,
         precisionConfig);
