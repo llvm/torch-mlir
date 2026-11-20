@@ -77,11 +77,12 @@ static FailureOr<int64_t> matchQParam(OpBinder binder,
   return length;
 }
 
-/// Matches an 8-bit MatMulIntegerToFloat input with its scale and optional
-/// zero point.
+/// Matches an 8-bit MatMulIntegerToFloat input with its scale of `scaleDtype`
+/// and optional zero point.
 static FailureOr<QuantizedTensorInfo>
 matchQuantizedTensor(OpBinder binder, ConversionPatternRewriter &rewriter,
-                     Value input, Value scale, Value zeroPoint) {
+                     Value input, Value scale, Value zeroPoint,
+                     Type scaleDtype) {
   auto inputType = cast<Torch::ValueTensorType>(input.getType());
   if (inputType.getSizes().empty() || !inputType.hasDtype() ||
       !(inputType.getDtype().isSignedInteger(8) ||
@@ -91,7 +92,7 @@ matchQuantizedTensor(OpBinder binder, ConversionPatternRewriter &rewriter,
 
   int64_t columns = inputType.getSizes().back();
   FailureOr<int64_t> scaleLength =
-      matchQParam(binder, rewriter, scale, rewriter.getF32Type(), columns);
+      matchQParam(binder, rewriter, scale, scaleDtype, columns);
   if (failed(scaleLength))
     return failure();
   int64_t zeroPointLength = 1;
@@ -148,20 +149,23 @@ matchMatMulIntegerToFloat(OpBinder binder,
       return rewriter.notifyMatchFailure(
           binder.op, "expected tensor or None optional inputs");
   }
-  if (!resultType.hasDtype() || !resultType.getDtype().isF32())
-    return rewriter.notifyMatchFailure(binder.op, "expected float32 result");
-  FailureOr<QuantizedTensorInfo> aInfo =
-      matchQuantizedTensor(binder, rewriter, a, aScale, aZeroPoint);
-  FailureOr<QuantizedTensorInfo> bInfo =
-      matchQuantizedTensor(binder, rewriter, b, bScale, bZeroPoint);
+  // The scales, the bias and the result share one float dtype.
+  if (!isa_and_present<Float32Type, Float16Type>(resultType.getOptionalDtype()))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "expected float32 or float16 result");
+  Type resultDtype = resultType.getDtype();
+  FailureOr<QuantizedTensorInfo> aInfo = matchQuantizedTensor(
+      binder, rewriter, a, aScale, aZeroPoint, resultDtype);
+  FailureOr<QuantizedTensorInfo> bInfo = matchQuantizedTensor(
+      binder, rewriter, b, bScale, bZeroPoint, resultDtype);
   if (failed(aInfo) || failed(bInfo))
     return failure();
   if (bias) {
     auto biasType = cast<Torch::ValueTensorType>(bias.getType());
-    if (!biasType.hasDtype() || !biasType.getDtype().isF32() ||
+    if (!biasType.hasDtype() || biasType.getDtype() != resultDtype ||
         biasType.getSizes().size() != 1)
-      return rewriter.notifyMatchFailure(binder.op,
-                                         "expected rank-1 float32 bias");
+      return rewriter.notifyMatchFailure(
+          binder.op, "expected rank-1 bias of the result dtype");
     int64_t biasLength = biasType.getSizes()[0];
     if (biasLength != Torch::kUnknownSize &&
         bInfo->columns != Torch::kUnknownSize && biasLength != bInfo->columns)
@@ -794,14 +798,29 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
                                              "failed to dequantize B");
         // A_f = DQ(A); B_f = DQ(B); Y = matmul(A_f, B_f) [+ bias].
         // The inputs are already quantized and the result is float, so there
-        // is no output quantization boundary to create.
-        Value result = Torch::AtenMatmulOp::create(
-            rewriter, loc, info->resultType, *aFloat, *bFloat);
-        if (info->bias) {
-          Value one = Torch::ConstantIntOp::create(rewriter, loc, 1);
-          result = Torch::AtenAddTensorOp::create(
-              rewriter, loc, info->resultType, result, info->bias, one);
+        // is no output quantization boundary to create. The matmul accumulates
+        // over K, so an f16 result is computed in f32 and rounded once at the
+        // end.
+        Torch::ValueTensorType resultType = info->resultType;
+        Value bias = info->bias;
+        Type computeType = resultType;
+        if (isa<Float16Type>(resultType.getDtype())) {
+          Type f32Type = rewriter.getF32Type();
+          if (bias)
+            bias = Torch::convertTensorToDtype(rewriter, loc, bias, f32Type);
+          computeType = resultType.getWithSizesAndDtype(
+              resultType.getOptionalSizes(), f32Type);
         }
+        Value result = Torch::AtenMatmulOp::create(rewriter, loc, computeType,
+                                                   *aFloat, *bFloat);
+        if (bias) {
+          Value one = Torch::ConstantIntOp::create(rewriter, loc, 1);
+          result = Torch::AtenAddTensorOp::create(rewriter, loc, computeType,
+                                                  result, bias, one);
+        }
+        if (computeType != resultType)
+          result = Torch::convertTensorToDtype(rewriter, loc, result,
+                                               resultType.getDtype());
         rewriter.replaceOp(binder.op, result);
         return success();
       });
