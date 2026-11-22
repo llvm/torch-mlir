@@ -100,6 +100,13 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxRNN_dynamicSeq",
     "OnnxRNN_dynamicBatch",
     "OnnxRNN_dynamicAllDims",
+    # Onnx{LSTM,GRU,RNN}_{reverse,bidirectional}*: torch.prim.Loop has no
+    # torch -> tosa lowering, and the *_dynamic* variants also need
+    # torch.aten.size.int.
+    "OnnxLSTM_reverse",
+    "OnnxLSTM_reverse_dynamicSeq",
+    "OnnxLSTM_reverse_dynamicBatch",
+    "OnnxLSTM_bidirectional_dynamicSeq",
     # NonMaxSuppression: the torchvision.nms decomposition is a torch.prim.Loop,
     # and the score_threshold filter uses aten.nonzero, whose decomposition
     # needs aten.Int.Tensor for its data-dependent size. Neither has a
