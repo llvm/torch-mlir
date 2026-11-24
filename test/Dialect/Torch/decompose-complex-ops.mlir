@@ -3002,3 +3002,33 @@ func.func @pad_reflect_empty_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vt
   %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,5],f32>
   return %1 : !torch.vtensor<[3,5],f32>
 }
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_no_padding(
+// CHECK:          %[[NONE:.*]] = torch.constant.none
+// CHECK:          torch.aten.embedding_bag.padding_idx {{.*}}, %[[NONE]] :
+// CHECK-SAME:       !torch.bool, !torch.none ->
+func.func @_embedding_bag_no_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %int-1 : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[0],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_padding(
+// CHECK:          %[[PAD:.*]] = torch.constant.int 2
+// CHECK:          torch.aten.embedding_bag.padding_idx {{.*}}, %[[PAD]] :
+// CHECK-SAME:       !torch.bool, !torch.int ->
+func.func @_embedding_bag_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %int2 : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
+}
