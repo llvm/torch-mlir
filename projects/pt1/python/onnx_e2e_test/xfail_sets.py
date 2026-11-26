@@ -81,6 +81,8 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxLSTM_alpha_order",
     "OnnxLSTM_bidirectional_reverse_alpha",
     "OnnxRNN_thresholdedrelu_at_alpha",
+    # Loop lowers to torch.prim.Loop, which has no torch -> tosa lowering.
+    "OnnxLoop_constTrueInitComputedCond",
     # OnnxSTFT_onesided_basic: STFT has no torch -> tosa lowering.
     "OnnxSTFT_onesided_basic",
     # OnnxRotaryEmbedding_*: RotaryEmbedding has no torch -> tosa lowering.
