@@ -828,6 +828,33 @@ def ElementwiseEqFloatTensorModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class ElementwiseEqBoolTensorModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.bool, True),
+            ([-1], torch.bool, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.eq(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseEqBoolTensorModule())
+def ElementwiseEqBoolTensorModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([[False, False, True, True], [True, True, False, False]]),
+        torch.tensor([False, True, False, True]),
+    )
+
+
+# ==============================================================================
+
+
 class ElementwiseEqIntTensorModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -921,6 +948,33 @@ def ElementwiseNeFloatTensorModule_basic(module, tu: TestUtils):
     module.forward(
         torch.tensor([[1.0, 2.2, 6.0], [6.0, 2.0, 3.1]]).to(torch.float32),
         torch.tensor([[1.0, 2.4, 6.0], [torch.nan, 2.0, 6.0]]).to(torch.float32),
+    )
+
+
+# ==============================================================================
+
+
+class ElementwiseNeBoolTensorModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.bool, True),
+            ([-1], torch.bool, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ne(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseNeBoolTensorModule())
+def ElementwiseNeBoolTensorModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([[False, False, True, True], [True, True, False, False]]),
+        torch.tensor([False, True, False, True]),
     )
 
 
