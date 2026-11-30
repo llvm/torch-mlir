@@ -7,11 +7,12 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "mlir/Dialect/Traits.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "torch-mlir/Conversion/TorchOnnxToTorch/Patterns.h"
 #include "torch-mlir/Conversion/TorchOnnxToTorch/Utils.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
-#include <numeric>
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -592,6 +593,45 @@ static Value createNBitsActivation(ConversionPatternRewriter &rewriter,
                                                dequantized, minusTwo, minusOne);
 }
 
+/// Returns `x * invStdVar * scale` and `invStdVar`, where
+/// `invStdVar = rsqrt(mean(x^2) + epsilon)` reduces the dimensions of `x` from
+/// the non-negative `axis` on and keeps them with size 1. Both results have the
+/// dtype of `x`. `aten.rms_norm` does not return `invStdVar`, so the norm is
+/// built from it instead of computing it twice. `epsilon` is a float constant.
+static std::pair<Value, Value>
+createRMSNormWithInvStdVar(ConversionPatternRewriter &rewriter, Location loc,
+                           Value x, Value scale, int64_t axis, Value epsilon) {
+  auto xType = cast<Torch::ValueTensorType>(x.getType());
+  ArrayRef<int64_t> sizes = xType.getSizes();
+  int64_t rank = sizes.size();
+  // Squares with a multiplication, because TOSA leaves pow undefined for a
+  // negative base.
+  Value squared = Torch::AtenMulTensorOp::create(rewriter, loc, xType, x, x);
+  Value dimList = Torch::toIntListConstruct(
+      rewriter, loc, llvm::to_vector(llvm::seq<int64_t>(axis - rank, 0)));
+  Value keepDim = Torch::ConstantBoolOp::create(rewriter, loc, true);
+  Value none = Torch::ConstantNoneOp::create(rewriter, loc);
+  SmallVector<int64_t> reducedSizes(sizes);
+  llvm::fill(llvm::drop_begin(reducedSizes, axis), 1);
+  auto reducedType = Torch::ValueTensorType::get(
+      rewriter.getContext(), reducedSizes, xType.getOptionalDtype());
+  Value meanSquare = Torch::AtenMeanDimOp::create(
+      rewriter, loc, reducedType, squared, dimList, keepDim, /*dtype=*/none);
+  Value one = Torch::ConstantIntOp::create(rewriter, loc, 1);
+  Value meanSquarePlusEpsilon = Torch::AtenAddScalarOp::create(
+      rewriter, loc, reducedType, meanSquare, epsilon, one);
+  Value invStdVar = Torch::AtenRsqrtOp::create(rewriter, loc, reducedType,
+                                               meanSquarePlusEpsilon);
+  Value normalized =
+      Torch::AtenMulTensorOp::create(rewriter, loc, xType, x, invStdVar);
+  if (cast<Torch::ValueTensorType>(scale.getType()).getOptionalDtype() !=
+      xType.getOptionalDtype())
+    scale = Torch::convertTensorToDtype(rewriter, loc, scale, xType.getDtype());
+  Value output =
+      Torch::AtenMulTensorOp::create(rewriter, loc, xType, normalized, scale);
+  return {output, invStdVar};
+}
+
 void mlir::torch::onnx_c::populateComMicrosoftDomain(
     OnnxCustomOpConversionPattern &patterns) {
   patterns.onOp(
@@ -827,85 +867,132 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
   patterns.onOp(
       "SimplifiedLayerNormalization", 1,
       [](OpBinder binder, ConversionPatternRewriter &rewriter) {
-        Location loc = binder.getLoc();
-
         Value input, scale;
+        Torch::ValueTensorType outputType;
         float epsilon;
         int64_t axis, stashType;
-        SmallVector<Type> resultTypes;
         if (binder.tensorOperandAtIndex(input, 0) ||
             binder.tensorOperandAtIndex(scale, 1) ||
+            binder.tensorResultTypeAtIndex(outputType, 0) ||
             binder.f32FloatAttr(epsilon, "epsilon", 1e-5f) ||
             binder.s64IntegerAttr(axis, "axis", -1) ||
-            binder.s64IntegerAttr(stashType, "stash_type", 1) ||
-            binder.tensorResultTypes(resultTypes))
-          return rewriter.notifyMatchFailure(binder.op,
-                                             "Failed to bind inputs/attrs");
-
-        if (resultTypes.size() != 1)
-          return rewriter.notifyMatchFailure(binder.op,
-                                             "unsupported number of results");
-
-        // Convert stash_type to torch dtype
-        std::optional<int64_t> stashTypeIntTorch =
-            onnxDtypeIntToTorchDtypeInt(stashType);
-        if (!stashTypeIntTorch.has_value())
+            binder.s64IntegerAttr(stashType, "stash_type", 1))
           return rewriter.notifyMatchFailure(
-              binder.op, "unimplemented support for the given stash_type");
+              binder.op, "failed to bind inputs, attributes or the output");
+
+        // An unused inv_std_var output is a !torch.none result.
+        unsigned numResults = binder.op->getNumResults();
+        if (numResults > 2)
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "expected at most two results");
+        bool hasInvStdVar =
+            numResults == 2 &&
+            !isa<Torch::NoneType>(binder.op->getResult(1).getType());
+        Torch::ValueTensorType invStdVarType;
+        if (hasInvStdVar && binder.tensorResultTypeAtIndex(invStdVarType, 1))
+          return rewriter.notifyMatchFailure(
+              binder.op,
+              "expected inv_std_var to be a tensor with sizes or none");
+        if (!outputType.hasDtype() ||
+            (hasInvStdVar && !invStdVarType.hasDtype()))
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "expected results with a dtype");
+
+        std::optional<int64_t> stashTorchDtype =
+            onnxDtypeIntToTorchDtypeInt(stashType);
+        if (!stashTorchDtype)
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "unsupported stash_type");
         FailureOr<Type> stashDtype = Torch::getTypeForScalarType(
             binder.op->getContext(),
-            (torch_upstream::ScalarType)stashTypeIntTorch.value());
+            static_cast<torch_upstream::ScalarType>(*stashTorchDtype));
         if (failed(stashDtype))
-          return failure();
-
-        // Get input type to determine shapes and dtype
-        Torch::ValueTensorType inputType =
-            cast<Torch::ValueTensorType>(input.getType());
-        if (!inputType.hasDtype() || !inputType.hasSizes())
-          return rewriter.notifyMatchFailure(
-              binder.op, "input should have dtype and sizes");
-
-        // Get tensor rank to normalize axis
-        std::optional<unsigned> maybeRank = Torch::getTensorRank(input);
-        if (!maybeRank || *maybeRank == 0)
           return rewriter.notifyMatchFailure(binder.op,
-                                             "unranked or scalar input tensor");
-        unsigned inputRank = *maybeRank;
+                                             "unsupported stash_type");
 
-        // Upcast input to stash_type for numerical stability
-        Type origDtype = inputType.getOptionalDtype();
-        if (*stashDtype != origDtype)
+        auto inputType = cast<Torch::ValueTensorType>(input.getType());
+        if (!inputType.hasDtype())
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "expected an input with a dtype");
+        ArrayRef<int64_t> inputSizes = inputType.getSizes();
+        int64_t inputRank = inputSizes.size();
+        axis = Torch::toPositiveDim(axis, inputRank);
+        if (!Torch::isValidDim(axis, inputRank))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected axis within the input rank");
+
+        // ORT requires a scale that broadcasts to the input.
+        auto scaleType = cast<Torch::ValueTensorType>(scale.getType());
+        SmallVector<int64_t> llvmInputSizes =
+            Torch::makeShapeLLVMCompatible(inputSizes);
+        SmallVector<int64_t> broadcastSizes;
+        if (!OpTrait::util::getBroadcastedShape(
+                llvmInputSizes,
+                Torch::makeShapeLLVMCompatible(scaleType.getSizes()),
+                broadcastSizes) ||
+            failed(verifyCompatibleShape(broadcastSizes, llvmInputSizes)))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected a scale that broadcasts to the input");
+
+        // Declared result shapes may be less static than the computed ones,
+        // but must not contradict them.
+        SmallVector<int64_t> reducedSizes(inputSizes);
+        llvm::fill(llvm::drop_begin(reducedSizes, axis), 1);
+        if (failed(verifyCompatibleShape(
+                Torch::makeShapeLLVMCompatible(outputType.getSizes()),
+                llvmInputSizes)) ||
+            (hasInvStdVar &&
+             failed(verifyCompatibleShape(
+                 Torch::makeShapeLLVMCompatible(invStdVarType.getSizes()),
+                 Torch::makeShapeLLVMCompatible(reducedSizes)))))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected result shapes compatible with the input");
+
+        // Upcasts to stash_type for numerical stability.
+        Location loc = binder.getLoc();
+        if (inputType.getDtype() != *stashDtype)
           input =
               Torch::convertTensorToDtype(rewriter, loc, input, *stashDtype);
 
-        // Build normalized_shape: [inputShape[axis], ..., inputShape[-1]]
-        axis = Torch::toPositiveDim(axis, inputRank);
-        auto castInput = cast<Torch::ValueTensorType>(input.getType());
-        ArrayRef<int64_t> inputShape = castInput.getSizes();
-        SmallVector<Value> normalizedShapeValues;
-        for (int64_t n = axis; n < static_cast<int64_t>(inputRank); n++) {
-          normalizedShapeValues.push_back(Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(inputShape[n])));
-        }
-        Value normalizedShape = Torch::PrimListConstructOp::create(
-            rewriter, loc,
-            Torch::ListType::get(Torch::IntType::get(binder.op->getContext())),
-            normalizedShapeValues);
-
         Value cstEpsilon = Torch::ConstantFloatOp::create(
             rewriter, loc, rewriter.getF64FloatAttr(epsilon));
-
-        // Emit aten.rms_norm (in stash dtype if upcasted)
-        Value output =
-            Torch::AtenRmsNormOp::create(rewriter, loc, input.getType(), input,
-                                         normalizedShape, scale, cstEpsilon);
-
-        // Cast output back to original dtype if upcasted
-        if (*stashDtype != origDtype)
+        ArrayRef<int64_t> normalizedSizes = inputSizes.drop_front(axis);
+        Value output, invStdVar;
+        // The aten.rms_norm decomposition needs a scale of exactly the static
+        // normalized shape, which a dynamic or broadcast dimension breaks.
+        if (hasInvStdVar || !scaleType.areAllSizesKnown() ||
+            scaleType.getSizes() != normalizedSizes) {
+          std::tie(output, invStdVar) = createRMSNormWithInvStdVar(
+              rewriter, loc, input, scale, axis, cstEpsilon);
+        } else {
+          Value normalizedShape =
+              Torch::toIntListConstruct(rewriter, loc, normalizedSizes);
+          output = Torch::AtenRmsNormOp::create(rewriter, loc, input.getType(),
+                                                input, normalizedShape, scale,
+                                                cstEpsilon);
+        }
+        Type outputDtype = outputType.getDtype();
+        if (outputDtype != *stashDtype)
           output =
-              Torch::convertTensorToDtype(rewriter, loc, output, origDtype);
+              Torch::convertTensorToDtype(rewriter, loc, output, outputDtype);
+        if (output.getType() != outputType)
+          output = Torch::TensorStaticInfoCastOp::create(rewriter, loc,
+                                                         outputType, output);
 
-        rewriter.replaceOp(binder.op, {output});
+        SmallVector<Value> results = {output};
+        if (hasInvStdVar) {
+          Type invStdVarDtype = invStdVarType.getDtype();
+          if (invStdVarDtype != *stashDtype)
+            invStdVar = Torch::convertTensorToDtype(rewriter, loc, invStdVar,
+                                                    invStdVarDtype);
+          if (invStdVar.getType() != invStdVarType)
+            invStdVar = Torch::TensorStaticInfoCastOp::create(
+                rewriter, loc, invStdVarType, invStdVar);
+          results.push_back(invStdVar);
+        } else if (numResults == 2) {
+          results.push_back(Torch::ConstantNoneOp::create(rewriter, loc));
+        }
+        rewriter.replaceOp(binder.op, results);
         return success();
       });
   patterns.onOp(
@@ -1007,49 +1094,8 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
         Value output;
         Value invStdStash;
         if (wantInvStd) {
-          // inv_std_var = 1 / sqrt(mean(s^2, dim=-1, keepdim) + eps). This is
-          // the same quantity aten.rms_norm computes internally, so compute it
-          // once here and build the normalized output from it explicitly
-          // (output = s * inv_std_var * gamma) instead of also emitting
-          // aten.rms_norm, which would recompute it.
-          auto sStashType = cast<Torch::ValueTensorType>(sStash.getType());
-          Value cstTwo = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(2));
-          Value sSquared = Torch::AtenPowTensorScalarOp::create(
-              rewriter, loc, sStashType, sStash, cstTwo);
-          Value cstLastDim = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(-1));
-          Value dimList = Torch::PrimListConstructOp::create(
-              rewriter, loc,
-              Torch::ListType::get(
-                  Torch::IntType::get(binder.op->getContext())),
-              SmallVector<Value>{cstLastDim});
-          Value cstTrue = Torch::ConstantBoolOp::create(rewriter, loc, true);
-          Value cstNoneForMean = Torch::ConstantNoneOp::create(rewriter, loc);
-          // Reduced type: keepdim=true keeps last dim as size 1.
-          SmallVector<int64_t> reducedSizes(sStashType.getSizes());
-          reducedSizes.back() = 1;
-          auto reducedType =
-              Torch::ValueTensorType::get(binder.op->getContext(), reducedSizes,
-                                          sStashType.getOptionalDtype());
-          Value meanSq = Torch::AtenMeanDimOp::create(
-              rewriter, loc, reducedType, sSquared, dimList,
-              /*keepdim=*/cstTrue, /*dtype=*/cstNoneForMean);
-          Value meanSqEps = Torch::AtenAddScalarOp::create(
-              rewriter, loc, reducedType, meanSq, cstEpsilon, cstOne);
-          invStdStash =
-              Torch::AtenRsqrtOp::create(rewriter, loc, reducedType, meanSqEps);
-
-          // output = (s * inv_std_var) * gamma, in the stash dtype.
-          Value normed = Torch::AtenMulTensorOp::create(
-              rewriter, loc, sStashType, sStash, invStdStash);
-          Value gammaStash = gamma;
-          auto gammaType = cast<Torch::ValueTensorType>(gamma.getType());
-          if (gammaType.getOptionalDtype() != *stashDtype)
-            gammaStash =
-                Torch::convertTensorToDtype(rewriter, loc, gamma, *stashDtype);
-          output = Torch::AtenMulTensorOp::create(rewriter, loc, sStashType,
-                                                  normed, gammaStash);
+          std::tie(output, invStdStash) = createRMSNormWithInvStdVar(
+              rewriter, loc, sStash, gamma, inputRank - 1, cstEpsilon);
         } else {
           // Build normalized_shape for last dimension: [inputShape[-1]]
           auto castInput = cast<Torch::ValueTensorType>(input.getType());
@@ -1178,7 +1224,8 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
         SmallVector<Value> operands;
         SmallVector<Type> resultTypes;
         int64_t doRotary, kvNumHeads, localWindowSize, numHeads,
-            rotaryInterleaved, smoothSoftmax;
+            rotaryInterleaved, smoothSoftmax, causal;
+        std::string kQuantType, vQuantType;
         float scale, softcap;
         if (binder.tensorOperandsList(operands))
           return rewriter.notifyMatchFailure(binder.op,
@@ -1199,32 +1246,90 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
             binder.s64IntegerAttr(rotaryInterleaved, "rotary_interleaved") ||
             binder.f32FloatAttr(scale, "scale") ||
             binder.s64IntegerAttr(smoothSoftmax, "smooth_softmax") ||
-            binder.f32FloatAttr(softcap, "softcap"))
+            binder.f32FloatAttr(softcap, "softcap") ||
+            binder.s64IntegerAttr(causal, "causal", 1) ||
+            binder.customOpNameStringAttr(kQuantType, "k_quant_type", "NONE") ||
+            binder.customOpNameStringAttr(vQuantType, "v_quant_type", "NONE"))
           return rewriter.notifyMatchFailure(binder.op,
                                              "op attributes bind failure");
+
+        // The lowering always builds a causal mask over a floating-point KV
+        // cache, which is what onnxruntime does with its default attributes.
+        if (causal != 1)
+          return rewriter.notifyMatchFailure(
+              binder.op, "Unimplemented: only causal attention (causal = 1) "
+                         "is supported");
+        if (kQuantType != "NONE" || vQuantType != "NONE")
+          return rewriter.notifyMatchFailure(
+              binder.op, "Unimplemented: quantized KV cache (k_quant_type / "
+                         "v_quant_type) is not supported");
 
         // This lowering supports two input formats:
         // 1. Separate Q, K, V inputs (9 operands with rotary, 7 without):
         //    query, key, value, past_key, past_value, seqlens_k, total_seq_len,
         //    [cos_cache, sin_cache]
-        // 2. Packed QKV input (7 operands with rotary, 5 without):
-        //    packed_qkv, past_key, past_value, seqlens_k, total_seq_len,
-        //    [cos_cache, sin_cache]
+        // 2. Packed QKV input using the ONNX positional layout, where key
+        //    and value are omitted (imported as torch.constant.none):
+        //    packed_qkv, none, none, past_key, past_value, seqlens_k,
+        //    total_seq_len, [cos_cache, sin_cache]
+        //    This matches onnxruntime, which detects packed QKV by checking
+        //    whether the key input is absent.
+        // Operands beyond the expected count (e.g. position_ids,
+        // attention_bias, head_sink in newer onnxruntime versions, or empty
+        // trailing inputs from exporters) are accepted only when they are
+        // absent (torch.constant.none). Non-empty extra inputs are not
+        // supported by this lowering and make the match fail.
+        auto isNone = [](Value v) { return isa<Torch::NoneType>(v.getType()); };
         int numOperands = operands.size();
-        if (doRotary && numOperands != 7 && numOperands != 9) {
+        int expectedNumOperands = doRotary ? 9 : 7;
+        if (numOperands < expectedNumOperands)
+          return rewriter.notifyMatchFailure(
+              binder.op, "Expected at least " +
+                             std::to_string(expectedNumOperands) +
+                             " operands (query, key, value, past_key, "
+                             "past_value, seqlens_k, total_sequence_length" +
+                             (doRotary ? ", cos_cache, sin_cache)" : ")"));
+        for (int idx = expectedNumOperands; idx < numOperands; ++idx)
+          if (!isNone(operands[idx]))
+            return rewriter.notifyMatchFailure(
+                binder.op, "Unsupported non-empty optional input at operand "
+                           "index " +
+                               std::to_string(idx));
+        // Fixed ONNX input positions, shared by both input formats.
+        constexpr int queryIdx = 0;
+        constexpr int keyIdx = 1;
+        constexpr int valueIdx = 2;
+        constexpr int pastKeyIdx = 3;
+        constexpr int pastValueIdx = 4;
+        constexpr int seqlensKIdx = 5;
+        // index 6 (total_sequence_length) is unused
+        constexpr int cosCacheIdx = 7;
+        constexpr int sinCacheIdx = 8;
+
+        bool keyIsNone = isNone(operands[keyIdx]);
+        bool valueIsNone = isNone(operands[valueIdx]);
+        if (keyIsNone != valueIsNone)
+          return rewriter.notifyMatchFailure(
+              binder.op, "Expected key and value to be both present or "
+                         "both absent");
+        bool isPackedQKV = keyIsNone;
+
+        // Bind the required inputs; this fails the match if any of them is
+        // absent.
+        Value query, key, value, pastKey, pastValue, seqlensK;
+        Value cosCache, sinCache;
+        if (binder.tensorOperandAtIndex(query, queryIdx) ||
+            binder.tensorOperandAtIndex(pastKey, pastKeyIdx) ||
+            binder.tensorOperandAtIndex(pastValue, pastValueIdx) ||
+            binder.tensorOperandAtIndex(seqlensK, seqlensKIdx))
+          return rewriter.notifyMatchFailure(
+              binder.op, "Expected query, past_key, past_value and seqlens_k "
+                         "to be present");
+        if (doRotary && (binder.tensorOperandAtIndex(cosCache, cosCacheIdx) ||
+                         binder.tensorOperandAtIndex(sinCache, sinCacheIdx)))
           return rewriter.notifyMatchFailure(
               binder.op,
-              "Expected 7 operands (packed QKV) or 9 operands (separate Q, "
-              "K, V) when do_rotary is enabled");
-        }
-        if (!doRotary && numOperands != 5 && numOperands != 7) {
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "Expected 5 operands (packed QKV) or 7 operands (separate Q, "
-              "K, V) when do_rotary is disabled");
-        }
-        bool isPackedQKV =
-            (doRotary && numOperands == 7) || (!doRotary && numOperands == 5);
+              "Expected cos_cache and sin_cache when do_rotary is enabled");
 
         if (kvNumHeads == 0)
           return rewriter.notifyMatchFailure(
@@ -1255,19 +1360,10 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
 
         Location loc = binder.getLoc();
         MLIRContext *context = binder.op->getContext();
-        Value query, key, value, pastKey, pastValue, seqlensK;
-        Value cosCache, sinCache;
 
         if (isPackedQKV) {
           // Packed QKV mode: first operand contains Q, K, V concatenated
-          Value packedQKV = operands[0];
-          pastKey = operands[1];
-          pastValue = operands[2];
-          seqlensK = operands[3];
-          if (doRotary) {
-            cosCache = operands[5];
-            sinCache = operands[6];
-          }
+          Value packedQKV = query;
 
           // Split packed QKV into separate Q, K, V tensors
           // packed_qkv shape: [batch, seq, q_hidden + k_hidden + v_hidden]
@@ -1359,16 +1455,8 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
               /*step=*/cstOne);
         } else {
           // Separate Q, K, V mode
-          query = operands[0];
-          key = operands[1];
-          value = operands[2];
-          pastKey = operands[3];
-          pastValue = operands[4];
-          seqlensK = operands[5];
-          if (doRotary) {
-            cosCache = operands[7];
-            sinCache = operands[8];
-          }
+          key = operands[keyIdx];
+          value = operands[valueIdx];
         }
 
         Torch::ValueTensorType queryType =
@@ -1572,17 +1660,29 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
               rewriter, loc, positionIdsType, positionIds, pastSeqLens,
               /*alpha=*/cstIntOne);
 
+          // GQA rotates the first 2 * cos_cache.dim(1) values of each head, so
+          // a cache narrower than head_size / 2 gives a partial rotation.
+          int64_t rotaryEmbeddingDim = 0;
+          auto cosCacheType = cast<Torch::ValueTensorType>(cosCache.getType());
+          if (cosCacheType.hasSizes() && cosCacheType.getSizes().size() == 2 &&
+              cosCacheType.getSizes()[1] != Torch::kUnknownSize)
+            rotaryEmbeddingDim = 2 * cosCacheType.getSizes()[1];
+          Value cstRotaryEmbeddingDim = Torch::ConstantIntOp::create(
+              rewriter, loc, rewriter.getI64IntegerAttr(rotaryEmbeddingDim));
+
           // Performing RotaryEmbedding over Query and Key.
           qRotary = Torch::OnnxVariantRotaryEmbeddingOp::create(
               rewriter, loc, qInput.getType(), qInput, positionIds, cosCache,
               sinCache, cstInterleaved, /*is_packed_batching=*/cstIntZero,
-              /*num_heads=*/cstIntZero, /*rotary_embedding_dim=*/cstIntZero,
+              /*num_heads=*/cstNumHeads,
+              /*rotary_embedding_dim=*/cstRotaryEmbeddingDim,
               /*scale=*/cstFloatOne);
 
           kRotary = Torch::OnnxVariantRotaryEmbeddingOp::create(
               rewriter, loc, kInput.getType(), kInput, positionIds, cosCache,
               sinCache, cstInterleaved, /*is_packed_batching=*/cstIntZero,
-              /*num_heads=*/cstIntZero, /*rotary_embedding_dim=*/cstIntZero,
+              /*num_heads=*/cstKVNumHeads,
+              /*rotary_embedding_dim=*/cstRotaryEmbeddingDim,
               /*scale=*/cstFloatOne);
         }
 
