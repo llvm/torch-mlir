@@ -27,6 +27,18 @@ using namespace mlir;
 using namespace mlir::torch;
 using namespace mlir::torch::Torch;
 
+/// Returns the iterator types of a contraction whose result is indexed by
+/// `initMap`: the dimensions missing from it are the reduction dimensions.
+static SmallVector<utils::IteratorType>
+getContractionIteratorTypes(AffineMap initMap) {
+  SmallVector<utils::IteratorType> iteratorTypes;
+  for (unsigned dim = 0, e = initMap.getNumDims(); dim < e; ++dim)
+    iteratorTypes.push_back(initMap.isFunctionOfDim(dim)
+                                ? utils::IteratorType::parallel
+                                : utils::IteratorType::reduction);
+  return iteratorTypes;
+}
+
 /// Creates the integer contraction `init += lhs * rhs` over `indexingMaps` as
 /// a linalg.generic that extends each operand to the element type of `init`
 /// according to its own torch dtype. Used where no named op fits: mixed
@@ -37,13 +49,8 @@ static Value createGenericContraction(OpBuilder &b, Location loc, Value lhs,
                                       Value rhs, Value init,
                                       ArrayRef<AffineMap> indexingMaps,
                                       Type lhsDtype, Type rhsDtype) {
-  // Dimensions missing from the result map are the reduction dimensions.
-  AffineMap initMap = indexingMaps.back();
-  SmallVector<utils::IteratorType> iteratorTypes;
-  for (unsigned dim = 0, e = initMap.getNumDims(); dim < e; ++dim)
-    iteratorTypes.push_back(initMap.isFunctionOfDim(dim)
-                                ? utils::IteratorType::parallel
-                                : utils::IteratorType::reduction);
+  SmallVector<utils::IteratorType> iteratorTypes =
+      getContractionIteratorTypes(indexingMaps.back());
   Type accType = cast<RankedTensorType>(init.getType()).getElementType();
   return linalg::GenericOp::create(
              b, loc, init.getType(), ValueRange{lhs, rhs}, init, indexingMaps,
@@ -82,6 +89,22 @@ static Value createContraction(OpBuilder &b, Location loc, Value lhs, Value rhs,
         "cast", b.getAttr<linalg::TypeFnAttr>(linalg::TypeFn::cast_unsigned)));
   return OpTy::create(b, loc, init.getType(), ValueRange{lhs, rhs}, init,
                       attributes)
+      .getResult(0);
+}
+
+/// Creates the contraction `init += lhs * rhs` as the named op `OpTy`, one of
+/// `linalg.dot`, `linalg.vecmat` and `linalg.matvec`. These always sign-extend
+/// their operands, so a contraction with an unsigned integer operand takes a
+/// linalg.generic over `indexingMaps` instead.
+template <typename OpTy>
+static Value createVectorContraction(OpBuilder &b, Location loc, Value lhs,
+                                     Value rhs, Value init,
+                                     ArrayRef<AffineMap> indexingMaps,
+                                     Type lhsDtype, Type rhsDtype) {
+  if (lhsDtype.isUnsignedInteger() || rhsDtype.isUnsignedInteger())
+    return createGenericContraction(b, loc, lhs, rhs, init, indexingMaps,
+                                    lhsDtype, rhsDtype);
+  return OpTy::create(b, loc, init.getType(), ValueRange{lhs, rhs}, init)
       .getResult(0);
 }
 
@@ -346,7 +369,8 @@ public:
     // is extended per its own dtype below.
     bool isMixedSignedness =
         isa<mlir::IntegerType>(lhsDtype) && isa<mlir::IntegerType>(rhsDtype) &&
-        lhsType.getElementType() == rhsType.getElementType();
+        lhsType.getElementType() == rhsType.getElementType() &&
+        lhsDtype.isUnsignedInteger() != rhsDtype.isUnsignedInteger();
     if (!lhsZeroPoint && lhsDtype != rhsDtype && !isMixedSignedness) {
       // Allows quantized types to mismatch
       return rewriter.notifyMatchFailure(
@@ -359,6 +383,18 @@ public:
     auto accumulatorDType =
         getDefaultAccType(rewriter, lhsType.getElementType());
     Type elementType = accumulatorDType;
+
+    // Check if the result of the matrix multiplication has more than one
+    // dynamic batch dimension.
+    ArrayRef<int64_t> resultSizes = resultType.getShape();
+    bool multipleDynamicBatchDims =
+        resultSizes.size() > 2 &&
+        llvm::count(resultSizes.drop_back(2), ShapedType::kDynamic) > 1;
+    // Such results take a generic contraction without zero point handling.
+    if (multipleDynamicBatchDims && lhsZeroPoint)
+      return rewriter.notifyMatchFailure(
+          op, "unsupported: quantized aten.matmul with multiple dynamic "
+              "batch dimensions");
 
     if (lhsZeroPoint) {
       // get each zero point ready to pass to a quantized_matmul
@@ -441,12 +477,6 @@ public:
 
     MLIRContext *context = op.getContext();
 
-    // `linalg.dot`, `linalg.vecmat` and `linalg.matvec` always sign-extend
-    // their operands, so the vector cases with an unsigned integer operand take
-    // a generic contraction instead.
-    bool hasUnsignedOperand =
-        lhsDtype.isUnsignedInteger() || rhsDtype.isUnsignedInteger();
-
     // First Case: Dot Product.
     if (lhsRank == 1 && rhsRank == 1) {
       Value lhsDim0 = getDimOp(rewriter, loc, lhs, 0);
@@ -455,20 +485,14 @@ public:
       checkDimEqualHelper(rewriter, loc, lhsDim0, rhsDim0);
 
       Value zeroTensor = createZeroInitTensor(rewriter, loc, {}, elementType);
-      Value dotProd;
-      if (hasUnsignedOperand) {
-        AffineExpr k;
-        bindDims(context, k);
-        dotProd = createGenericContraction(rewriter, loc, lhs, rhs, zeroTensor,
-                                           {AffineMap::get(1, 0, {k}, context),
-                                            AffineMap::get(1, 0, {k}, context),
-                                            AffineMap::get(1, 0, {}, context)},
-                                           lhsDtype, rhsDtype);
-      } else {
-        dotProd = linalg::DotOp::create(rewriter, loc, zeroTensor.getType(),
-                                        ValueRange{lhs, rhs}, zeroTensor)
-                      .getResult(0);
-      }
+      AffineExpr k;
+      bindDims(context, k);
+      Value dotProd = createVectorContraction<linalg::DotOp>(
+          rewriter, loc, lhs, rhs, zeroTensor,
+          {AffineMap::get(1, 0, {k}, context),
+           AffineMap::get(1, 0, {k}, context),
+           AffineMap::get(1, 0, {}, context)},
+          lhsDtype, rhsDtype);
       if (accumulatorDType != resultElementType) {
         dotProd = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, dotProd, resultElementType);
@@ -486,21 +510,14 @@ public:
 
       Value zeroTensor =
           createZeroInitTensor(rewriter, loc, ValueRange{rhsDim1}, elementType);
-      Value matmul;
-      if (hasUnsignedOperand) {
-        AffineExpr n, k;
-        bindDims(context, n, k);
-        matmul =
-            createGenericContraction(rewriter, loc, lhs, rhs, zeroTensor,
-                                     {AffineMap::get(2, 0, {k}, context),
-                                      AffineMap::get(2, 0, {k, n}, context),
-                                      AffineMap::get(2, 0, {n}, context)},
-                                     lhsDtype, rhsDtype);
-      } else {
-        matmul = linalg::VecmatOp::create(rewriter, loc, zeroTensor.getType(),
-                                          ValueRange{lhs, rhs}, zeroTensor)
-                     .getResult(0);
-      }
+      AffineExpr n, k;
+      bindDims(context, n, k);
+      Value matmul = createVectorContraction<linalg::VecmatOp>(
+          rewriter, loc, lhs, rhs, zeroTensor,
+          {AffineMap::get(2, 0, {k}, context),
+           AffineMap::get(2, 0, {k, n}, context),
+           AffineMap::get(2, 0, {n}, context)},
+          lhsDtype, rhsDtype);
       if (accumulatorDType != resultElementType) {
         matmul = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, matmul, resultElementType);
@@ -518,21 +535,14 @@ public:
 
       Value zeroTensor =
           createZeroInitTensor(rewriter, loc, ValueRange{lhsDim0}, elementType);
-      Value matmul;
-      if (hasUnsignedOperand) {
-        AffineExpr m, k;
-        bindDims(context, m, k);
-        matmul =
-            createGenericContraction(rewriter, loc, lhs, rhs, zeroTensor,
-                                     {AffineMap::get(2, 0, {m, k}, context),
-                                      AffineMap::get(2, 0, {k}, context),
-                                      AffineMap::get(2, 0, {m}, context)},
-                                     lhsDtype, rhsDtype);
-      } else {
-        matmul = linalg::MatvecOp::create(rewriter, loc, zeroTensor.getType(),
-                                          ValueRange{lhs, rhs}, zeroTensor)
-                     .getResult(0);
-      }
+      AffineExpr m, k;
+      bindDims(context, m, k);
+      Value matmul = createVectorContraction<linalg::MatvecOp>(
+          rewriter, loc, lhs, rhs, zeroTensor,
+          {AffineMap::get(2, 0, {m, k}, context),
+           AffineMap::get(2, 0, {k}, context),
+           AffineMap::get(2, 0, {m}, context)},
+          lhsDtype, rhsDtype);
       if (accumulatorDType != resultElementType) {
         matmul = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, matmul, resultElementType);
@@ -677,20 +687,6 @@ public:
         return success();
       }
 
-      // Check if the result of the matrix multiplication has more than one
-      // dynamic batch dimensions.
-      SmallVector<int64_t> batchDimsInt =
-          makeShapeTorchCompatible(resultType.getShape());
-      batchDimsInt.pop_back();
-      batchDimsInt.pop_back();
-      bool multipleDynamicBatchDims =
-          llvm::count(batchDimsInt, kUnknownSize) > 1;
-      // The generic contraction for this case has no zero point handling.
-      if (multipleDynamicBatchDims && lhsZeroPoint)
-        return rewriter.notifyMatchFailure(
-            op, "unsupported: quantized aten.matmul with multiple dynamic "
-                "batch dimensions");
-
       // TODO: Lowering to `linalg.BatchMatmul` is only possible when there is
       // at most one dynamic batch dimension due to limited support of the
       // `tensor.ExpandShape` op.
@@ -754,8 +750,6 @@ public:
       SmallVector<AffineExpr> lhsExpr;
       SmallVector<AffineExpr> rhsExpr;
       SmallVector<AffineExpr> outExpr;
-      SmallVector<utils::IteratorType> iteratorTypes(
-          batchRank, utils::IteratorType::parallel);
       for (unsigned i = 0; i < batchRank; i++) {
         lhsExpr.push_back(rewriter.getAffineDimExpr(i));
         rhsExpr.push_back(rewriter.getAffineDimExpr(i));
@@ -774,10 +768,6 @@ public:
           createZeroInitTensor(rewriter, loc, resultShape, elementType);
       auto indexingMaps = AffineMap::inferFromExprList(
           {lhsExpr, rhsExpr, outExpr}, rewriter.getContext());
-      iteratorTypes.insert(iteratorTypes.end(),
-                           {utils::IteratorType::parallel,
-                            utils::IteratorType::reduction,
-                            utils::IteratorType::parallel});
 
       Value finalRes;
       if (isa<mlir::IntegerType>(elementType)) {
@@ -785,6 +775,8 @@ public:
                                             broadcastedRhs, zeroTensor,
                                             indexingMaps, lhsDtype, rhsDtype);
       } else {
+        SmallVector<utils::IteratorType> iteratorTypes =
+            getContractionIteratorTypes(indexingMaps.back());
         finalRes =
             linalg::GenericOp::create(
                 rewriter, loc, zeroTensor.getType(),
@@ -849,15 +841,15 @@ public:
       if (lhsElementType != resultElementType) {
         // True if the lhs element type is not equal to the result' element
         // type.
-        lhs = torch_to_linalg::convertTensorToElementType(rewriter, loc, lhs,
-                                                          resultElementType);
+        lhs = torch_to_linalg::convertTensorToElementType(
+            rewriter, loc, lhs, resultElementType, lhsDtype, resultDtype);
         lhsElementType = resultElementType;
         lhsDtype = resultDtype;
       } else {
         // True if the rhs element type is not equal to the result' element
         // type.
-        rhs = torch_to_linalg::convertTensorToElementType(rewriter, loc, rhs,
-                                                          resultElementType);
+        rhs = torch_to_linalg::convertTensorToElementType(
+            rewriter, loc, rhs, resultElementType, rhsDtype, resultDtype);
         rhsElementType = resultElementType;
         rhsDtype = resultDtype;
       }
