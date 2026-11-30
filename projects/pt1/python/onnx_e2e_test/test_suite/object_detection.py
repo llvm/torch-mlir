@@ -58,8 +58,10 @@ class OnnxNonMaxSuppression_scoreThreshold_basic(OnnxTestCase):
 
 
 # The input generator only samples finite values, so the scores come from a
-# Constant node. Each box i is [0, 2i, 1, 2i + 1] plus a jitter in [0, 0.1),
-# so boxes 0-5 are disjoint and only boxes 6 and 7 overlap. With
+# Constant node. score_offset is a runtime input that is always zero; adding it
+# keeps the score comparison from being folded at compile time. Each box i is
+# [0, 2i, 1, 2i + 1] plus a jitter in [0, 0.1), so boxes 0-5 are disjoint and
+# only boxes 6 and 7 overlap. With
 # score_threshold = 0.5, box 1 (NaN) and box 2 (equal to the threshold) are
 # dropped, boxes 3 and 4 tie, box 5 is below the threshold and box 7 is
 # suppressed by box 6.
@@ -73,7 +75,12 @@ _NMS_BOXES = [[0.0, 2.0 * i, 1.0, 2.0 * i + 1.0] for i in range(6)] + [
 class _NonMaxSuppressionFixedScores(OnnxTestCase):
     score_threshold = 0.5
 
-    @annotate_inputs([("jitter", torch.float32, [1, 8, 4], (0.0, 0.1))])
+    @annotate_inputs(
+        [
+            ("jitter", torch.float32, [1, 8, 4], (0.0, 0.1)),
+            ("score_offset", torch.float32, [1, 1, 8], (0.0, 0.0)),
+        ]
+    )
     def graph(self):
         nodes = [
             onnx.helper.make_node(
@@ -88,11 +95,12 @@ class _NonMaxSuppressionFixedScores(OnnxTestCase):
             onnx.helper.make_node(
                 "Constant",
                 [],
-                ["scores"],
+                ["base_scores"],
                 value=onnx.numpy_helper.from_array(
                     np.array([[_NMS_SCORES]], dtype=np.float32)
                 ),
             ),
+            onnx.helper.make_node("Add", ["base_scores", "score_offset"], ["scores"]),
             onnx.helper.make_node(
                 "NonMaxSuppression",
                 [
