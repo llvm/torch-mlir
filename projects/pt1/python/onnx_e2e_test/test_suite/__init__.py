@@ -18,6 +18,7 @@ def register_all_tests():
     from . import embedding  # noqa: F401
     from . import linear  # noqa: F401
     from . import normalization  # noqa: F401
+    from . import object_detection  # noqa: F401
     from . import quantization  # noqa: F401
     from . import pooling  # noqa: F401
     from . import recurrent  # noqa: F401

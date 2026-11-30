@@ -3838,6 +3838,23 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
         // the scores tensor shape in Onnx is [BxCxN] while the
         // torchvision expects it to be of shape [N].
         Value boxes = operands[0], scores = operands[1];
+        auto boxesType = cast<Torch::ValueTensorType>(boxes.getType());
+        auto scoresType = cast<Torch::ValueTensorType>(scores.getType());
+        if (!boxesType.hasSizes() || boxesType.getSizes().size() != 3 ||
+            !scoresType.hasSizes() || scoresType.getSizes().size() != 3)
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected boxes and scores to be rank 3 tensors");
+        int64_t numBoxesBatches = boxesType.getSizes()[0];
+        int64_t numScoresBatches = scoresType.getSizes()[0];
+        int64_t numClasses = scoresType.getSizes()[1];
+        if ((numBoxesBatches != 1 && numBoxesBatches != Torch::kUnknownSize) ||
+            (numScoresBatches != 1 && numScoresBatches != Torch::kUnknownSize))
+          return rewriter.notifyMatchFailure(
+              binder.op, "unimplemented: more than one batch");
+        if (numClasses != 1 && numClasses != Torch::kUnknownSize)
+          return rewriter.notifyMatchFailure(
+              binder.op, "unimplemented: more than one class");
+
         FailureOr<Value> squeezedBoxes =
             Torch::squeezeTensor(rewriter, binder.op, loc, 0, boxes);
         if (failed(squeezedBoxes))
@@ -3901,28 +3918,6 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
                                            tensorList, const1);
         }
 
-        // TODO: Support score_threshold input
-        // Filter out the boxes if the score < score_threshold
-        if (operands.size() == 5) {
-          Value scoreThreshold = Torch::AtenItemOp::create(
-              rewriter, loc, rewriter.getType<Torch::FloatType>(), operands[4]);
-          Value minScores = Torch::AtenMinOp::create(
-              rewriter, loc,
-              Torch::ValueTensorType::get(binder.op->getContext(),
-                                          SmallVector<int64_t>{},
-                                          rewriter.getF32Type()),
-              scores);
-          minScores = Torch::AtenItemOp::create(
-              rewriter, loc, rewriter.getType<Torch::FloatType>(), minScores);
-
-          Value scoresCond = Torch::AtenGeFloatOp::create(
-              rewriter, loc, minScores, scoreThreshold);
-          Torch::RuntimeAssertOp::create(
-              rewriter, loc, scoresCond,
-              rewriter.getStringAttr(
-                  "unimplemented: score_threshold should be <= min(scores)"));
-        }
-
         // Get max_output_boxes_per_class and iou_threshold
         Value cst0 = Torch::ConstantIntOp::create(
             rewriter, loc, rewriter.getI64IntegerAttr(0));
@@ -3942,11 +3937,57 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
               rewriter, loc, rewriter.getType<Torch::IntType>(), operands[2]);
         }
 
+        // Drop the boxes whose score is not greater than score_threshold,
+        // including boxes with a NaN score, before NMS. keptIndices maps the
+        // remaining boxes back to their indices in the input.
+        Value keptIndices;
+        if (operands.size() > 4 &&
+            !isa<Torch::NoneType>(operands[4].getType())) {
+          Value scoreThreshold = Torch::AtenItemOp::create(
+              rewriter, loc, rewriter.getType<Torch::FloatType>(), operands[4]);
+          auto squeezedScoresTy =
+              cast<Torch::ValueTensorType>(scores.getType());
+          Value aboveThreshold = Torch::AtenGtScalarOp::create(
+              rewriter, loc,
+              squeezedScoresTy.getWithSizesAndDtype(
+                  squeezedScoresTy.getOptionalSizes(), rewriter.getI1Type()),
+              scores, scoreThreshold);
+          Type si64Type = rewriter.getIntegerType(64, /*signed=*/true);
+          Value nonzero = Torch::AtenNonzeroOp::create(
+              rewriter, loc,
+              Torch::ValueTensorType::get(
+                  binder.op->getContext(),
+                  SmallVector<int64_t>{Torch::kUnknownSize, 1}, si64Type),
+              aboveThreshold);
+          keptIndices = Torch::AtenSqueezeDimOp::create(
+              rewriter, loc,
+              Torch::ValueTensorType::get(
+                  binder.op->getContext(),
+                  SmallVector<int64_t>{Torch::kUnknownSize}, si64Type),
+              nonzero, cst1);
+          auto squeezedBoxesTy = cast<Torch::ValueTensorType>(boxes.getType());
+          boxes = Torch::AtenIndexSelectOp::create(
+              rewriter, loc,
+              squeezedBoxesTy.getWithSizesAndDtype(
+                  SmallVector<int64_t>{Torch::kUnknownSize, 4},
+                  squeezedBoxesTy.getOptionalDtype()),
+              boxes, cst0, keptIndices);
+          scores = Torch::AtenIndexSelectOp::create(
+              rewriter, loc,
+              squeezedScoresTy.getWithSizesAndDtype(
+                  SmallVector<int64_t>{Torch::kUnknownSize},
+                  squeezedScoresTy.getOptionalDtype()),
+              scores, cst0, keptIndices);
+        }
+
         auto nmsTy = Torch::ValueTensorType::get(
             binder.op->getContext(), SmallVector<int64_t>{-1},
             rewriter.getIntegerType(64, /*signed=*/true));
         Value result = Torch::TorchvisionNmsOp::create(
             rewriter, loc, nmsTy, boxes, scores, iouThreshold);
+        if (keptIndices)
+          result = Torch::AtenIndexSelectOp::create(rewriter, loc, nmsTy,
+                                                    keptIndices, cst0, result);
 
         // Slice the result if numOutputBoxes (N) > max_output_boxes_per_class
         Value numOutputBoxes =

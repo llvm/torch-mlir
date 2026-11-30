@@ -92,6 +92,13 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxRNN_dynamicSeq",
     "OnnxRNN_dynamicBatch",
     "OnnxRNN_dynamicAllDims",
+    # NonMaxSuppression: the torchvision.nms decomposition is a torch.prim.Loop,
+    # and the score_threshold filter uses aten.nonzero, whose decomposition
+    # needs aten.Int.Tensor for its data-dependent size. Neither has a
+    # torch -> tosa lowering.
+    "OnnxNonMaxSuppression_scoreThreshold_basic",
+    "OnnxNonMaxSuppression_dropsNanAndEqualToThresholdScores",
+    "OnnxNonMaxSuppression_allScoresBelowThreshold",
     # OnnxSTFT_onesided_basic: STFT has no torch -> tosa lowering.
     "OnnxSTFT_onesided_basic",
     # OnnxRotaryEmbedding_*: RotaryEmbedding has no torch -> tosa lowering.
