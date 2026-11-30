@@ -40,6 +40,14 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxGroupQueryAttention_packedQkvNoRotary",
     "OnnxGroupQueryAttention_packedQkvPastKv",
     "OnnxGroupQueryAttention_separateQkvRotary",
+    # TOSA lowers uint8 matmul operands to a signed i8 tosa.matmul, which
+    # gives incorrect numerical results for inputs above 127.
+    "OnnxMatMulInteger_ui8_basic",
+    "OnnxMatMulInteger_ui8_batched",
+    "OnnxMatMulInteger_ui8_broadcastBatch",
+    "OnnxMatMulInteger_ui8_vecmat",
+    "OnnxMatMulInteger_ui8i8_batched",
+    "OnnxMatMulInteger_ui8i8_broadcastBatch",
     # TOSA per-tensor DQ gives incorrect numerical results for uint8 inputs
     # above 127. Keep the full unsigned range in these tests to expose it.
     "OnnxMatMulIntegerToFloat_aZeroPoint",
