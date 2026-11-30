@@ -5658,10 +5658,12 @@ public:
                 sign = arith::AndIOp::create(builder, loc, h, cstIndexOne);
                 sign = arith::IndexCastOp::create(builder, loc,
                                                   builder.getI1Type(), sign);
+                Value prevIdx =
+                    arith::SubIOp::create(builder, loc, h, cstIndexOne);
+                Value nextIdx =
+                    arith::AddIOp::create(builder, loc, h, cstIndexOne);
                 rotatedInputLastIdx = arith::SelectOp::create(
-                    builder, loc, sign,
-                    arith::SubIOp::create(builder, loc, h, cstIndexOne),
-                    arith::AddIOp::create(builder, loc, h, cstIndexOne));
+                    builder, loc, sign, prevIdx, nextIdx);
               } else {
                 cacheIdx = arith::RemSIOp::create(builder, loc, h,
                                                   cstHalfRotaryEmbDim);
@@ -5692,10 +5694,11 @@ public:
                   arith::MulFOp::create(builder, loc, origInput, cosEmb);
               Value sinTerm =
                   arith::MulFOp::create(builder, loc, rotatedInput, sinEmb);
-              Value out = arith::SelectOp::create(
-                  builder, loc, sign,
-                  arith::AddFOp::create(builder, loc, cosTerm, sinTerm),
-                  arith::SubFOp::create(builder, loc, cosTerm, sinTerm));
+              Value sum = arith::AddFOp::create(builder, loc, cosTerm, sinTerm);
+              Value diff =
+                  arith::SubFOp::create(builder, loc, cosTerm, sinTerm);
+              Value out =
+                  arith::SelectOp::create(builder, loc, sign, sum, diff);
               if (parameters->rotaryDim < parameters->headSize) {
                 Value isRotated = arith::CmpIOp::create(
                     builder, loc, arith::CmpIPredicate::slt, h,

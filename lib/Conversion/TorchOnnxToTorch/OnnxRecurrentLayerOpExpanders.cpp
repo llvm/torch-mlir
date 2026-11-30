@@ -71,8 +71,9 @@ static void assertInputSizesMatch(ImplicitLocOpBuilder &b, Value X, Value W) {
   if (getInputSize(X) != Torch::kUnknownSize &&
       getInputSize(W) != Torch::kUnknownSize)
     return;
-  Value eq = AtenEqIntOp::create(b, getTensorDimSize(b, X, 2),
-                                 getTensorDimSize(b, W, 2));
+  Value xInputSize = getTensorDimSize(b, X, 2);
+  Value wInputSize = getTensorDimSize(b, W, 2);
+  Value eq = AtenEqIntOp::create(b, xInputSize, wInputSize);
   RuntimeAssertOp::create(b, eq,
                           b.getStringAttr("The input_size of W must equal X."));
 }
