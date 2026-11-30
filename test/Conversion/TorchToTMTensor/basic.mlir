@@ -160,6 +160,58 @@ func.func @sdpa_bool_mask_4d_static_ones(%query: !torch.vtensor<[1,16,1,128],f16
 
 // -----
 
+// Only the static unit head dim of the mask broadcasts. Its static key
+// sequence dim is read as the dynamic key sequence.
+// CHECK: #map = affine_map<(d0, d1, d2, d3) -> (d0, 0, d2, d3)>
+// CHECK-LABEL: @sdpa_bool_mask_key_seq_static
+// CHECK: %[[MASK_IN:.*]] = torch_c.to_builtin_tensor %arg3 : !torch.vtensor<[1,1,4,4],i1> -> tensor<1x1x4x4xi1>
+// CHECK: %[[KEY:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[1,4,?,16],f32> -> tensor<1x4x?x16xf32>
+// CHECK: %[[C2:.*]] = arith.constant 2 : index
+// CHECK: %[[KSEQ:.*]] = tensor.dim %[[KEY]], %[[C2]] : tensor<1x4x?x16xf32>
+// CHECK: %[[EMPTY_MASK:.*]] = tensor.empty(%[[KSEQ]]) : tensor<1x4x4x?xi1>
+// CHECK: %[[BCAST_MASK:.*]] = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%[[MASK_IN]] : tensor<1x1x4x4xi1>) outs(%[[EMPTY_MASK]] : tensor<1x4x4x?xi1>)
+// CHECK: %[[COLLAPSED_MASK:.*]] = tensor.collapse_shape %[[BCAST_MASK]] {{.*}} : tensor<1x4x4x?xi1> into tensor<4x4x?xi1>
+// CHECK: tm_tensor.attention ins(%{{.*}}, %{{.*}}, %{{.*}}, %[[COLLAPSED_MASK]] : tensor<4x4x16xf32>, tensor<4x?x16xf32>, tensor<4x?x16xf32>, tensor<4x4x?xi1>)
+func.func @sdpa_bool_mask_key_seq_static(%query: !torch.vtensor<[1,4,4,16],f32>, %key: !torch.vtensor<[1,4,?,16],f32>, %value: !torch.vtensor<[1,4,?,16],f32>, %mask: !torch.vtensor<[1,1,4,4],i1>) -> !torch.vtensor<[1,4,4,16],f32> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %mask, %float0, %false, %none, %false : !torch.vtensor<[1,4,4,16],f32>, !torch.vtensor<[1,4,?,16],f32>, !torch.vtensor<[1,4,?,16],f32>, !torch.vtensor<[1,1,4,4],i1>, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[1,4,4,16],f32>
+  return %0 : !torch.vtensor<[1,4,4,16],f32>
+}
+
+// -----
+
+// A dynamic head dim of the mask is read as the static head dim, so the mask
+// needs no broadcast.
+// CHECK-LABEL: @sdpa_bool_mask_heads_dynamic
+// CHECK: %[[MASK_IN:.*]] = torch_c.to_builtin_tensor %arg3 : !torch.vtensor<[1,?,8,8],i1> -> tensor<1x?x8x8xi1>
+// CHECK-NOT: linalg.generic
+// CHECK: %[[COLLAPSED_MASK:.*]] = tensor.collapse_shape %[[MASK_IN]] {{.*}} : tensor<1x?x8x8xi1> into tensor<?x8x8xi1>
+// CHECK: tm_tensor.attention ins(%{{.*}}, %{{.*}}, %{{.*}}, %[[COLLAPSED_MASK]] : tensor<4x8x16xf32>, tensor<4x8x16xf32>, tensor<4x8x16xf32>, tensor<?x8x8xi1>)
+func.func @sdpa_bool_mask_heads_dynamic(%query: !torch.vtensor<[1,4,8,16],f32>, %key: !torch.vtensor<[1,4,8,16],f32>, %value: !torch.vtensor<[1,4,8,16],f32>, %mask: !torch.vtensor<[1,?,8,8],i1>) -> !torch.vtensor<[1,4,8,16],f32> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %mask, %float0, %false, %none, %false : !torch.vtensor<[1,4,8,16],f32>, !torch.vtensor<[1,4,8,16],f32>, !torch.vtensor<[1,4,8,16],f32>, !torch.vtensor<[1,?,8,8],i1>, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[1,4,8,16],f32>
+  return %0 : !torch.vtensor<[1,4,8,16],f32>
+}
+
+// -----
+
+// A static mask dim other than 1 that differs from the target does not
+// broadcast.
+func.func @sdpa_bool_mask_not_broadcastable(%query: !torch.vtensor<[1,4,8,16],f32>, %key: !torch.vtensor<[1,4,8,16],f32>, %value: !torch.vtensor<[1,4,8,16],f32>, %mask: !torch.vtensor<[1,1,3,8],i1>) -> !torch.vtensor<[1,4,8,16],f32> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.scaled_dot_product_attention'}}
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %mask, %float0, %false, %none, %false : !torch.vtensor<[1,4,8,16],f32>, !torch.vtensor<[1,4,8,16],f32>, !torch.vtensor<[1,4,8,16],f32>, !torch.vtensor<[1,1,3,8],i1>, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[1,4,8,16],f32>
+  return %0 : !torch.vtensor<[1,4,8,16],f32>
+}
+
+// -----
+
 // CHECK-LABEL: @scatter_src_i64_index
 // CHECK: tm_tensor.scatter <dimension_map = [0, 1, 2]> unique_indices(false) ins(%{{.*}}, %{{.*}} : tensor<?xf32>, tensor<?x3xi64>) outs(%{{.*}} : tensor<10x8x6xf32>) {
 // CHECK:      ^bb0(%arg3: f32, %arg4: f32):

@@ -15,6 +15,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
 #include "torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorDialect.h"
 #include "torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorOps.h"
@@ -1895,44 +1896,46 @@ public:
     }
 
     // Broadcast the mask to the expected attention-mask shape:
-    // [..., query_seq_len, key_seq_len].
+    // [..., query_seq_len, key_seq_len]. Only static unit dims of the mask
+    // broadcast. A dynamic mask dim is read as the target dim, as the
+    // attention op reads its other dynamic dims.
     if (!isa<Torch::NoneType>(mask.getType())) {
       auto maskTy = cast<RankedTensorType>(mask.getType());
       int64_t rank = maskTy.getRank();
-      // Target mask shape: [..., query_seq_len, key_seq_len].
-      SmallVector<int64_t> targetMaskShape(rank);
-      SmallVector<Value> targetMaskDynDimValues(rank);
-      for (int64_t i = 0; i < rank - 2; ++i) {
-        targetMaskShape[i] = queryTy.getDimSize(i);
-        if (targetMaskShape[i] == ShapedType::kDynamic)
-          targetMaskDynDimValues[i] =
-              tensor::DimOp::create(rewriter, loc, query, i);
+      // The query or key dim that holds each target size.
+      SmallVector<std::pair<Value, int64_t>> targetMaskDims;
+      for (int64_t i = 0; i < rank - 2; ++i)
+        targetMaskDims.push_back({query, i});
+      targetMaskDims.push_back({query, queryTy.getRank() - 2});
+      targetMaskDims.push_back({key, keyTy.getRank() - 2});
+      SmallVector<int64_t> targetMaskShape;
+      SmallVector<bool> isBroadcastDim;
+      for (auto [i, targetDim] : llvm::enumerate(targetMaskDims)) {
+        auto [source, dim] = targetDim;
+        targetMaskShape.push_back(
+            cast<ShapedType>(source.getType()).getDimSize(dim));
+        int64_t maskDimSize = maskTy.getDimSize(i);
+        isBroadcastDim.push_back(maskDimSize == 1 &&
+                                 targetMaskShape.back() != 1);
+        if (!isBroadcastDim.back() &&
+            failed(verifyCompatibleDims({maskDimSize, targetMaskShape.back()})))
+          return rewriter.notifyMatchFailure(
+              loc, "expected an attention mask that broadcasts to [..., "
+                   "query_seq_len, key_seq_len]");
       }
 
-      targetMaskShape[rank - 2] = queryTy.getDimSize(queryTy.getRank() - 2);
-      if (targetMaskShape[rank - 2] == ShapedType::kDynamic)
-        targetMaskDynDimValues[rank - 2] =
-            tensor::DimOp::create(rewriter, loc, query, queryTy.getRank() - 2);
-
-      targetMaskShape[rank - 1] = keyTy.getDimSize(keyTy.getRank() - 2);
-      if (targetMaskShape[rank - 1] == ShapedType::kDynamic)
-        targetMaskDynDimValues[rank - 1] =
-            tensor::DimOp::create(rewriter, loc, key, keyTy.getRank() - 2);
-
-      bool needsBroadcast = false;
-      for (int64_t i = 0; i < rank; ++i) {
-        needsBroadcast |= maskTy.getDimSize(i) != targetMaskShape[i];
-      }
-
-      if (needsBroadcast) {
+      if (llvm::is_contained(isBroadcastDim, true)) {
         SmallVector<Value> maskDynDims;
         SmallVector<AffineExpr> maskExprs;
         for (int64_t i = 0; i < rank; ++i) {
-          bool broadcastDim = maskTy.getDimSize(i) != targetMaskShape[i];
-          maskExprs.push_back(broadcastDim ? rewriter.getAffineConstantExpr(0)
-                                           : rewriter.getAffineDimExpr(i));
-          if (targetMaskShape[i] == ShapedType::kDynamic)
-            maskDynDims.push_back(targetMaskDynDimValues[i]);
+          maskExprs.push_back(isBroadcastDim[i]
+                                  ? rewriter.getAffineConstantExpr(0)
+                                  : rewriter.getAffineDimExpr(i));
+          if (targetMaskShape[i] == ShapedType::kDynamic) {
+            auto [source, dim] = targetMaskDims[i];
+            maskDynDims.push_back(
+                tensor::DimOp::create(rewriter, loc, source, dim));
+          }
         }
 
         SmallVector<AffineMap> affineMaps = {

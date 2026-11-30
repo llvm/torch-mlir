@@ -326,3 +326,11 @@ func.func @scatter_original_rank_mismatch(
     } -> tensor<?x?xi64>
   return %0 : tensor<?x?xi64>
 }
+
+// -----
+
+func.func @attention_batch_mismatch(%query: memref<1x2x4xf32>, %key: memref<2x3x4xf32>, %value: memref<2x3x4xf32>, %output: memref<1x2x4xf32>) {
+  // expected-error @+1 {{'tm_tensor.attention' op query and key batch mismatch}}
+  tm_tensor.attention ins(%query, %key, %value : memref<1x2x4xf32>, memref<2x3x4xf32>, memref<2x3x4xf32>) outs(%output : memref<1x2x4xf32>)
+  return
+}
