@@ -2621,6 +2621,24 @@ func.func @pad_reflect_trailing_zero_pads_3d(%arg0: !torch.vtensor<[2,3,4,5],f32
 
 // -----
 
+// Every pad is zero, so the pad is removed. The result type is less refined
+// than the input type, so a static info cast keeps the types consistent.
+// CHECK-LABEL:  func.func @pad_reflect_all_zero_pads(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK-NOT:      torch.aten.pad
+// CHECK:          %[[CAST:.*]] = torch.tensor_static_info_cast %[[SELF]] : !torch.vtensor<[3,5],f32> to !torch.vtensor<[?,?],f32>
+// CHECK-NEXT:     return %[[CAST]]
+func.func @pad_reflect_all_zero_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[?,?],f32> {
+  %int0 = torch.constant.int 0
+  %str = torch.constant.str "reflect"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int0, %int0, %int0, %int0 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[?,?],f32>
+  return %1 : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
 // Only the leading pads are constant, so circular mode is not decomposed.
 // CHECK-LABEL:  func.func @pad_circular_partially_constant_pads(
 // CHECK:          torch.aten.pad

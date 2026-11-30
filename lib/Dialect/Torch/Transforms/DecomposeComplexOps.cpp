@@ -9571,7 +9571,9 @@ FailureOr<SmallVector<int64_t>> getCircularPads(AtenPadOp op,
   return padInts;
 }
 
-// Decompose `aten.pad` op into `aten.constantPadNd` op.
+// Decompose `aten.pad` by mode: `constant` into `aten.constant_pad_nd`,
+// `reflect` and `replicate` into the matching 1d/2d/3d pad op, and
+// `circular` into `aten.slice` and `aten.cat` along each padded dim.
 class DecomposeAtenPadOp : public OpRewritePattern<AtenPadOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(AtenPadOp op,
@@ -9613,7 +9615,8 @@ class DecomposeAtenPadOp : public OpRewritePattern<AtenPadOp> {
              padInts[usefulPadIndexEnd - 2] == 0)
         usefulPadIndexEnd -= 2;
       if (usefulPadIndexEnd == 0) {
-        rewriter.replaceOp(op, op.getSelf());
+        rewriter.replaceOpWithNewOp<Torch::TensorStaticInfoCastOp>(
+            op, op.getType(), op.getSelf());
         return success();
       }
     }
