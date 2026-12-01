@@ -1770,8 +1770,14 @@ llvm::SmallVector<APInt> getFoldValueAtIndexInt(llvm::ArrayRef<Attribute> attrs,
     // But we should trait i1 as unsigned, otherwise that
     // APInt(1,1).getSExtValue() return allOnes 64-bit integer.
     // So here only distinguish signed integer.
+    // Every operand takes the result width. 64-bit scalars wrap as in PyTorch,
+    // which also requires `alpha` to fit the dtype. Bool results do not wrap
+    // in PyTorch (True + True is True), so they are not folded when a scalar
+    // would be truncated to 1 bit.
     auto &apint = splattrs.back();
-    if (apint.getBitWidth() < bitwidth) {
+    if (bitwidth == 1 && apint.getBitWidth() > 1)
+      return {};
+    if (apint.getBitWidth() != bitwidth) {
       if (isSigned) {
         apint = apint.sextOrTrunc(bitwidth);
       } else {
