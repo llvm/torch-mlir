@@ -560,6 +560,7 @@ static void markDecomposedOpsAsIllegal(MLIRContext *context,
   target.addIllegalOp<AtenRandnGeneratorOp>();
   target.addIllegalOp<AtenRandnLikeOp>();
   target.addIllegalOp<AtenNormalFunctionalOp>();
+  target.addIllegalOp<AtenNormalFloatFloatOp>();
   target.addIllegalOp<AtenVarMeanOp>();
   target.addIllegalOp<AtenRad2degOp>();
   target.addIllegalOp<AtenCosineSimilarityOp>();

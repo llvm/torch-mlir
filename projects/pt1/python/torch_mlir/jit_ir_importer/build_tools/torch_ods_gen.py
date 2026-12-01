@@ -664,6 +664,9 @@ def emit_ops(emitter_td: TextEmitter, registry: Registry):
         "aten::normal_functional : (Tensor, float, float, Generator?) -> (Tensor)",
     )
     emit(
+        "aten::normal.float_float : (float, float, int[], Generator?, int?, int?, Device?, bool?) -> (Tensor)"
+    )
+    emit(
         "aten::native_layer_norm : (Tensor, int[], Tensor?, Tensor?, float) -> (Tensor, Tensor, Tensor)"
     )
     emit("aten::max_pool1d : (Tensor, int[], int[], int[], int[], bool) -> (Tensor)")

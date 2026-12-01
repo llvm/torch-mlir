@@ -3002,3 +3002,24 @@ func.func @pad_reflect_empty_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vt
   %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,5],f32>
   return %1 : !torch.vtensor<[3,5],f32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @normal_float_float
+// CHECK-DAG:     %[[MEAN:.*]] = torch.constant.float 2.000000e+00
+// CHECK-DAG:     %[[STD:.*]] = torch.constant.float 3.000000e+00
+// CHECK-NOT:     torch.aten.normal.float_float
+// CHECK:         %[[SCALED:.*]] = torch.aten.mul.Scalar %{{.*}}, %[[STD]]
+// CHECK:         %[[SHIFTED:.*]] = torch.aten.add.Scalar %[[SCALED]], %[[MEAN]], %{{.*}}
+// CHECK:         return %[[SHIFTED]]
+func.func @normal_float_float() -> !torch.vtensor<[1,40,132],f32> {
+  %float0 = torch.constant.float 2.000000e+00
+  %float1 = torch.constant.float 3.000000e+00
+  %none = torch.constant.none
+  %int1 = torch.constant.int 1
+  %int40 = torch.constant.int 40
+  %int132 = torch.constant.int 132
+  %size = torch.prim.ListConstruct %int1, %int40, %int132 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.normal.float_float %float0, %float1, %size, %none, %none, %none, %none, %none : !torch.float, !torch.float, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[1,40,132],f32>
+  return %0 : !torch.vtensor<[1,40,132],f32>
+}
