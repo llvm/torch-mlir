@@ -305,6 +305,11 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
     return rewriter.notifyMatchFailure(binder.op,
                                        "Unsupported layout attribute value.");
 
+  float clip;
+  if (!binder.f32FloatAttr(clip, "clip", 0.0) && clip != 0.0)
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "clip attribute not supported");
+
   // Result types
   ValueTensorType yTy, Y_hType;
   auto hasResult0 = binder.tensorResultTypeAtIndex(yTy, 0);
@@ -717,8 +722,13 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
       resolveRecurrentActivations(binder, rewriter, activationNames);
   if (failed(resolvedActivations))
     return failure();
-  // TODO : Add checks, defaults and fails for inputs - sequence_lens, P and
+  // TODO : Add checks, defaults and fails for inputs - sequence_lens and
   // attrs- clip, input_forget, layout
+
+  Value P;
+  if (!binder.tensorOperandAtIndex(P, 7))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "Peephole weights P are not supported");
 
   Value B;
   if (binder.tensorOperandAtIndex(B, 3)) {
