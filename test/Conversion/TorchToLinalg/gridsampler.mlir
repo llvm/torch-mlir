@@ -1,30 +1,70 @@
 // RUN: torch-mlir-opt <%s -convert-torch-to-linalg -split-input-file -verify-diagnostics | FileCheck %s
 
-// CHECK: #map
-// CHECK-LABEL: func @grid_sampler
-// CHECK-DAG: %[[TC0:.*]] = torch_c.to_builtin_tensor %[[ARG0:.*]] : !torch.vtensor<[4,10,10,4],f32> -> tensor<4x10x10x4xf32>
-// CHECK-DAG: %[[TC1:.*]] = torch_c.to_builtin_tensor %[[ARG1:.*]] : !torch.vtensor<[4,6,8,2],f32> -> tensor<4x6x8x2xf32>
-// CHECK-DAG: %[[FALSE:.*]] = torch.constant.bool false
-// CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
-// CHECK-DAG: %[[CST:.*]] = arith.constant 0.000000e+00 : f32
-// CHECK-DAG: %[[CST1:.*]] = arith.constant 1.000000e+00 : f32
-// CHECK-DAG: %[[CST2:.*]] = arith.constant 2.000000e+00 : f32
-// CHECK-DAG: %[[C2_3:.*]] = arith.constant 2 : index
-// CHECK-DAG: %[[DIM:.*]] = tensor.dim %[[TC0]], %[[C2_3]] : tensor<4x10x10x4xf32>
-// CHECK-DAG: %[[X73:.*]] = arith.cmpi eq, %[[X3:.*]], %[[C27:.*]] : i64
-// CHECK-DAG: %[[X74:.*]] = arith.select %[[X73:.*]], %[[X70:.*]], %[[X72:.*]] : f32
-// CHECK-DAG: %[[X75:.*]] = arith.subf %[[Xcst_1:.*]], %[[X57:.*]] : f32
-// CHECK-DAG: %[[X76:.*]] = arith.mulf %[[X66:.*]], %[[X75:.*]] : f32
-// CHECK-DAG: %[[X77:.*]] = arith.mulf %[[X74:.*]], %[[X57:.*]] : f32
-// CHECK-DAG: %[[X78:.*]] = arith.addf %[[X76:.*]], %[[X77:.*]] : f32
-// CHECK-DAG: %[[C28:.*]] = arith.constant 5.000000e-01 : f32
-// CHECK-DAG: %[[X79:.*]] = arith.cmpf olt, %[[X57:.*]], %[[X28:.*]] : f32
-// CHECK-DAG: %[[X80:.*]] = arith.select %[[X79:.*]], %[[X66:.*]], %[[X74:.*]] : f32
-// CHECK-DAG: %[[C29:.*]] = arith.constant 0 : i64
-// CHECK-DAG: %[[X81:.*]] = arith.cmpi eq, %[[X3:.*]], %[[C29:.*]] : i64
-// CHECK-DAG: %[[X82:.*]] = arith.select %[[X81:.*]], %[[X78:.*]], %[[X80:.*]] : f32
-// CHECK-DAG: linalg.yield %[[X82:.*]] : f32
-// CHECK-DAG: %[[X14:.*]] = torch_c.from_builtin_tensor %[[X13:.*]] : tensor<?x?x?x?xf32> -> !torch.vtensor<[?,?,?,?],f32>
+// CHECK-LABEL: func @grid_sampler(
+// CHECK-DAG: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0
+// CHECK-DAG: %[[ALIGN:.*]] = torch_c.to_i1
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
+// CHECK-DAG: %[[ONE:.*]] = arith.constant 1.000000e+00 : f32
+// CHECK-DAG: %[[TWO:.*]] = arith.constant 2.000000e+00 : f32
+// CHECK: %[[H:.*]] = tensor.dim %[[INPUT]], %{{.*}} : tensor<4x10x10x4xf32>
+// CHECK: %[[W:.*]] = tensor.dim %[[INPUT]], %{{.*}} : tensor<4x10x10x4xf32>
+// CHECK-NEXT: %[[HM1:.*]] = arith.subi %[[H]], %{{.*}} : index
+// CHECK-NEXT: %[[WM1:.*]] = arith.subi %[[W]], %{{.*}} : index
+// CHECK-NEXT: %[[HM1I:.*]] = arith.index_cast %[[HM1]] : index to i64
+// CHECK-NEXT: %[[WM1I:.*]] = arith.index_cast %[[WM1]] : index to i64
+// CHECK-NEXT: %[[HM1F:.*]] = arith.sitofp %[[HM1I]] : i64 to f32
+// CHECK-NEXT: %[[WM1F:.*]] = arith.sitofp %[[WM1I]] : i64 to f32
+// CHECK-NEXT: %[[HHALF:.*]] = arith.divf %[[HM1F]], %[[TWO]] : f32
+// CHECK-NEXT: %[[WHALF:.*]] = arith.divf %[[WM1F]], %[[TWO]] : f32
+// CHECK-NEXT: %[[HI:.*]] = arith.index_cast %[[H]] : index to i64
+// CHECK-NEXT: %[[WI:.*]] = arith.index_cast %[[W]] : index to i64
+// CHECK-NEXT: %[[HF:.*]] = arith.sitofp %[[HI]] : i64 to f32
+// CHECK-NEXT: %[[WF:.*]] = arith.sitofp %[[WI]] : i64 to f32
+// CHECK: linalg.generic
+// CHECK-NEXT: ^bb0(%[[GX:.*]]: f32, %[[GY:.*]]: f32, %{{.*}}: f32):
+// CHECK-NEXT: %[[GYP1:.*]] = arith.addf %[[GY]], %[[ONE]] : f32
+// CHECK-NEXT: %[[GXP1:.*]] = arith.addf %[[GX]], %[[ONE]] : f32
+// CHECK-NEXT: %[[AY:.*]] = arith.mulf %[[GYP1]], %[[HHALF]] : f32
+// CHECK-NEXT: %[[AX:.*]] = arith.mulf %[[GXP1]], %[[WHALF]] : f32
+// CHECK-NEXT: %[[MY:.*]] = arith.mulf %[[GYP1]], %[[HF]] : f32
+// CHECK-NEXT: %[[MX:.*]] = arith.mulf %[[GXP1]], %[[WF]] : f32
+// CHECK-NEXT: %[[SY:.*]] = arith.subf %[[MY]], %[[ONE]] : f32
+// CHECK-NEXT: %[[SX:.*]] = arith.subf %[[MX]], %[[ONE]] : f32
+// CHECK-NEXT: %[[UY:.*]] = arith.divf %[[SY]], %[[TWO]] : f32
+// CHECK-NEXT: %[[UX:.*]] = arith.divf %[[SX]], %[[TWO]] : f32
+// CHECK-NEXT: %[[COORD0:.*]] = arith.select %[[ALIGN]], %[[AY]], %[[UY]] : f32
+// CHECK-NEXT: %[[COORD1:.*]] = arith.select %[[ALIGN]], %[[AX]], %[[UX]] : f32
+// CHECK-NEXT: %[[LT0:.*]] = arith.cmpf olt, %[[COORD0]], %[[ZERO]] : f32
+// CHECK-NEXT: %[[LT1:.*]] = arith.cmpf olt, %[[COORD1]], %[[ZERO]] : f32
+// CHECK-NEXT: arith.fptosi %[[COORD0]] : f32 to i64
+// CHECK-NEXT: arith.fptosi %[[COORD1]] : f32 to i64
+// CHECK: %[[LOWER0:.*]] = arith.select %[[LT0]], %{{.*}}, %{{.*}} : i64
+// CHECK-NEXT: %[[LOWER1:.*]] = arith.select %[[LT1]], %{{.*}}, %{{.*}} : i64
+// CHECK: %[[V00:.*]] = arith.select %[[LT1]], %[[ZERO]], %{{.*}} : f32
+// CHECK: %[[V01:.*]] = arith.select %[[LT0]], %[[ZERO]], %{{.*}} : f32
+// CHECK: %[[V10:.*]] = arith.select %[[LT1]], %[[ZERO]], %{{.*}} : f32
+// CHECK: tensor.extract
+// CHECK-NEXT: arith.select
+// CHECK-NEXT: %[[V11:.*]] = arith.select %{{.*}}, %[[ZERO]], %{{.*}} : f32
+// CHECK-NEXT: %[[LOWERF0:.*]] = arith.sitofp %[[LOWER0]] : i64 to f32
+// CHECK-NEXT: %[[LOWERF1:.*]] = arith.sitofp %[[LOWER1]] : i64 to f32
+// CHECK-NEXT: arith.subf %[[COORD1]], %[[LOWERF1]] : f32
+// CHECK: %[[RE1A:.*]] = math.roundeven %[[COORD1]] : f32
+// CHECK-NEXT: %[[EQ1A:.*]] = arith.cmpf oeq, %[[RE1A]], %[[LOWERF1]] : f32
+// CHECK-NEXT: %[[NEAR0:.*]] = arith.select %[[EQ1A]], %[[V00]], %[[V01]] : f32
+// CHECK: %[[ROW0:.*]] = arith.select %{{.*}}, %{{.*}}, %[[NEAR0]] : f32
+// CHECK-NEXT: arith.subf %[[COORD1]], %[[LOWERF1]] : f32
+// CHECK: %[[RE1B:.*]] = math.roundeven %[[COORD1]] : f32
+// CHECK-NEXT: %[[EQ1B:.*]] = arith.cmpf oeq, %[[RE1B]], %[[LOWERF1]] : f32
+// CHECK-NEXT: %[[NEAR1:.*]] = arith.select %[[EQ1B]], %[[V10]], %[[V11]] : f32
+// CHECK: %[[ROW1:.*]] = arith.select %{{.*}}, %{{.*}}, %[[NEAR1]] : f32
+// CHECK-NEXT: arith.subf %[[COORD0]], %[[LOWERF0]] : f32
+// CHECK: %[[RE0:.*]] = math.roundeven %[[COORD0]] : f32
+// CHECK-NEXT: %[[EQ0:.*]] = arith.cmpf oeq, %[[RE0]], %[[LOWERF0]] : f32
+// CHECK-NEXT: %[[NEAR:.*]] = arith.select %[[EQ0]], %[[ROW0]], %[[ROW1]] : f32
+// CHECK: %[[RES:.*]] = arith.select %{{.*}}, %{{.*}}, %[[NEAR]] : f32
+// CHECK-NEXT: linalg.yield %[[RES]] : f32
+// CHECK: torch_c.from_builtin_tensor %{{.*}} : tensor<?x?x?x?xf32> -> !torch.vtensor<[?,?,?,?],f32>
 
 func.func @grid_sampler(%arg0: !torch.vtensor<[4,10,10,4],f32>, %arg1: !torch.vtensor<[4,6,8,2],f32>) -> !torch.vtensor<[?,?,?,?],f32> {
   %true = torch.constant.bool 0
@@ -39,8 +79,8 @@ func.func @grid_sampler(%arg0: !torch.vtensor<[4,10,10,4],f32>, %arg1: !torch.vt
 // CHECK-LABEL: func @grid_sampler2
 // CHECK: #map
 // CHECK-DAG: %[[X70:.*]] = arith.addf %[[X68:.*]], %[[X69:.*]] : f32
-// CHECK-DAG: %[[X29:.*]] = arith.constant 5.000000e-01 : f32
-// CHECK-DAG: %[[X71:.*]] = arith.cmpf olt, %[[X58:.*]], %[[X29:.*]] : f32
+// CHECK-DAG: %[[X29:.*]] = math.roundeven %{{.*}} : f32
+// CHECK-DAG: %[[X71:.*]] = arith.cmpf oeq, %[[X58:.*]], %[[X29:.*]] : f32
 // CHECK-DAG: %[[X72:.*]] = arith.select %[[X71:.*]], %[[X52:.*]], %[[X54:.*]] : f32
 // CHECK-DAG: %[[X30:.*]] = arith.constant 0 : i64
 // CHECK-DAG: %[[X73:.*]] = arith.cmpi eq, %[[X3:.*]], %[[X30:.*]] : i64
@@ -49,8 +89,8 @@ func.func @grid_sampler(%arg0: !torch.vtensor<[4,10,10,4],f32>, %arg1: !torch.vt
 // CHECK-DAG: %[[X76:.*]] = arith.mulf %[[X66:.*]], %[[X75:.*]] : f32
 // CHECK-DAG: %[[X77:.*]] = arith.mulf %[[X74:.*]], %[[X57:.*]] : f32
 // CHECK-DAG: %[[X78:.*]] = arith.addf %[[X76:.*]], %[[X77:.*]] : f32
-// CHECK-DAG: %[[X31:.*]] = arith.constant 5.000000e-01 : f32
-// CHECK-DAG: %[[X79:.*]] = arith.cmpf olt, %[[X57:.*]], %[[X31:.*]] : f32
+// CHECK-DAG: %[[X31:.*]] = math.roundeven %{{.*}} : f32
+// CHECK-DAG: %[[X79:.*]] = arith.cmpf oeq, %[[X57:.*]], %[[X31:.*]] : f32
 // CHECK-DAG: %[[X80:.*]] = arith.select %[[X79:.*]], %[[X66:.*]], %[[X74:.*]] : f32
 // CHECK-DAG: %[[X32:.*]] = arith.constant 0 : i64
 // CHECK-DAG: %[[X81:.*]] = arith.cmpi eq, %[[X3:.*]], %[[X32:.*]] : i64
@@ -73,7 +113,7 @@ func.func @grid_sampler2(%arg0: !torch.vtensor<[?,?,?,?],f32>, %arg1: !torch.vte
 // CHECK-DAG:      %[[Y60:.*]] = arith.mulf %[[X48:.*]], %[[X59:.*]] : f32
 // CHECK-DAG:      %[[Y61:.*]] = arith.mulf %[[X50:.*]], %[[X58:.*]] : f32
 // CHECK-DAG:      %[[Y62:.*]] = arith.addf %[[X60:.*]], %[[X61:.*]] : f32
-// CHECK-DAG:      %[[Y28:.*]] = arith.constant 5.000000e-01 : f32
+// CHECK-DAG:      %[[Y28:.*]] = math.roundeven %{{.*}} : f32
 // CHECK-DAG:      %[[Y64:.*]] = arith.select %[[X63:.*]], %[[X48:.*]], %[[X50:.*]] : f32
 // CHECK-DAG:      %[[Y29:.*]] = arith.constant 0 : i6
 // CHECK-DAG:      %[[Y65:.*]] = arith.cmpi eq, %[[X3:.*]], %[[X28:.*]] : i64
@@ -82,7 +122,7 @@ func.func @grid_sampler2(%arg0: !torch.vtensor<[?,?,?,?],f32>, %arg1: !torch.vte
 // CHECK-DAG:      %[[Y68:.*]] = arith.mulf %[[X52:.*]], %[[X67:.*]] : f32
 // CHECK-DAG:      %[[Y69:.*]] = arith.mulf %[[X54:.*]], %[[X58:.*]] : f32
 // CHECK-DAG:      %[[Y70:.*]] = arith.addf %[[X68:.*]], %[[X69:.*]] : f32
-// CHECK-DAG:      %[[Y30:.*]] = arith.constant 5.000000e-01 : f32
+// CHECK-DAG:      %[[Y30:.*]] = math.roundeven %{{.*}} : f32
 // CHECK-DAG:      %[[Y31:.*]] = arith.constant 0 : i64
 // CHECK: return %[[X12:.*]] : !torch.vtensor<[?,?,?,?],f32>
 func.func @grid_sampler3(%arg0: !torch.vtensor<[?,?,?,?],f32>, %arg1: !torch.vtensor<[?,?,?,?],f32>) -> !torch.vtensor<[?,?,?,?],f32> {

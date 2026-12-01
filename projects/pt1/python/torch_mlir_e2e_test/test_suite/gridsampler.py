@@ -153,3 +153,102 @@ def GridSamplerBasic4_basic(module, tu: TestUtils):
         [[[[-0.3498, -0.8196], [-0.2127, 0.2138], [-0.6515, -0.0513]]]]
     ).type(torch.FloatTensor)
     module.forward(inp, grd)
+
+
+class GridSamplerNearestTies(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [None, ([1, 1, 4, 4], torch.float32, True), ([1, 1, 6, 2], torch.float32, True)]
+    )
+    def forward(self, x, g):
+        interpolation_mode = (1,)
+        padding_mode = (0,)
+        align_corners = (False,)
+        tRes = torch.ops.aten.grid_sampler(
+            x, g, interpolation_mode[0], padding_mode[0], align_corners[0]
+        )
+        return tRes
+
+
+@register_test_case(module_factory=lambda: GridSamplerNearestTies())
+def GridSamplerNearestTies_basic(module, tu: TestUtils):
+    inp = torch.arange(1, 17, dtype=torch.float32).reshape(1, 1, 4, 4)
+    # Each grid point maps to source coordinates -0.5, 0.5, 1.5, 2.5 or 3.5,
+    # halfway between two pixels; nearest mode rounds them half to even.
+    # -0.5 and 3.5 lie between an edge pixel and the zero padding.
+    grd = torch.tensor(
+        [
+            [
+                [
+                    [-0.5, -0.5],
+                    [0.5, 0.5],
+                    [0.0, 0.0],
+                    [-0.5, 0.5],
+                    [-1.0, -1.0],
+                    [1.0, 1.0],
+                ]
+            ]
+        ]
+    )
+    module.forward(inp, grd)
+
+
+class GridSamplerNearestNearTie(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 1, 1, 85], torch.float32, True),
+            ([1, 1, 1, 2], torch.float32, True),
+        ]
+    )
+    def forward(self, x, g):
+        interpolation_mode = (1,)
+        padding_mode = (0,)
+        align_corners = (False,)
+        tRes = torch.ops.aten.grid_sampler(
+            x, g, interpolation_mode[0], padding_mode[0], align_corners[0]
+        )
+        return tRes
+
+
+@register_test_case(module_factory=lambda: GridSamplerNearestNearTie())
+def GridSamplerNearestNearTie_basic(module, tu: TestUtils):
+    inp = torch.arange(1, 86, dtype=torch.float32).reshape(1, 1, 1, 85)
+    # In float32, x = 0.2 maps to source coordinate 50.500004, just above
+    # the tie at 50.5, so nearest mode picks pixel 51.
+    grd = torch.tensor([[[[0.2, 0.0]]]])
+    module.forward(inp, grd)
+
+
+class GridSamplerNearestTiesAlignCorners(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [None, ([1, 1, 3, 3], torch.float32, True), ([1, 1, 3, 2], torch.float32, True)]
+    )
+    def forward(self, x, g):
+        interpolation_mode = (1,)
+        padding_mode = (0,)
+        align_corners = (True,)
+        tRes = torch.ops.aten.grid_sampler(
+            x, g, interpolation_mode[0], padding_mode[0], align_corners[0]
+        )
+        return tRes
+
+
+@register_test_case(module_factory=lambda: GridSamplerNearestTiesAlignCorners())
+def GridSamplerNearestTiesAlignCorners_basic(module, tu: TestUtils):
+    inp = torch.arange(1, 10, dtype=torch.float32).reshape(1, 1, 3, 3)
+    # With align_corners, each grid point maps to source coordinate 0.5 or
+    # 1.5; nearest mode rounds them half to even.
+    grd = torch.tensor([[[[-0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]]])
+    module.forward(inp, grd)

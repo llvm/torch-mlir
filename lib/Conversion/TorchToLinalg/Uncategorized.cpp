@@ -4322,6 +4322,14 @@ public:
         arith::DivFOp::create(rewriter, loc, innerDim0d, twoFloat);
     Value innerDim1e =
         arith::DivFOp::create(rewriter, loc, innerDim1d, twoFloat);
+    Value innerDim0f =
+        arith::IndexCastOp::create(rewriter, loc, int64type, innerDim0a);
+    Value innerDim1f =
+        arith::IndexCastOp::create(rewriter, loc, int64type, innerDim1a);
+    Value innerDim0g =
+        arith::SIToFPOp::create(rewriter, loc, floatType, innerDim0f);
+    Value innerDim1g =
+        arith::SIToFPOp::create(rewriter, loc, floatType, innerDim1f);
     Value grid = adaptor.getGrid();
     auto gridType = cast<RankedTensorType>(grid.getType());
     auto gridRank = gridType.getRank();
@@ -4355,20 +4363,23 @@ public:
       return res;
     };
 
+    // Nearest mode rounds the source coordinate half to even, as PyTorch
+    // does, and takes `x` when the rounded coordinate equals `lower`.
     auto lambdaNearest = [&](OpBuilder &b, Location loc, Value x, Value y,
-                             Value d) -> Value {
-      Value halfConst = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getFloatAttr(floatType, 0.5));
+                             Value coord, Value lower) -> Value {
+      Value rounded = math::RoundEvenOp::create(b, loc, coord);
       Value checkClosest = arith::CmpFOp::create(
-          b, loc, arith::CmpFPredicate::OLT, d, halfConst);
+          b, loc, arith::CmpFPredicate::OEQ, rounded, lower);
       Value res = arith::SelectOp::create(b, loc, checkClosest, x, y);
       return res;
     };
 
     auto lambdaInterpolate = [&](OpBuilder &b, Location loc, Value iMode,
-                                 Value x, Value y, Value d) -> Value {
+                                 Value x, Value y, Value coord,
+                                 Value lower) -> Value {
+      Value d = arith::SubFOp::create(b, loc, coord, lower);
       Value linear = lambdaLinear(b, loc, x, y, d);
-      Value nearest = lambdaNearest(b, loc, x, y, d);
+      Value nearest = lambdaNearest(b, loc, x, y, coord, lower);
       Value zeroInt =
           arith::ConstantOp::create(b, loc, b.getIntegerAttr(int64type, 0));
       Value checkMode = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
@@ -4398,20 +4409,30 @@ public:
         [&](OpBuilder &b, Location loc, ValueRange args) {
           Value gr0 = args[1];
           Value gr1 = args[0];
-          Value gr0Half = arith::DivFOp::create(b, loc, gr0, twoFloat);
-          Value gr1Half = arith::DivFOp::create(b, loc, gr1, twoFloat);
-          Value gr0HalfSelect =
-              arith::SelectOp::create(b, loc, alignCorners, zeroFloat, gr0Half);
-          Value gr1HalfSelect =
-              arith::SelectOp::create(b, loc, alignCorners, zeroFloat, gr1Half);
+          // Unnormalize the grid to the coordinate PyTorch computes, so that
+          // nearest mode rounds the same value near a tie. Without
+          // align_corners this follows PyTorch's operation order,
+          // ((g + 1) * size - 1) / 2. With align_corners,
+          // (g + 1) * ((size - 1) / 2) equals PyTorch's
+          // ((g + 1) / 2) * (size - 1) because halving is exact.
           Value gplus0 = arith::AddFOp::create(b, loc, gr0, oneFloat);
           Value gplus1 = arith::AddFOp::create(b, loc, gr1, oneFloat);
-          Value gPlusMul0 = arith::MulFOp::create(b, loc, gplus0, innerDim0e);
-          Value gPlusMul1 = arith::MulFOp::create(b, loc, gplus1, innerDim1e);
-          Value result0 =
-              arith::AddFOp::create(b, loc, gPlusMul0, gr0HalfSelect);
-          Value result1 =
-              arith::AddFOp::create(b, loc, gPlusMul1, gr1HalfSelect);
+          Value aligned0 = arith::MulFOp::create(b, loc, gplus0, innerDim0e);
+          Value aligned1 = arith::MulFOp::create(b, loc, gplus1, innerDim1e);
+          Value gPlusMul0 = arith::MulFOp::create(b, loc, gplus0, innerDim0g);
+          Value gPlusMul1 = arith::MulFOp::create(b, loc, gplus1, innerDim1g);
+          Value gPlusMulSub0 =
+              arith::SubFOp::create(b, loc, gPlusMul0, oneFloat);
+          Value gPlusMulSub1 =
+              arith::SubFOp::create(b, loc, gPlusMul1, oneFloat);
+          Value unaligned0 =
+              arith::DivFOp::create(b, loc, gPlusMulSub0, twoFloat);
+          Value unaligned1 =
+              arith::DivFOp::create(b, loc, gPlusMulSub1, twoFloat);
+          Value result0 = arith::SelectOp::create(b, loc, alignCorners,
+                                                  aligned0, unaligned0);
+          Value result1 = arith::SelectOp::create(b, loc, alignCorners,
+                                                  aligned1, unaligned1);
           Value checkLowerBound0 = arith::CmpFOp::create(
               b, loc, arith::CmpFPredicate::OLT, result0, zeroFloat);
           Value checkLowerBound1 = arith::CmpFOp::create(
@@ -4478,14 +4499,12 @@ public:
                                                     zeroFloat, result11a);
           Value lw0a = arith::SIToFPOp::create(b, loc, floatType, lower0);
           Value lw1a = arith::SIToFPOp::create(b, loc, floatType, lower1);
-          Value d1 = arith::SubFOp::create(b, loc, result0, lw0a);
-          Value d0 = arith::SubFOp::create(b, loc, result1, lw1a);
-          Value resultScaled0 =
-              lambdaInterpolate(b, loc, interMode, result00b, result01b, d0);
-          Value resultScaled1 =
-              lambdaInterpolate(b, loc, interMode, result10b, result11b, d0);
+          Value resultScaled0 = lambdaInterpolate(b, loc, interMode, result00b,
+                                                  result01b, result1, lw1a);
+          Value resultScaled1 = lambdaInterpolate(b, loc, interMode, result10b,
+                                                  result11b, result1, lw1a);
           Value resultScaled = lambdaInterpolate(
-              b, loc, interMode, resultScaled0, resultScaled1, d1);
+              b, loc, interMode, resultScaled0, resultScaled1, result0, lw0a);
           linalg::YieldOp::create(b, loc, resultScaled);
         });
     rewriter.replaceOp(op, sGrid.getResults());
