@@ -288,28 +288,22 @@ func.func @test_qlinearconv_weight_per_channel_nobias(%arg0: !torch.vtensor<[1,2
 func.func @test_qlinearmatmul_2D(%arg0: !torch.vtensor<[2,4],ui8>, %arg1: !torch.vtensor<[1],f32>, %arg2: !torch.vtensor<[1],ui8>, %arg3: !torch.vtensor<[4,3],ui8>, %arg4: !torch.vtensor<[1],f32>, %arg5: !torch.vtensor<[1],ui8>, %arg6: !torch.vtensor<[1],f32>, %arg7: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,4],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>, !torch.vtensor<[4,3],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[2,3],ui8>
   // CHECK-DAG: %[[EMPTY:.+]] = torch.prim.ListConstruct  : () -> !torch.list<int>
-  // CHECK-DAG: %[[RESH0:.+]] = torch.aten.reshape %arg2, %[[EMPTY]] : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
-  // CHECK-DAG: %[[RESH1:.+]] = torch.aten.reshape %arg5, %[[EMPTY]] : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
-  // CHECK-DAG: %[[RESH2:.+]] = torch.aten.reshape %arg7, %[[EMPTY]] : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
-  // CHECK-DAG: %[[RESH3:.+]] = torch.aten.reshape %arg1, %[[EMPTY]] : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
-  // CHECK-DAG: %[[RESH4:.+]] = torch.aten.reshape %arg4, %[[EMPTY]] : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
-  // CHECK-DAG: %[[RESH5:.+]] = torch.aten.reshape %arg6, %[[EMPTY]] : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
+  // CHECK-DAG: %[[RESH0:.+]] = torch.aten.reshape %arg2, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[RESH1:.+]] = torch.aten.reshape %arg5, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[RESH2:.+]] = torch.aten.reshape %arg7, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[RESH3:.+]] = torch.aten.reshape %arg1, %{{.+}} : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
+  // CHECK-DAG: %[[RESH4:.+]] = torch.aten.reshape %arg4, %{{.+}} : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
+  // CHECK-DAG: %[[RESH5:.+]] = torch.aten.reshape %arg6, %{{.+}} : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
   // CHECK-DAG: %[[AZP:.+]] = torch.aten.item %[[RESH0]] : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK-DAG: %[[BZP:.+]] = torch.aten.item %[[RESH1]] : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %[[RESH2]] : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %[[RESH3]] : !torch.vtensor<[],f32> -> !torch.float
   // CHECK-DAG: %[[BSCALE:.+]] = torch.aten.item %[[RESH4]] : !torch.vtensor<[],f32> -> !torch.float
   // CHECK-DAG: %[[CCSCALE:.+]] = torch.aten.item %[[RESH5]] : !torch.vtensor<[],f32> -> !torch.float
-  // CHECK-DAG: %[[LHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[ASCALE]], %[[AZP]] : !torch.vtensor<[2,4],ui8>, !torch.float, !torch.int -> !torch.vtensor<[2,4],!torch.quint8>
-  // CHECK-DAG: %[[RHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg3, %[[BSCALE]], %[[BZP]] : !torch.vtensor<[4,3],ui8>, !torch.float, !torch.int -> !torch.vtensor<[4,3],!torch.quint8>
-  // CHECK: %[[MM:.+]] = torch.aten.mm %[[LHS]], %[[RHS]] : !torch.vtensor<[2,4],!torch.quint8>, !torch.vtensor<[4,3],!torch.quint8> -> !torch.vtensor<[2,3],si32>
-  // CHECK: %[[CSCALE:.+]] = torch.aten.mul.float %[[ASCALE]], %[[BSCALE]] : !torch.float, !torch.float -> !torch.float
-  // CHECK: %[[ZERO:.+]] = torch.constant.int 0
-  // CHECK: %[[QC:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[MM]], %[[CSCALE]], %[[ZERO]] : !torch.vtensor<[2,3],si32>, !torch.float, !torch.int -> !torch.vtensor<[2,3],!torch.qint32>
-  // CHECK: %[[FC:.+]] = torch.aten.dequantize.self %[[QC]] : !torch.vtensor<[2,3],!torch.qint32> -> !torch.vtensor<[2,3],f32>
-  // CHECK: %[[DTY:.+]] = torch.constant.int 13
-  // CHECK: %[[QO:.+]] = torch.aten.quantize_per_tensor %[[FC]], %[[CCSCALE]], %[[CZP]], %[[DTY]] : !torch.vtensor<[2,3],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[2,3],!torch.quint8>
-  // CHECK: %[[OUT:.+]] = torch.aten.int_repr %[[QO]] : !torch.vtensor<[2,3],!torch.quint8> -> !torch.vtensor<[2,3],ui8>
+  // CHECK-DAG: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg3, %[[BSCALE]], %[[BZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[4,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[4,3],f32>
+  // CHECK-DAG: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[ASCALE]], %[[AZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,4],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,4],f32>, !torch.vtensor<[4,3],f32> -> !torch.vtensor<[2,3],f32>
+  // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CCSCALE]], %[[CZP]], %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,3],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,3],ui8>
   // CHECK: return %[[OUT]]
   return %0 : !torch.vtensor<[2,3],ui8>
 }
@@ -320,28 +314,22 @@ func.func @test_qlinearmatmul_2D(%arg0: !torch.vtensor<[2,4],ui8>, %arg1: !torch
 func.func @test_qlinearmatmul_3D(%arg0: !torch.vtensor<[2,2,4],ui8>, %arg1: !torch.vtensor<[1],f32>, %arg2: !torch.vtensor<[1],ui8>, %arg3: !torch.vtensor<[2,4,3],ui8>, %arg4: !torch.vtensor<[1],f32>, %arg5: !torch.vtensor<[1],ui8>, %arg6: !torch.vtensor<[1],f32>, %arg7: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[2,2,3],ui8> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,2,4],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>, !torch.vtensor<[2,4,3],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[2,2,3],ui8>
   // CHECK-DAG: %[[EMPTY:.+]] = torch.prim.ListConstruct  : () -> !torch.list<int>
-  // CHECK-DAG: %[[RESH0:.+]] = torch.aten.reshape %arg2, %[[EMPTY]] : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
-  // CHECK-DAG: %[[RESH1:.+]] = torch.aten.reshape %arg5, %[[EMPTY]] : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
-  // CHECK-DAG: %[[RESH2:.+]] = torch.aten.reshape %arg7, %[[EMPTY]] : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
-  // CHECK-DAG: %[[RESH3:.+]] = torch.aten.reshape %arg1, %[[EMPTY]] : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
-  // CHECK-DAG: %[[RESH4:.+]] = torch.aten.reshape %arg4, %[[EMPTY]] : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
-  // CHECK-DAG: %[[RESH5:.+]] = torch.aten.reshape %arg6, %[[EMPTY]] : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
+  // CHECK-DAG: %[[RESH0:.+]] = torch.aten.reshape %arg2, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[RESH1:.+]] = torch.aten.reshape %arg5, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[RESH2:.+]] = torch.aten.reshape %arg7, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[RESH3:.+]] = torch.aten.reshape %arg1, %{{.+}} : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
+  // CHECK-DAG: %[[RESH4:.+]] = torch.aten.reshape %arg4, %{{.+}} : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
+  // CHECK-DAG: %[[RESH5:.+]] = torch.aten.reshape %arg6, %{{.+}} : !torch.vtensor<[1],f32>, !torch.list<int> -> !torch.vtensor<[],f32>
   // CHECK-DAG: %[[AZP:.+]] = torch.aten.item %[[RESH0]] : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK-DAG: %[[BZP:.+]] = torch.aten.item %[[RESH1]] : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %[[RESH2]] : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %[[RESH3]] : !torch.vtensor<[],f32> -> !torch.float
   // CHECK-DAG: %[[BSCALE:.+]] = torch.aten.item %[[RESH4]] : !torch.vtensor<[],f32> -> !torch.float
   // CHECK-DAG: %[[CCSCALE:.+]] = torch.aten.item %[[RESH5]] : !torch.vtensor<[],f32> -> !torch.float
-  // CHECK-DAG: %[[LHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[ASCALE]], %[[AZP]] : !torch.vtensor<[2,2,4],ui8>, !torch.float, !torch.int -> !torch.vtensor<[2,2,4],!torch.quint8>
-  // CHECK-DAG: %[[RHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg3, %[[BSCALE]], %[[BZP]] : !torch.vtensor<[2,4,3],ui8>, !torch.float, !torch.int -> !torch.vtensor<[2,4,3],!torch.quint8>
-  // CHECK: %[[MM:.+]] = torch.aten.bmm %[[LHS]], %[[RHS]] : !torch.vtensor<[2,2,4],!torch.quint8>, !torch.vtensor<[2,4,3],!torch.quint8> -> !torch.vtensor<[2,2,3],si32>
-  // CHECK: %[[CSCALE:.+]] = torch.aten.mul.float %[[ASCALE]], %[[BSCALE]] : !torch.float, !torch.float -> !torch.float
-  // CHECK: %[[ZERO:.+]] = torch.constant.int 0
-  // CHECK: %[[QC:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[MM]], %[[CSCALE]], %[[ZERO]] : !torch.vtensor<[2,2,3],si32>, !torch.float, !torch.int -> !torch.vtensor<[2,2,3],!torch.qint32>
-  // CHECK: %[[FC:.+]] = torch.aten.dequantize.self %[[QC]] : !torch.vtensor<[2,2,3],!torch.qint32> -> !torch.vtensor<[2,2,3],f32>
-  // CHECK: %[[DTY:.+]] = torch.constant.int 13
-  // CHECK: %[[QO:.+]] = torch.aten.quantize_per_tensor %[[FC]], %[[CCSCALE]], %[[CZP]], %[[DTY]] : !torch.vtensor<[2,2,3],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[2,2,3],!torch.quint8>
-  // CHECK: %[[OUT:.+]] = torch.aten.int_repr %[[QO]] : !torch.vtensor<[2,2,3],!torch.quint8> -> !torch.vtensor<[2,2,3],ui8>
+  // CHECK-DAG: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg3, %[[BSCALE]], %[[BZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,4,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,4,3],f32>
+  // CHECK-DAG: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[ASCALE]], %[[AZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,2,4],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,2,4],f32>
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,2,4],f32>, !torch.vtensor<[2,4,3],f32> -> !torch.vtensor<[2,2,3],f32>
+  // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CCSCALE]], %[[CZP]], %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,2,3],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,2,3],ui8>
   // CHECK: return %[[OUT]]
   return %0 : !torch.vtensor<[2,2,3],ui8>
 }
@@ -359,27 +347,373 @@ func.func @test_qlinearmatmul_3D(%arg0: !torch.vtensor<[2,2,4],ui8>, %arg1: !tor
 // CHECK-SAME:                                                           %[[C_ZERO_POINT:[0-9]+|[a-zA-Z$._-][a-zA-Z0-9$._-]*]]: !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,1024],ui8>
 func.func @test_qlinearmatmul_per_channel_quantization(%arg0: !torch.vtensor<[1,4096],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[4096,1024],si8>, %arg4: !torch.vtensor<[1024],f32>, %arg5: !torch.vtensor<[1024],si8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) ->  !torch.vtensor<[1,1024],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.opset_versions = {ai.onnx.contrib = 1000 : si64, ai.onnx.ml = 3 : si64, ai.onnx.preview.training = 1 : si64, ai.onnx.training = 1 : si64, com.microsoft = 1 : si64, com.microsoft.experimental = 1 : si64, com.microsoft.nchwc = 1 : si64, com.ms.internal.nhwc = 19 : si64, org.pytorch.aten = 1 : si64}, torch.onnx_meta.producer_name = "onnx.quantize", torch.onnx_meta.producer_version = "0.1.0"} {
   %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[1,4096],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[4096,1024],si8>, !torch.vtensor<[1024],f32>, !torch.vtensor<[1024],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,1024],ui8>
-  // CHECK: %[[EMPTY:.+]] = torch.prim.ListConstruct  : () -> !torch.list<int>
-  // CHECK: %[[AZP:.+]] = torch.aten.item %[[A_ZERO_POINT]] : !torch.vtensor<[],ui8> -> !torch.int
-  // CHECK: %[[CZP:.+]] = torch.aten.item %[[C_ZERO_POINT]] : !torch.vtensor<[],ui8> -> !torch.int
-  // CHECK: %[[ASCALE:.+]] = torch.aten.item %[[A_SCALE]] : !torch.vtensor<[],f32> -> !torch.float
-  // CHECK: %[[CSCALE:.+]] = torch.aten.item %[[C_SCALE]] : !torch.vtensor<[],f32> -> !torch.float
-  // CHECK: %[[NONE:.*]] = torch.constant.none
-  // CHECK: %[[FALSE:.*]] = torch.constant.bool false
-  // CHECK: %[[F32DTYPE:.*]] = torch.constant.int 6
-  // CHECK: %[[A_F32:.*]] = torch.aten.to.dtype %[[A]], %[[F32DTYPE]], %[[FALSE]], %[[FALSE]], %[[NONE]] : !torch.vtensor<[1,4096],ui8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,4096],f32>
-  // CHECK: %[[ALPHA:.*]] = torch.constant.float 1.000000e+00
-  // CHECK: %[[A_MINUS_ZP:.*]] = torch.aten.sub.Scalar %[[A_F32]], %[[AZP]], %[[ALPHA]] : !torch.vtensor<[1,4096],f32>, !torch.int, !torch.float -> !torch.vtensor<[1,4096],f32>
-  // CHECK: %[[LHS:.*]] = torch.aten.mul.Scalar %[[A_MINUS_ZP]], %[[ASCALE]] : !torch.vtensor<[1,4096],f32>, !torch.float -> !torch.vtensor<[1,4096],f32>
-  // CHECK: %[[B_F32:.*]] = torch.aten.to.dtype %[[B]], %[[F32DTYPE]], %[[FALSE]], %[[FALSE]], %[[NONE]] : !torch.vtensor<[4096,1024],si8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4096,1024],f32>
-  // CHECK: %[[B_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[B_F32]], %[[B_ZERO_POINT]], %[[ALPHA]] : !torch.vtensor<[4096,1024],f32>, !torch.vtensor<[1024],si8>, !torch.float -> !torch.vtensor<[4096,1024],f32>
-  // CHECK: %[[RHS:.*]] = torch.aten.mul.Tensor %[[B_MINUS_ZP]], %[[B_SCALE]] : !torch.vtensor<[4096,1024],f32>, !torch.vtensor<[1024],f32> -> !torch.vtensor<[4096,1024],f32>
-  // CHECK: %[[MM:.*]] = torch.aten.mm %[[LHS]], %[[RHS]] : !torch.vtensor<[1,4096],f32>, !torch.vtensor<[4096,1024],f32> -> !torch.vtensor<[1,1024],f32>
-  // CHECK: %[[DTYPE:.*]] = torch.constant.int 13
-  // CHECK: %[[QO:.*]] = torch.aten.quantize_per_tensor %[[MM]], %[[CSCALE]], %[[CZP]], %[[DTYPE]] : !torch.vtensor<[1,1024],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[1,1024],!torch.quint8>
-  // CHECK: %[[OUT:.*]] = torch.aten.int_repr %[[QO]] : !torch.vtensor<[1,1024],!torch.quint8> -> !torch.vtensor<[1,1024],ui8>
+  // CHECK-DAG: %[[AZP:.+]] = torch.aten.item %[[A_ZERO_POINT]] : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %[[C_ZERO_POINT]] : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %[[A_SCALE]] : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %[[C_SCALE]] : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK: torch.constant.int 6
+  // CHECK-NEXT: %[[AXIS:.+]] = torch.constant.int 1
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %[[B]], %[[B_SCALE]], %[[B_ZERO_POINT]], %[[AXIS]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[4096,1024],si8>, !torch.vtensor<[1024],f32>, !torch.vtensor<[1024],si8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[4096,1024],f32>
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %[[A]], %[[ASCALE]], %[[AZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[1,4096],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,4096],f32>
+  // CHECK: %[[MATMUL:.*]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[1,4096],f32>, !torch.vtensor<[4096,1024],f32> -> !torch.vtensor<[1,1024],f32>
+  // CHECK: %[[OUT:.*]] = torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CSCALE]], %[[CZP]], %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[1,1024],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1024],ui8>
   // CHECK: return %[[OUT]] : !torch.vtensor<[1,1024],ui8>
   return %0 : !torch.vtensor<[1,1024],ui8>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @test_qlinearmatmul_per_channel_quantization_2D_scale(
+// CHECK-SAME:      %[[A:[a-zA-Z0-9]+]]: !torch.vtensor<[2,4],ui8>,
+// CHECK-SAME:      %[[A_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[],f32>,
+// CHECK-SAME:      %[[A_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[],ui8>,
+// CHECK-SAME:      %[[B:[a-zA-Z0-9]+]]: !torch.vtensor<[4,3],ui8>,
+// CHECK-SAME:      %[[B_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[1,3],f32>,
+// CHECK-SAME:      %[[B_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[1,3],ui8>,
+func.func @test_qlinearmatmul_per_channel_quantization_2D_scale(%arg0: !torch.vtensor<[2,4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[4,3],ui8>, %arg4: !torch.vtensor<[1,3],f32>, %arg5: !torch.vtensor<[1,3],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[4,3],ui8>, !torch.vtensor<[1,3],f32>, !torch.vtensor<[1,3],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8>
+  // CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[AZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK: %[[SCALE_SHAPE:.+]] = torch.prim.ListConstruct %{{.+}} : (!torch.int) -> !torch.list<int>
+  // CHECK: %[[SCALE_1D:.+]] = torch.aten.reshape %[[B_SCALE]], %[[SCALE_SHAPE]] : !torch.vtensor<[1,3],f32>, !torch.list<int> -> !torch.vtensor<[3],f32>
+  // CHECK: %[[ZP_SHAPE:.+]] = torch.prim.ListConstruct %{{.+}} : (!torch.int) -> !torch.list<int>
+  // CHECK: %[[ZP_1D:.+]] = torch.aten.reshape %[[B_ZERO_POINT]], %[[ZP_SHAPE]] : !torch.vtensor<[1,3],ui8>, !torch.list<int> -> !torch.vtensor<[3],ui8>
+  // CHECK: %[[AXIS:.+]] = torch.constant.int 1
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %[[B]], %[[SCALE_1D]], %[[ZP_1D]], %[[AXIS]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[4,3],ui8>, !torch.vtensor<[3],f32>, !torch.vtensor<[3],ui8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[4,3],f32>
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %[[A]], %[[ASCALE]], %[[AZP]], {{.+}} -> !torch.vtensor<[2,4],f32>
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,4],f32>, !torch.vtensor<[4,3],f32> -> !torch.vtensor<[2,3],f32>
+  // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CSCALE]], %[[CZP]], {{.+}} -> !torch.vtensor<[2,3],ui8>
+  // CHECK: return %[[OUT]]
+  return %0 : !torch.vtensor<[2,3],ui8>
+}
+
+// -----
+
+// Batched per-column parameters of shape (B, 1, N) with B > 1 vary along two
+// dims of `b`. The transposed product Y^T = B^T * A^T is computed, so that
+// every transpose is done in the integer domain: `b` and its parameters are
+// transposed to the per-token layout, `a` is transposed, and the quantized
+// result is transposed back. The float part is a clean dq -> bmm -> q.
+// CHECK-LABEL: func.func @test_qlinearmatmul_per_channel_quantization_batched_params(
+// CHECK-SAME:      %[[A:[a-zA-Z0-9]+]]: !torch.vtensor<[2,2,4],ui8>,
+// CHECK-SAME:      %[[A_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[],f32>,
+// CHECK-SAME:      %[[A_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[],ui8>,
+// CHECK-SAME:      %[[B:[a-zA-Z0-9]+]]: !torch.vtensor<[2,4,3],si8>,
+// CHECK-SAME:      %[[B_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[2,1,3],f32>,
+// CHECK-SAME:      %[[B_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[2,1,3],si8>,
+func.func @test_qlinearmatmul_per_channel_quantization_batched_params(%arg0: !torch.vtensor<[2,2,4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[2,4,3],si8>, %arg4: !torch.vtensor<[2,1,3],f32>, %arg5: !torch.vtensor<[2,1,3],si8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,2,4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[2,4,3],si8>, !torch.vtensor<[2,1,3],f32>, !torch.vtensor<[2,1,3],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,2,3],ui8>
+  // CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[AZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-NOT: torch.aten.sub.Tensor
+  // CHECK-NOT: torch.aten.flatten.using_ints
+  // CHECK: %[[A_T:.+]] = torch.aten.transpose.int %[[A]], {{.+}} -> !torch.vtensor<[2,4,2],ui8>
+  // CHECK: %[[A_DQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %[[A_T]], %[[ASCALE]], %[[AZP]], {{.+}} -> !torch.vtensor<[2,4,2],f32>
+  // CHECK: %[[B_T:.+]] = torch.aten.transpose.int %[[B]], {{.+}} -> !torch.vtensor<[2,3,4],si8>
+  // CHECK: %[[S_T:.+]] = torch.aten.transpose.int %[[B_SCALE]], {{.+}} -> !torch.vtensor<[2,3,1],f32>
+  // CHECK: %[[Z_T:.+]] = torch.aten.transpose.int %[[B_ZERO_POINT]], {{.+}} -> !torch.vtensor<[2,3,1],si8>
+  // CHECK: %[[B_DQ:.+]] = torch.quantized_decomposed.dequantize_per_token %[[B_T]], %[[S_T]], %[[Z_T]], {{.+}} -> !torch.vtensor<[2,3,4],f32>
+  // CHECK-NOT: torch.aten.transpose.int
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[B_DQ]], %[[A_DQ]] : !torch.vtensor<[2,3,4],f32>, !torch.vtensor<[2,4,2],f32> -> !torch.vtensor<[2,3,2],f32>
+  // CHECK-NOT: torch.aten.transpose.int
+  // CHECK: %[[Q:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CSCALE]], %[[CZP]], {{.+}} -> !torch.vtensor<[2,3,2],ui8>
+  // CHECK: %[[OUT:.+]] = torch.aten.transpose.int %[[Q]], {{.+}} : !torch.vtensor<[2,3,2],ui8>, !torch.int, !torch.int -> !torch.vtensor<[2,2,3],ui8>
+  // CHECK: return %[[OUT]]
+  return %0 : !torch.vtensor<[2,2,3],ui8>
+}
+
+// -----
+
+// Per-row quantization of `a` with a 1-D scale of length M.
+// CHECK-LABEL: func.func @test_qlinearmatmul_per_row_a_1d(
+// CHECK-SAME:      %[[A:[a-zA-Z0-9]+]]: !torch.vtensor<[2,4],ui8>,
+// CHECK-SAME:      %[[A_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[2],f32>,
+// CHECK-SAME:      %[[A_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[2],ui8>,
+func.func @test_qlinearmatmul_per_row_a_1d(%arg0: !torch.vtensor<[2,4],ui8>, %arg1: !torch.vtensor<[2],f32>, %arg2: !torch.vtensor<[2],ui8>, %arg3: !torch.vtensor<[4,3],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,4],ui8>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],ui8>, !torch.vtensor<[4,3],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8>
+  // CHECK-DAG: %[[BSCALE:.+]] = torch.aten.item %arg4 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[BZP:.+]] = torch.aten.item %arg5 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-NOT: torch.aten.reshape %[[A_SCALE]]
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg3, %[[BSCALE]], %[[BZP]], {{.+}} -> !torch.vtensor<[4,3],f32>
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %[[A]], %[[A_SCALE]], %[[A_ZERO_POINT]], %int0{{(_[0-9]+)?}}, {{.+}} -> !torch.vtensor<[2,4],f32>
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,4],f32>, !torch.vtensor<[4,3],f32> -> !torch.vtensor<[2,3],f32>
+  // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CSCALE]], %[[CZP]], {{.+}} -> !torch.vtensor<[2,3],ui8>
+  // CHECK: return %[[OUT]]
+  return %0 : !torch.vtensor<[2,3],ui8>
+}
+
+// -----
+
+// Per-row quantization of `a` with an (M, 1) scale.
+// CHECK-LABEL: func.func @test_qlinearmatmul_per_row_a_2d(
+// CHECK-SAME:      %[[A:[a-zA-Z0-9]+]]: !torch.vtensor<[2,4],ui8>,
+// CHECK-SAME:      %[[A_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[2,1],f32>,
+// CHECK-SAME:      %[[A_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[2,1],ui8>,
+func.func @test_qlinearmatmul_per_row_a_2d(%arg0: !torch.vtensor<[2,4],ui8>, %arg1: !torch.vtensor<[2,1],f32>, %arg2: !torch.vtensor<[2,1],ui8>, %arg3: !torch.vtensor<[4,3],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,4],ui8>, !torch.vtensor<[2,1],f32>, !torch.vtensor<[2,1],ui8>, !torch.vtensor<[4,3],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8>
+  // CHECK: %[[SCALE1D:.+]] = torch.aten.reshape %[[A_SCALE]], {{.+}} -> !torch.vtensor<[2],f32>
+  // CHECK: %[[ZP1D:.+]] = torch.aten.reshape %[[A_ZERO_POINT]], {{.+}} -> !torch.vtensor<[2],ui8>
+  // CHECK-DAG: %[[BSCALE:.+]] = torch.aten.item %arg4 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[BZP:.+]] = torch.aten.item %arg5 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg3, %[[BSCALE]], %[[BZP]], {{.+}} -> !torch.vtensor<[4,3],f32>
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %[[A]], %[[SCALE1D]], %[[ZP1D]], %int0{{(_[0-9]+)?}}, {{.+}} -> !torch.vtensor<[2,4],f32>
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,4],f32>, !torch.vtensor<[4,3],f32> -> !torch.vtensor<[2,3],f32>
+  // CHECK: torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CSCALE]], %[[CZP]], {{.+}} -> !torch.vtensor<[2,3],ui8>
+  return %0 : !torch.vtensor<[2,3],ui8>
+}
+
+// -----
+
+// Batched per-row quantization parameters (B, M, 1) with B > 1 already have
+// the per-token layout, so `a` is dequantized directly with a single
+// dequantize_per_token op (no transpose or reshape is needed).
+// CHECK-LABEL: func.func @test_qlinearmatmul_per_row_a_batched_params(
+// CHECK-SAME:      %[[A:[a-zA-Z0-9]+]]: !torch.vtensor<[2,2,4],ui8>,
+// CHECK-SAME:      %[[A_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[2,2,1],f32>,
+// CHECK-SAME:      %[[A_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[2,2,1],ui8>,
+func.func @test_qlinearmatmul_per_row_a_batched_params(%arg0: !torch.vtensor<[2,2,4],ui8>, %arg1: !torch.vtensor<[2,2,1],f32>, %arg2: !torch.vtensor<[2,2,1],ui8>, %arg3: !torch.vtensor<[2,4,3],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,2,4],ui8>, !torch.vtensor<[2,2,1],f32>, !torch.vtensor<[2,2,1],ui8>, !torch.vtensor<[2,4,3],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,2,3],ui8>
+  // CHECK-NOT: torch.aten.sub.Tensor
+  // CHECK-NOT: torch.aten.transpose.int
+  // CHECK-NOT: torch.aten.flatten.using_ints
+  // CHECK-NOT: torch.aten.expand
+  // CHECK-DAG: %[[BSCALE:.+]] = torch.aten.item %arg4 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[BZP:.+]] = torch.aten.item %arg5 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg3, %[[BSCALE]], %[[BZP]], {{.+}} -> !torch.vtensor<[2,4,3],f32>
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_token %[[A]], %[[A_SCALE]], %[[A_ZERO_POINT]], {{.+}} -> !torch.vtensor<[2,2,4],f32>
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : {{.+}} -> !torch.vtensor<[2,2,3],f32>
+  // CHECK: torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CSCALE]], %[[CZP]], {{.+}} -> !torch.vtensor<[2,2,3],ui8>
+  return %0 : !torch.vtensor<[2,2,3],ui8>
+}
+
+// -----
+
+// Per-row quantization of `a` combined with per-column quantization of `b`.
+// CHECK-LABEL: func.func @test_qlinearmatmul_per_row_a_per_column_b(
+// CHECK-SAME:      %[[A:[a-zA-Z0-9]+]]: !torch.vtensor<[2,4],ui8>,
+// CHECK-SAME:      %[[A_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[2],f32>,
+// CHECK-SAME:      %[[A_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[2],ui8>,
+// CHECK-SAME:      %[[B:[a-zA-Z0-9]+]]: !torch.vtensor<[4,3],si8>,
+// CHECK-SAME:      %[[B_SCALE:[a-zA-Z0-9]+]]: !torch.vtensor<[3],f32>,
+// CHECK-SAME:      %[[B_ZERO_POINT:[a-zA-Z0-9]+]]: !torch.vtensor<[3],si8>,
+func.func @test_qlinearmatmul_per_row_a_per_column_b(%arg0: !torch.vtensor<[2,4],ui8>, %arg1: !torch.vtensor<[2],f32>, %arg2: !torch.vtensor<[2],ui8>, %arg3: !torch.vtensor<[4,3],si8>, %arg4: !torch.vtensor<[3],f32>, %arg5: !torch.vtensor<[3],si8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,4],ui8>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],ui8>, !torch.vtensor<[4,3],si8>, !torch.vtensor<[3],f32>, !torch.vtensor<[3],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8>
+  // CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %[[B]], %[[B_SCALE]], %[[B_ZERO_POINT]], %int1{{(_[0-9]+)?}}, {{.+}} -> !torch.vtensor<[4,3],f32>
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %[[A]], %[[A_SCALE]], %[[A_ZERO_POINT]], %int0{{(_[0-9]+)?}}, {{.+}} -> !torch.vtensor<[2,4],f32>
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,4],f32>, !torch.vtensor<[4,3],f32> -> !torch.vtensor<[2,3],f32>
+  // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CSCALE]], %[[CZP]], {{.+}} -> !torch.vtensor<[2,3],ui8>
+  // CHECK: return %[[OUT]]
+  return %0 : !torch.vtensor<[2,3],ui8>
+}
+
+// -----
+
+// A dynamic batch dim of `b` is read with aten.size.int (on the transposed
+// integer `b`) to build the expand sizes of the parameters. Dynamic dims are
+// kept in the swapped intermediate result types.
+// CHECK-LABEL: func.func @test_qlinearmatmul_dynamic_batch_batched_params
+// CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[AZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK: %[[A_T:.+]] = torch.aten.transpose.int %arg0, {{.*}} -> !torch.vtensor<[?,2,4,2],ui8>
+// CHECK: %[[A_DQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %[[A_T]], %[[ASCALE]], %[[AZP]], {{.*}} -> !torch.vtensor<[?,2,4,2],f32>
+// CHECK: %[[T:.+]] = torch.aten.transpose.int %arg3, {{.*}} -> !torch.vtensor<[?,2,3,4],ui8>
+// CHECK: %[[S_T:.+]] = torch.aten.transpose.int %arg4, {{.*}} -> !torch.vtensor<[1,2,3,1],f32>
+// CHECK: %[[Z_T:.+]] = torch.aten.transpose.int %arg5, {{.*}} -> !torch.vtensor<[1,2,3,1],ui8>
+// CHECK: %[[D0:.+]] = torch.aten.size.int %[[T]], {{.*}} -> !torch.int
+// CHECK: %[[SIZES:.+]] = torch.prim.ListConstruct %[[D0]], {{.*}} -> !torch.list<int>
+// CHECK: %[[S:.+]] = torch.aten.expand %[[S_T]], %[[SIZES]], {{.*}} -> !torch.vtensor<[?,2,3,1],f32>
+// CHECK: %[[Z:.+]] = torch.aten.expand %[[Z_T]], {{.*}} -> !torch.vtensor<[?,2,3,1],ui8>
+// CHECK: %[[B_DQ:.+]] = torch.quantized_decomposed.dequantize_per_token %[[T]], %[[S]], %[[Z]], {{.*}} -> !torch.vtensor<[?,2,3,4],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[C:.+]] = torch.aten.matmul %[[B_DQ]], %[[A_DQ]] : !torch.vtensor<[?,2,3,4],f32>, !torch.vtensor<[?,2,4,2],f32> -> !torch.vtensor<[?,2,3,2],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[Q:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[C]], %[[CSCALE]], %[[CZP]], {{.*}} -> !torch.vtensor<[?,2,3,2],ui8>
+// CHECK: %[[Y:.+]] = torch.aten.transpose.int %[[Q]], {{.*}} -> !torch.vtensor<[?,2,2,3],ui8>
+// CHECK: return %[[Y]]
+func.func @test_qlinearmatmul_dynamic_batch_batched_params(%arg0: !torch.vtensor<[?,2,2,4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[?,2,4,3],ui8>, %arg4: !torch.vtensor<[1,2,1,3],f32>, %arg5: !torch.vtensor<[1,2,1,3],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[?,2,2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[?,2,2,4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[?,2,4,3],ui8>, !torch.vtensor<[1,2,1,3],f32>, !torch.vtensor<[1,2,1,3],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[?,2,2,3],ui8>
+  return %0 : !torch.vtensor<[?,2,2,3],ui8>
+}
+
+// -----
+
+// Batched `b` parameters of shape [3,1,5] on a rank-4 `b` [2,3,4,5] have
+// fewer dims than `b`. They are reshaped to [1,3,1,5] (leading 1-dims added),
+// transposed to [1,3,5,1] and expanded to [2,3,5,1] for dequantize_per_token.
+// CHECK-LABEL: func.func @test_qlinearmatmul_4d_lower_rank_batched_params_b
+// CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[AZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK: %[[S_R:.+]] = torch.aten.reshape %arg4, {{.*}} -> !torch.vtensor<[1,3,1,5],f32>
+// CHECK: %[[Z_R:.+]] = torch.aten.reshape %arg5, {{.*}} -> !torch.vtensor<[1,3,1,5],ui8>
+// CHECK: %[[A_T:.+]] = torch.aten.transpose.int %arg0, {{.*}} -> !torch.vtensor<[2,3,4,2],ui8>
+// CHECK: %[[A_DQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %[[A_T]], %[[ASCALE]], %[[AZP]], {{.*}} -> !torch.vtensor<[2,3,4,2],f32>
+// CHECK: %[[T:.+]] = torch.aten.transpose.int %arg3, {{.*}} -> !torch.vtensor<[2,3,5,4],ui8>
+// CHECK: %[[S_T:.+]] = torch.aten.transpose.int %[[S_R]], {{.*}} -> !torch.vtensor<[1,3,5,1],f32>
+// CHECK: %[[Z_T:.+]] = torch.aten.transpose.int %[[Z_R]], {{.*}} -> !torch.vtensor<[1,3,5,1],ui8>
+// CHECK: %[[S:.+]] = torch.aten.expand %[[S_T]], {{.*}} -> !torch.vtensor<[2,3,5,1],f32>
+// CHECK: %[[Z:.+]] = torch.aten.expand %[[Z_T]], {{.*}} -> !torch.vtensor<[2,3,5,1],ui8>
+// CHECK: %[[B_DQ:.+]] = torch.quantized_decomposed.dequantize_per_token %[[T]], %[[S]], %[[Z]], {{.*}} -> !torch.vtensor<[2,3,5,4],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[C:.+]] = torch.aten.matmul %[[B_DQ]], %[[A_DQ]] : !torch.vtensor<[2,3,5,4],f32>, !torch.vtensor<[2,3,4,2],f32> -> !torch.vtensor<[2,3,5,2],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[Q:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[C]], %[[CSCALE]], %[[CZP]], {{.*}} -> !torch.vtensor<[2,3,5,2],ui8>
+// CHECK: %[[Y:.+]] = torch.aten.transpose.int %[[Q]], {{.*}} -> !torch.vtensor<[2,3,2,5],ui8>
+// CHECK: return %[[Y]]
+func.func @test_qlinearmatmul_4d_lower_rank_batched_params_b(%arg0: !torch.vtensor<[2,3,2,4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[2,3,4,5],ui8>, %arg4: !torch.vtensor<[3,1,5],f32>, %arg5: !torch.vtensor<[3,1,5],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3,2,5],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,3,2,4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[2,3,4,5],ui8>, !torch.vtensor<[3,1,5],f32>, !torch.vtensor<[3,1,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3,2,5],ui8>
+  return %0 : !torch.vtensor<[2,3,2,5],ui8>
+}
+
+// -----
+
+// A 1-D x 1-D product (dot product) is lowered to aten.matmul with a rank-0 result.
+// CHECK-LABEL: func.func @test_qlinearmatmul_1d_a_1d_b
+// CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[AZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK-DAG: %[[BSCALE:.+]] = torch.aten.item %arg4 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[BZP:.+]] = torch.aten.item %arg5 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK-DAG: %[[B:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg3, %[[BSCALE]], %[[BZP]], {{.*}} -> !torch.vtensor<[4],f32>
+// CHECK-DAG: %[[A:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[ASCALE]], %[[AZP]], {{.*}} -> !torch.vtensor<[4],f32>
+// CHECK-NOT: torch.aten.mm
+// CHECK-NOT: torch.aten.bmm
+// CHECK: %[[C:.+]] = torch.aten.matmul %[[A]], %[[B]] : !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32> -> !torch.vtensor<[],f32>
+// CHECK: %[[Y:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[C]], %[[CSCALE]], %[[CZP]], {{.*}} -> !torch.vtensor<[],ui8>
+// CHECK: return %[[Y]]
+func.func @test_qlinearmatmul_1d_a_1d_b(%arg0: !torch.vtensor<[4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[4],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[],ui8>
+  return %0 : !torch.vtensor<[],ui8>
+}
+
+// -----
+
+// Per-row `a` (a_scale [M]) with batched `b` parameters: after the integer
+// transpose of `a` the per-row parameters become per-channel along the last
+// dim of aT (axis = rank(a) - 1 = 2).
+// CHECK-LABEL: func.func @test_qlinearmatmul_per_row_a_batched_b
+// CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK-NOT: torch.aten.reshape
+// CHECK: %[[A_T:.+]] = torch.aten.transpose.int %arg0, {{.*}} -> !torch.vtensor<[2,4,2],ui8>
+// CHECK: %[[AXIS:.+]] = torch.constant.int 2{{$}}
+// CHECK: %[[A_DQ:.+]] = torch.quantized_decomposed.dequantize_per_channel %[[A_T]], %arg1, %arg2, %[[AXIS]], {{.*}} : !torch.vtensor<[2,4,2],ui8>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],ui8>, {{.*}} -> !torch.vtensor<[2,4,2],f32>
+// CHECK: %[[T:.+]] = torch.aten.transpose.int %arg3, {{.*}} -> !torch.vtensor<[2,3,4],si8>
+// CHECK: %[[S:.+]] = torch.aten.transpose.int %arg4, {{.*}} -> !torch.vtensor<[2,3,1],f32>
+// CHECK: %[[Z:.+]] = torch.aten.transpose.int %arg5, {{.*}} -> !torch.vtensor<[2,3,1],si8>
+// CHECK: %[[B_DQ:.+]] = torch.quantized_decomposed.dequantize_per_token %[[T]], %[[S]], %[[Z]], {{.*}} -> !torch.vtensor<[2,3,4],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[C:.+]] = torch.aten.matmul %[[B_DQ]], %[[A_DQ]] : !torch.vtensor<[2,3,4],f32>, !torch.vtensor<[2,4,2],f32> -> !torch.vtensor<[2,3,2],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[Q:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[C]], %[[CSCALE]], %[[CZP]], {{.*}} -> !torch.vtensor<[2,3,2],ui8>
+// CHECK: %[[Y:.+]] = torch.aten.transpose.int %[[Q]], {{.*}} -> !torch.vtensor<[2,2,3],ui8>
+// CHECK: return %[[Y]]
+func.func @test_qlinearmatmul_per_row_a_batched_b(%arg0: !torch.vtensor<[2,2,4],ui8>, %arg1: !torch.vtensor<[2],f32>, %arg2: !torch.vtensor<[2],ui8>, %arg3: !torch.vtensor<[2,4,3],si8>, %arg4: !torch.vtensor<[2,1,3],f32>, %arg5: !torch.vtensor<[2,1,3],si8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,2,4],ui8>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],ui8>, !torch.vtensor<[2,4,3],si8>, !torch.vtensor<[2,1,3],f32>, !torch.vtensor<[2,1,3],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,2,3],ui8>
+  return %0 : !torch.vtensor<[2,2,3],ui8>
+}
+
+// -----
+
+// A 1-D `a` with batched `b` parameters: `a` [4] is unsqueezed to a [4,1]
+// column in the integer domain, so the matmul is N-D x 2-D
+// (B^T [2,3,4] x [4,1] -> [2,3,1]), which TorchToLinalg can lower. The
+// trailing unit dim is squeezed after the quantize, again in the integer
+// domain. There is no transpose of `a` or of the output.
+// CHECK-LABEL: func.func @test_qlinearmatmul_1d_a_batched_b
+// CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[AZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK: %[[A_COL:.+]] = torch.aten.unsqueeze %arg0, {{.*}} : !torch.vtensor<[4],ui8>, !torch.int -> !torch.vtensor<[4,1],ui8>
+// CHECK: %[[A_DQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %[[A_COL]], %[[ASCALE]], %[[AZP]], {{.*}} -> !torch.vtensor<[4,1],f32>
+// CHECK: %[[T:.+]] = torch.aten.transpose.int %arg3, {{.*}} -> !torch.vtensor<[2,3,4],si8>
+// CHECK: %[[S:.+]] = torch.aten.transpose.int %arg4, {{.*}} -> !torch.vtensor<[2,3,1],f32>
+// CHECK: %[[Z:.+]] = torch.aten.transpose.int %arg5, {{.*}} -> !torch.vtensor<[2,3,1],si8>
+// CHECK: %[[B_DQ:.+]] = torch.quantized_decomposed.dequantize_per_token %[[T]], %[[S]], %[[Z]], {{.*}} -> !torch.vtensor<[2,3,4],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK-NOT: torch.aten.squeeze
+// CHECK: %[[C:.+]] = torch.aten.matmul %[[B_DQ]], %[[A_DQ]] : !torch.vtensor<[2,3,4],f32>, !torch.vtensor<[4,1],f32> -> !torch.vtensor<[2,3,1],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK-NOT: torch.aten.squeeze
+// CHECK: %[[Q:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[C]], %[[CSCALE]], %[[CZP]], {{.*}} -> !torch.vtensor<[2,3,1],ui8>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[Y:.+]] = torch.aten.squeeze.dim %[[Q]], {{.*}} : !torch.vtensor<[2,3,1],ui8>, !torch.int -> !torch.vtensor<[2,3],ui8>
+// CHECK: return %[[Y]] : !torch.vtensor<[2,3],ui8>
+func.func @test_qlinearmatmul_1d_a_batched_b(%arg0: !torch.vtensor<[4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[2,4,3],si8>, %arg4: !torch.vtensor<[2,1,3],f32>, %arg5: !torch.vtensor<[2,1,3],si8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[2,4,3],si8>, !torch.vtensor<[2,1,3],f32>, !torch.vtensor<[2,1,3],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8>
+  return %0 : !torch.vtensor<[2,3],ui8>
+}
+
+// -----
+
+// Both `a` and `b` have batched parameters. There is no clean PT2E form for
+// this case (dequantize_per_token needs K as the last dim of both operands),
+// so it keeps the A * B form with a single f32 transpose after the
+// dequantize of `b`. This test locks in that this f32 transpose is the only
+// op between the dequantize ops and the matmul, and that `a` is dequantized
+// directly with dequantize_per_token.
+// CHECK-LABEL: func.func @test_qlinearmatmul_batched_a_batched_b
+// CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],f32> -> !torch.float
+// CHECK-DAG: %[[CZP:.+]] = torch.aten.item %arg7 : !torch.vtensor<[],ui8> -> !torch.int
+// CHECK: %[[T:.+]] = torch.aten.transpose.int %arg3, {{.*}} -> !torch.vtensor<[2,3,4],si8>
+// CHECK: %[[S:.+]] = torch.aten.transpose.int %arg4, {{.*}} -> !torch.vtensor<[2,3,1],f32>
+// CHECK: %[[Z:.+]] = torch.aten.transpose.int %arg5, {{.*}} -> !torch.vtensor<[2,3,1],si8>
+// CHECK: %[[B_DQ_T:.+]] = torch.quantized_decomposed.dequantize_per_token %[[T]], %[[S]], %[[Z]], {{.*}} -> !torch.vtensor<[2,3,4],f32>
+// CHECK: %[[B_DQ:.+]] = torch.aten.transpose.int %[[B_DQ_T]], {{.*}} : !torch.vtensor<[2,3,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,4,3],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[A_DQ:.+]] = torch.quantized_decomposed.dequantize_per_token %arg0, %arg1, %arg2, {{.*}} -> !torch.vtensor<[2,2,4],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[C:.+]] = torch.aten.matmul %[[A_DQ]], %[[B_DQ]] : !torch.vtensor<[2,2,4],f32>, !torch.vtensor<[2,4,3],f32> -> !torch.vtensor<[2,2,3],f32>
+// CHECK-NOT: torch.aten.transpose.int
+// CHECK: %[[Y:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[C]], %[[CSCALE]], %[[CZP]], {{.*}} -> !torch.vtensor<[2,2,3],ui8>
+// CHECK: return %[[Y]]
+func.func @test_qlinearmatmul_batched_a_batched_b(%arg0: !torch.vtensor<[2,2,4],ui8>, %arg1: !torch.vtensor<[2,2,1],f32>, %arg2: !torch.vtensor<[2,2,1],ui8>, %arg3: !torch.vtensor<[2,4,3],si8>, %arg4: !torch.vtensor<[2,1,3],f32>, %arg5: !torch.vtensor<[2,1,3],si8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,2,4],ui8>, !torch.vtensor<[2,2,1],f32>, !torch.vtensor<[2,2,1],ui8>, !torch.vtensor<[2,4,3],si8>, !torch.vtensor<[2,1,3],f32>, !torch.vtensor<[2,1,3],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,2,3],ui8>
+  return %0 : !torch.vtensor<[2,2,3],ui8>
+}
+
+// -----
+
+// Scales may be float16 since opset 21. The scale dtype does not affect the
+// compute type: the dequantize -> matmul -> quantize sequence is still f32.
+// CHECK-LABEL: func.func @test_qlinearmatmul_2D_f16_scales(
+func.func @test_qlinearmatmul_2D_f16_scales(%arg0: !torch.vtensor<[2,4],ui8>, %arg1: !torch.vtensor<[1],f16>, %arg2: !torch.vtensor<[1],ui8>, %arg3: !torch.vtensor<[4,3],ui8>, %arg4: !torch.vtensor<[1],f16>, %arg5: !torch.vtensor<[1],ui8>, %arg6: !torch.vtensor<[1],f16>, %arg7: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 3 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,4],ui8>, !torch.vtensor<[1],f16>, !torch.vtensor<[1],ui8>, !torch.vtensor<[4,3],ui8>, !torch.vtensor<[1],f16>, !torch.vtensor<[1],ui8>, !torch.vtensor<[1],f16>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[2,3],ui8>
+  // CHECK-DAG: %[[RESH_A:.+]] = torch.aten.reshape %arg1, %{{.+}} : !torch.vtensor<[1],f16>, !torch.list<int> -> !torch.vtensor<[],f16>
+  // CHECK-DAG: %[[RESH_B:.+]] = torch.aten.reshape %arg4, %{{.+}} : !torch.vtensor<[1],f16>, !torch.list<int> -> !torch.vtensor<[],f16>
+  // CHECK-DAG: %[[RESH_C:.+]] = torch.aten.reshape %arg6, %{{.+}} : !torch.vtensor<[1],f16>, !torch.list<int> -> !torch.vtensor<[],f16>
+  // CHECK-DAG: %[[ASCALE:.+]] = torch.aten.item %[[RESH_A]] : !torch.vtensor<[],f16> -> !torch.float
+  // CHECK-DAG: %[[BSCALE:.+]] = torch.aten.item %[[RESH_B]] : !torch.vtensor<[],f16> -> !torch.float
+  // CHECK-DAG: %[[CSCALE:.+]] = torch.aten.item %[[RESH_C]] : !torch.vtensor<[],f16> -> !torch.float
+  // CHECK-DAG: %[[RESH_AZP:.+]] = torch.aten.reshape %arg2, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[RESH_BZP:.+]] = torch.aten.reshape %arg5, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[RESH_CZP:.+]] = torch.aten.reshape %arg7, %{{.+}} : !torch.vtensor<[1],ui8>, !torch.list<int> -> !torch.vtensor<[],ui8>
+  // CHECK-DAG: %[[AZP:.+]] = torch.aten.item %[[RESH_AZP]] : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[BZP:.+]] = torch.aten.item %[[RESH_BZP]] : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[CZP:.+]] = torch.aten.item %[[RESH_CZP]] : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK-DAG: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg3, %[[BSCALE]], %[[BZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[4,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[4,3],f32>
+  // CHECK-DAG: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[ASCALE]], %[[AZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,4],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
+  // CHECK: %[[MATMUL:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,4],f32>, !torch.vtensor<[4,3],f32> -> !torch.vtensor<[2,3],f32>
+  // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[MATMUL]], %[[CSCALE]], %[[CZP]], %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,3],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,3],ui8>
+  // CHECK: return %[[OUT]]
+  return %0 : !torch.vtensor<[2,3],ui8>
 }
 
 // -----
