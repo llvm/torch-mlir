@@ -1202,6 +1202,9 @@ LogicalResult OnnxGruExpander(OpBinder binder,
   if (binder.s64IntegerAttr(layout, "layout", 0))
     return rewriter.notifyMatchFailure(binder.op,
                                        "Unsupported layout attribute type.");
+  if (layout < 0 || layout > 1)
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "Unsupported layout attribute value.");
   if (failed(checkPerDirectionShapes(binder, rewriter, num_directions, layout,
                                      /*numGates=*/3, hidden_size)))
     return failure();
