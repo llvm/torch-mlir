@@ -34,20 +34,52 @@
 // CHECK-NEXT: %[[UX:.*]] = arith.divf %[[SX]], %[[TWO]] : f32
 // CHECK-NEXT: %[[COORD0:.*]] = arith.select %[[ALIGN]], %[[AY]], %[[UY]] : f32
 // CHECK-NEXT: %[[COORD1:.*]] = arith.select %[[ALIGN]], %[[AX]], %[[UX]] : f32
-// CHECK-NEXT: %[[LT0:.*]] = arith.cmpf olt, %[[COORD0]], %[[ZERO]] : f32
-// CHECK-NEXT: %[[LT1:.*]] = arith.cmpf olt, %[[COORD1]], %[[ZERO]] : f32
-// CHECK-NEXT: arith.fptosi %[[COORD0]] : f32 to i64
-// CHECK-NEXT: arith.fptosi %[[COORD1]] : f32 to i64
-// CHECK: %[[LOWER0:.*]] = arith.select %[[LT0]], %{{.*}}, %{{.*}} : i64
-// CHECK-NEXT: %[[LOWER1:.*]] = arith.select %[[LT1]], %{{.*}}, %{{.*}} : i64
-// CHECK: %[[V00:.*]] = arith.select %[[LT1]], %[[ZERO]], %{{.*}} : f32
-// CHECK: %[[V01:.*]] = arith.select %[[LT0]], %[[ZERO]], %{{.*}} : f32
-// CHECK: %[[V10:.*]] = arith.select %[[LT1]], %[[ZERO]], %{{.*}} : f32
-// CHECK: tensor.extract
-// CHECK-NEXT: arith.select
-// CHECK-NEXT: %[[V11:.*]] = arith.select %{{.*}}, %[[ZERO]], %{{.*}} : f32
-// CHECK-NEXT: %[[LOWERF0:.*]] = arith.sitofp %[[LOWER0]] : i64 to f32
-// CHECK-NEXT: %[[LOWERF1:.*]] = arith.sitofp %[[LOWER1]] : i64 to f32
+// CHECK-NEXT: %[[LOWERF0:.*]] = math.floor %[[COORD0]] : f32
+// CHECK-NEXT: %[[LOWERF1:.*]] = math.floor %[[COORD1]] : f32
+// CHECK-NEXT: %[[LOWER0:.*]] = arith.fptosi %[[LOWERF0]] : f32 to i64
+// CHECK-NEXT: %[[LOWER1:.*]] = arith.fptosi %[[LOWERF1]] : f32 to i64
+// CHECK-NEXT: %[[C0I:.*]] = arith.constant 0 : i64
+// CHECK-NEXT: %[[C1I:.*]] = arith.constant 1 : i64
+// CHECK-NEXT: %[[UPPER0:.*]] = arith.addi %[[LOWER0]], %[[C1I]] : i64
+// CHECK-NEXT: %[[UPPER1:.*]] = arith.addi %[[LOWER1]], %[[C1I]] : i64
+// CHECK-NEXT: %[[LGE0:.*]] = arith.cmpi sge, %[[LOWER0]], %[[C0I]] : i64
+// CHECK-NEXT: %[[LLE0:.*]] = arith.cmpi sle, %[[LOWER0]], %[[HM1I]] : i64
+// CHECK-NEXT: %[[LIN0:.*]] = arith.andi %[[LGE0]], %[[LLE0]] : i1
+// CHECK-NEXT: %[[LGE1:.*]] = arith.cmpi sge, %[[LOWER1]], %[[C0I]] : i64
+// CHECK-NEXT: %[[LLE1:.*]] = arith.cmpi sle, %[[LOWER1]], %[[WM1I]] : i64
+// CHECK-NEXT: %[[LIN1:.*]] = arith.andi %[[LGE1]], %[[LLE1]] : i1
+// CHECK-NEXT: %[[UGE0:.*]] = arith.cmpi sge, %[[UPPER0]], %[[C0I]] : i64
+// CHECK-NEXT: %[[ULE0:.*]] = arith.cmpi sle, %[[UPPER0]], %[[HM1I]] : i64
+// CHECK-NEXT: %[[UIN0:.*]] = arith.andi %[[UGE0]], %[[ULE0]] : i1
+// CHECK-NEXT: %[[UGE1:.*]] = arith.cmpi sge, %[[UPPER1]], %[[C0I]] : i64
+// CHECK-NEXT: %[[ULE1:.*]] = arith.cmpi sle, %[[UPPER1]], %[[WM1I]] : i64
+// CHECK-NEXT: %[[UIN1:.*]] = arith.andi %[[UGE1]], %[[ULE1]] : i1
+// CHECK-NEXT: %[[LMAX0:.*]] = arith.maxsi %[[LOWER0]], %[[C0I]] : i64
+// CHECK-NEXT: %[[LMIN0:.*]] = arith.minsi %[[LMAX0]], %[[HM1I]] : i64
+// CHECK-NEXT: %[[LW0:.*]] = arith.index_cast %[[LMIN0]] : i64 to index
+// CHECK-NEXT: %[[LMAX1:.*]] = arith.maxsi %[[LOWER1]], %[[C0I]] : i64
+// CHECK-NEXT: %[[LMIN1:.*]] = arith.minsi %[[LMAX1]], %[[WM1I]] : i64
+// CHECK-NEXT: %[[LW1:.*]] = arith.index_cast %[[LMIN1]] : i64 to index
+// CHECK-NEXT: %[[UMAX0:.*]] = arith.maxsi %[[UPPER0]], %[[C0I]] : i64
+// CHECK-NEXT: %[[UMIN0:.*]] = arith.minsi %[[UMAX0]], %[[HM1I]] : i64
+// CHECK-NEXT: %[[UP0:.*]] = arith.index_cast %[[UMIN0]] : i64 to index
+// CHECK-NEXT: %[[UMAX1:.*]] = arith.maxsi %[[UPPER1]], %[[C0I]] : i64
+// CHECK-NEXT: %[[UMIN1:.*]] = arith.minsi %[[UMAX1]], %[[WM1I]] : i64
+// CHECK-NEXT: %[[UP1:.*]] = arith.index_cast %[[UMIN1]] : i64 to index
+// CHECK-NEXT: %[[N:.*]] = linalg.index 0 : index
+// CHECK-NEXT: %[[C:.*]] = linalg.index 1 : index
+// CHECK-NEXT: %[[M00:.*]] = arith.andi %[[LIN0]], %[[LIN1]] : i1
+// CHECK-NEXT: %[[E00:.*]] = tensor.extract %[[INPUT]][%[[N]], %[[C]], %[[LW0]], %[[LW1]]] : tensor<4x10x10x4xf32>
+// CHECK-NEXT: %[[V00:.*]] = arith.select %[[M00]], %[[E00]], %[[ZERO]] : f32
+// CHECK-NEXT: %[[M01:.*]] = arith.andi %[[LIN0]], %[[UIN1]] : i1
+// CHECK-NEXT: %[[E01:.*]] = tensor.extract %[[INPUT]][%[[N]], %[[C]], %[[LW0]], %[[UP1]]] : tensor<4x10x10x4xf32>
+// CHECK-NEXT: %[[V01:.*]] = arith.select %[[M01]], %[[E01]], %[[ZERO]] : f32
+// CHECK-NEXT: %[[M10:.*]] = arith.andi %[[UIN0]], %[[LIN1]] : i1
+// CHECK-NEXT: %[[E10:.*]] = tensor.extract %[[INPUT]][%[[N]], %[[C]], %[[UP0]], %[[LW1]]] : tensor<4x10x10x4xf32>
+// CHECK-NEXT: %[[V10:.*]] = arith.select %[[M10]], %[[E10]], %[[ZERO]] : f32
+// CHECK-NEXT: %[[M11:.*]] = arith.andi %[[UIN0]], %[[UIN1]] : i1
+// CHECK-NEXT: %[[E11:.*]] = tensor.extract %[[INPUT]][%[[N]], %[[C]], %[[UP0]], %[[UP1]]] : tensor<4x10x10x4xf32>
+// CHECK-NEXT: %[[V11:.*]] = arith.select %[[M11]], %[[E11]], %[[ZERO]] : f32
 // CHECK-NEXT: arith.subf %[[COORD1]], %[[LOWERF1]] : f32
 // CHECK: %[[RE1A:.*]] = math.roundeven %[[COORD1]] : f32
 // CHECK-NEXT: %[[EQ1A:.*]] = arith.cmpf oeq, %[[RE1A]], %[[LOWERF1]] : f32

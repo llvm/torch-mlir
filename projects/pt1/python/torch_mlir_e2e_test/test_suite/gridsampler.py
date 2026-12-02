@@ -252,3 +252,50 @@ def GridSamplerNearestTiesAlignCorners_basic(module, tu: TestUtils):
     # 1.5; nearest mode rounds them half to even.
     grd = torch.tensor([[[[-0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]]])
     module.forward(inp, grd)
+
+
+class GridSamplerOutOfBounds(torch.nn.Module):
+    def __init__(self, interpolation_mode):
+        super().__init__()
+        self.interpolation_mode = interpolation_mode
+
+    @export
+    @annotate_args(
+        [None, ([1, 1, 4, 4], torch.float32, True), ([1, 1, 8, 2], torch.float32, True)]
+    )
+    def forward(self, x, g):
+        return torch.ops.aten.grid_sampler(x, g, self.interpolation_mode, 0, False)
+
+
+def _out_of_bounds_grid():
+    # Grid points beyond [-1, 1] read only zero padding; points just outside
+    # mix an edge pixel with padding. x = -1.25 maps to source coordinate
+    # -1.0, a whole number below zero.
+    return torch.tensor(
+        [
+            [
+                [
+                    [1.5, 0.0],
+                    [-1.8, 0.0],
+                    [0.0, 2.5],
+                    [-3.0, -3.0],
+                    [1.2, 0.3],
+                    [-1.2, -0.3],
+                    [0.3, 1.2],
+                    [-1.25, 0.0],
+                ]
+            ]
+        ]
+    )
+
+
+@register_test_case(module_factory=lambda: GridSamplerOutOfBounds(0))
+def GridSamplerOutOfBoundsBilinear_basic(module, tu: TestUtils):
+    inp = torch.arange(1, 17, dtype=torch.float32).reshape(1, 1, 4, 4)
+    module.forward(inp, _out_of_bounds_grid())
+
+
+@register_test_case(module_factory=lambda: GridSamplerOutOfBounds(1))
+def GridSamplerOutOfBoundsNearest_basic(module, tu: TestUtils):
+    inp = torch.arange(1, 17, dtype=torch.float32).reshape(1, 1, 4, 4)
+    module.forward(inp, _out_of_bounds_grid())
