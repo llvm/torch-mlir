@@ -709,15 +709,21 @@ func.func @test_matmul_4d(%arg0: !torch.vtensor<[1,2,3,4],f32>, %arg1: !torch.vt
 
 // -----
 
+// Per-tensor zero points dequantize both operands with scale 1 to f64, where
+// the matmul is exact for every int32 accumulator.
 // CHECK-LABEL: @test_matmulinteger
 func.func @test_matmulinteger(%arg0: !torch.vtensor<[4,3],ui8>, %arg1: !torch.vtensor<[3,2],ui8>, %arg2: !torch.vtensor<[1],ui8>, %arg3: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[4,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[4,3],ui8>, !torch.vtensor<[3,2],ui8>, !torch.vtensor<[1],ui8>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[4,2],si32>
-  // CHECK: %[[LHS:.*]] = torch.aten.to.dtype %arg0, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[4,3],ui8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4,3],si32>
-  // CHECK: %[[RHS:.*]] = torch.aten.to.dtype %arg1, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[3,2],ui8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[3,2],si32>
-  // CHECK: %[[LHS_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[LHS]], %arg2, %{{.+}} : !torch.vtensor<[4,3],si32>, !torch.vtensor<[1],ui8>, !torch.int -> !torch.vtensor<[4,3],si32>
-  // CHECK: %[[RHS_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[RHS]], %arg3, %{{.+}} : !torch.vtensor<[3,2],si32>, !torch.vtensor<[1],ui8>, !torch.int -> !torch.vtensor<[3,2],si32>
-  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS_MINUS_ZP]], %[[RHS_MINUS_ZP]] : !torch.vtensor<[4,3],si32>, !torch.vtensor<[3,2],si32> -> !torch.vtensor<[4,2],si32>
-  // CHECK: return %[[MM]] : !torch.vtensor<[4,2],si32>
+  // CHECK: %[[A_ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[A_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[1],ui8> -> !torch.int
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[A_ONE]], %[[A_ZP]], {{.*}} -> !torch.vtensor<[4,3],f64>
+  // CHECK: %[[B_ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[B_ZP:.+]] = torch.aten.item %arg3 : !torch.vtensor<[1],ui8> -> !torch.int
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[B_ONE]], %[[B_ZP]], {{.*}} -> !torch.vtensor<[3,2],f64>
+  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[4,3],f64>, !torch.vtensor<[3,2],f64> -> !torch.vtensor<[4,2],f64>
+  // CHECK: %[[SI32:.+]] = torch.constant.int 3{{$}}
+  // CHECK: %[[RESULT:.+]] = torch.aten.to.dtype %[[MM]], %[[SI32]], {{.*}} -> !torch.vtensor<[4,2],si32>
+  // CHECK: return %[[RESULT]] : !torch.vtensor<[4,2],si32>
   return %0 : !torch.vtensor<[4,2],si32>
 }
 
@@ -726,41 +732,161 @@ func.func @test_matmulinteger(%arg0: !torch.vtensor<[4,3],ui8>, %arg1: !torch.vt
 // CHECK-LABEL: @test_matmulinteger_batched
 func.func @test_matmulinteger_batched(%arg0: !torch.vtensor<[7,4,3],ui8>, %arg1: !torch.vtensor<[3,2],ui8>, %arg2: !torch.vtensor<[1],ui8>, %arg3: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[7,4,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[7,4,3],ui8>, !torch.vtensor<[3,2],ui8>, !torch.vtensor<[1],ui8>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[7,4,2],si32>
-  // CHECK: %[[LHS:.*]] = torch.aten.to.dtype %arg0, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[7,4,3],ui8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[7,4,3],si32>
-  // CHECK: %[[RHS:.*]] = torch.aten.to.dtype %arg1, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[3,2],ui8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[3,2],si32>
-  // CHECK: %[[LHS_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[LHS]], %arg2, %{{.+}} : !torch.vtensor<[7,4,3],si32>, !torch.vtensor<[1],ui8>, !torch.int -> !torch.vtensor<[7,4,3],si32>
-  // CHECK: %[[RHS_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[RHS]], %arg3, %{{.+}} : !torch.vtensor<[3,2],si32>, !torch.vtensor<[1],ui8>, !torch.int -> !torch.vtensor<[3,2],si32>
-  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS_MINUS_ZP]], %[[RHS_MINUS_ZP]] : !torch.vtensor<[7,4,3],si32>, !torch.vtensor<[3,2],si32> -> !torch.vtensor<[7,4,2],si32>
-  // CHECK: return %[[MM]] : !torch.vtensor<[7,4,2],si32>
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, {{.*}} -> !torch.vtensor<[7,4,3],f64>
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, {{.*}} -> !torch.vtensor<[3,2],f64>
+  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[7,4,3],f64>, !torch.vtensor<[3,2],f64> -> !torch.vtensor<[7,4,2],f64>
+  // CHECK: %[[RESULT:.+]] = torch.aten.to.dtype %[[MM]], {{.*}} -> !torch.vtensor<[7,4,2],si32>
+  // CHECK: return %[[RESULT]] : !torch.vtensor<[7,4,2],si32>
   return %0 : !torch.vtensor<[7,4,2],si32>
 }
 
 // -----
 
+// A per-row zero point of `a` dequantizes per channel along the rows, with
+// scales of ones.
 // CHECK-LABEL:   func.func @test_matmulinteger_non_scalar_lhsZp(
 func.func @test_matmulinteger_non_scalar_lhsZp(%arg0: !torch.vtensor<[16, 2],ui8>, %arg1: !torch.vtensor<[2,768],si8>,  %arg2: !torch.vtensor<[16,1],ui8>, %arg3: !torch.vtensor<[],si8>) ->  !torch.vtensor<[16,768],si32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "pytorch", torch.onnx_meta.producer_version = "0.1.0"} {
-  // CHECK: %[[LHS:.*]] = torch.aten.to.dtype %arg0, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[16,2],ui8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[16,2],si32>
-  // CHECK: %[[RHS:.*]] = torch.aten.to.dtype %arg1, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,768],si8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[2,768],si32>
-  // CHECK: %[[LHS_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[LHS]], %arg2, %{{.+}} : !torch.vtensor<[16,2],si32>, !torch.vtensor<[16,1],ui8>, !torch.int -> !torch.vtensor<[16,2],si32>
-  // CHECK: %[[RHS_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[RHS]], %arg3, %{{.+}} : !torch.vtensor<[2,768],si32>, !torch.vtensor<[],si8>, !torch.int -> !torch.vtensor<[2,768],si32>
-  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS_MINUS_ZP]], %[[RHS_MINUS_ZP]] : !torch.vtensor<[16,2],si32>, !torch.vtensor<[2,768],si32> -> !torch.vtensor<[16,768],si32>
-  // CHECK: return %[[MM]] : !torch.vtensor<[16,768],si32>
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[16,2],ui8>, !torch.vtensor<[2,768],si8>, !torch.vtensor<[16,1],ui8>, !torch.vtensor<[],si8>) -> !torch.vtensor<[16,768],si32>
+  // CHECK: %[[ONES:.+]] = torch.vtensor.literal(dense<1.000000e+00> : tensor<16xf32>) : !torch.vtensor<[16],f32>
+  // CHECK-NEXT: %[[SIZE:.+]] = torch.constant.int 16
+  // CHECK-NEXT: %[[SIZES:.+]] = torch.prim.ListConstruct %[[SIZE]] : (!torch.int) -> !torch.list<int>
+  // CHECK-NEXT: %[[A_ZP:.+]] = torch.aten.reshape %arg2, %[[SIZES]] : !torch.vtensor<[16,1],ui8>, !torch.list<int> -> !torch.vtensor<[16],ui8>
+  // CHECK-NEXT: %[[UI8:.+]] = torch.constant.int 0
+  // CHECK-NEXT: %[[QMIN:.+]] = torch.constant.int 0
+  // CHECK-NEXT: %[[QMAX:.+]] = torch.constant.int 255
+  // CHECK-NEXT: %[[F64:.+]] = torch.constant.int 7
+  // CHECK-NEXT: %[[AXIS:.+]] = torch.constant.int 0
+  // CHECK-NEXT: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %arg0, %[[ONES]], %[[A_ZP]], %[[AXIS]], %[[QMIN]], %[[QMAX]], %[[UI8]], %[[F64]] : {{.*}} -> !torch.vtensor<[16,2],f64>
+  // CHECK: %[[ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[B_ZP:.+]] = torch.aten.item %arg3 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[ONE]], %[[B_ZP]], {{.*}} -> !torch.vtensor<[2,768],f64>
+  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[16,2],f64>, !torch.vtensor<[2,768],f64> -> !torch.vtensor<[16,768],f64>
+  // CHECK: %[[RESULT:.+]] = torch.aten.to.dtype %[[MM]], {{.*}} -> !torch.vtensor<[16,768],si32>
+  // CHECK: return %[[RESULT]] : !torch.vtensor<[16,768],si32>
   return %0 : !torch.vtensor<[16,768],si32>
 }
 
 // -----
 
+// A per-column zero point of `b` dequantizes per channel along the columns,
+// with scales of ones.
 // CHECK-LABEL:   func.func @test_matmulinteger_non_scalar_rhsZp(
 func.func @test_matmulinteger_non_scalar_rhsZp(%arg0: !torch.vtensor<[?,?],ui8>, %arg1: !torch.vtensor<[2,768],si8>,  %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[768],si8>) ->  !torch.vtensor<[?,768],si32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "pytorch", torch.onnx_meta.producer_version = "0.1.0"} {
-  // CHECK: %[[LHS:.*]] = torch.aten.to.dtype %arg0, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[?,?],ui8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,?],si32>
-  // CHECK: %[[RHS:.*]] = torch.aten.to.dtype %arg1, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[2,768],si8>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[2,768],si32>
-  // CHECK: %[[LHS_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[LHS]], %arg2, %{{.+}} : !torch.vtensor<[?,?],si32>, !torch.vtensor<[],ui8>, !torch.int -> !torch.vtensor<[?,?],si32>
-  // CHECK: %[[RHS_MINUS_ZP:.*]] = torch.aten.sub.Tensor %[[RHS]], %arg3, %{{.+}} : !torch.vtensor<[2,768],si32>, !torch.vtensor<[768],si8>, !torch.int -> !torch.vtensor<[2,768],si32>
-  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS_MINUS_ZP]], %[[RHS_MINUS_ZP]] : !torch.vtensor<[?,?],si32>, !torch.vtensor<[2,768],si32> -> !torch.vtensor<[?,768],si32>
-  // CHECK: return %[[MM]] : !torch.vtensor<[?,768],si32>
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[?,?],ui8>, !torch.vtensor<[2,768],si8>, !torch.vtensor<[],ui8>, !torch.vtensor<[768],si8>) -> !torch.vtensor<[?,768],si32>
+  // CHECK: %[[ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[A_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[ONE]], %[[A_ZP]], {{.*}} -> !torch.vtensor<[?,?],f64>
+  // CHECK: %[[ONES:.+]] = torch.vtensor.literal(dense<1.000000e+00> : tensor<768xf32>) : !torch.vtensor<[768],f32>
+  // CHECK-NEXT: %[[SI8:.+]] = torch.constant.int 1
+  // CHECK-NEXT: %[[QMIN:.+]] = torch.constant.int -128
+  // CHECK-NEXT: %[[QMAX:.+]] = torch.constant.int 127
+  // CHECK-NEXT: %[[F64:.+]] = torch.constant.int 7
+  // CHECK-NEXT: %[[AXIS:.+]] = torch.constant.int 1
+  // CHECK-NEXT: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %arg1, %[[ONES]], %arg3, %[[AXIS]], %[[QMIN]], %[[QMAX]], %[[SI8]], %[[F64]] : {{.*}} -> !torch.vtensor<[2,768],f64>
+  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[?,?],f64>, !torch.vtensor<[2,768],f64> -> !torch.vtensor<[?,768],f64>
+  // CHECK: %[[RESULT:.+]] = torch.aten.to.dtype %[[MM]], {{.*}} -> !torch.vtensor<[?,768],si32>
+  // CHECK: return %[[RESULT]] : !torch.vtensor<[?,768],si32>
   return %0 : !torch.vtensor<[?,768],si32>
+}
+
+// -----
+
+// The per-channel axis is the rows (rank-2) of `a` and the columns (rank-1)
+// of `b` for any rank of at least 2. A 1-D zero point of `a` holds one value
+// per row.
+// CHECK-LABEL: @test_matmulinteger_per_channel_3d
+func.func @test_matmulinteger_per_channel_3d(%arg0: !torch.vtensor<[2,4,3],ui8>, %arg1: !torch.vtensor<[2,3,5],si8>, %arg2: !torch.vtensor<[4],ui8>, %arg3: !torch.vtensor<[1,1,5],si8>) -> !torch.vtensor<[2,4,5],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[2,4,3],ui8>, !torch.vtensor<[2,3,5],si8>, !torch.vtensor<[4],ui8>, !torch.vtensor<[1,1,5],si8>) -> !torch.vtensor<[2,4,5],si32>
+  // CHECK: %[[A_ONES:.+]] = torch.vtensor.literal(dense<1.000000e+00> : tensor<4xf32>) : !torch.vtensor<[4],f32>
+  // CHECK-NEXT: %[[UI8:.+]] = torch.constant.int 0
+  // CHECK-NEXT: %[[UI8_MIN:.+]] = torch.constant.int 0
+  // CHECK-NEXT: %[[UI8_MAX:.+]] = torch.constant.int 255
+  // CHECK-NEXT: %[[A_F64:.+]] = torch.constant.int 7
+  // CHECK-NEXT: %[[A_AXIS:.+]] = torch.constant.int 1
+  // CHECK-NEXT: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %arg0, %[[A_ONES]], %arg2, %[[A_AXIS]], %[[UI8_MIN]], %[[UI8_MAX]], %[[UI8]], %[[A_F64]] : {{.*}} -> !torch.vtensor<[2,4,3],f64>
+  // CHECK-NEXT: %[[B_ONES:.+]] = torch.vtensor.literal(dense<1.000000e+00> : tensor<5xf32>) : !torch.vtensor<[5],f32>
+  // CHECK-NEXT: %[[B_SIZE:.+]] = torch.constant.int 5
+  // CHECK-NEXT: %[[B_SIZES:.+]] = torch.prim.ListConstruct %[[B_SIZE]] : (!torch.int) -> !torch.list<int>
+  // CHECK-NEXT: %[[B_ZP:.+]] = torch.aten.reshape %arg3, %[[B_SIZES]] : !torch.vtensor<[1,1,5],si8>, !torch.list<int> -> !torch.vtensor<[5],si8>
+  // CHECK-NEXT: %[[SI8:.+]] = torch.constant.int 1
+  // CHECK-NEXT: %[[SI8_MIN:.+]] = torch.constant.int -128
+  // CHECK-NEXT: %[[SI8_MAX:.+]] = torch.constant.int 127
+  // CHECK-NEXT: %[[B_F64:.+]] = torch.constant.int 7
+  // CHECK-NEXT: %[[B_AXIS:.+]] = torch.constant.int 2
+  // CHECK-NEXT: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_channel %arg1, %[[B_ONES]], %[[B_ZP]], %[[B_AXIS]], %[[SI8_MIN]], %[[SI8_MAX]], %[[SI8]], %[[B_F64]] : {{.*}} -> !torch.vtensor<[2,3,5],f64>
+  // CHECK-NEXT: %[[MM:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,4,3],f64>, !torch.vtensor<[2,3,5],f64> -> !torch.vtensor<[2,4,5],f64>
+  // CHECK: %[[RESULT:.+]] = torch.aten.to.dtype %[[MM]], {{.*}} -> !torch.vtensor<[2,4,5],si32>
+  // CHECK: return %[[RESULT]] : !torch.vtensor<[2,4,5],si32>
+  return %0 : !torch.vtensor<[2,4,5],si32>
+}
+
+// -----
+
+// An omitted zero point is 0.
+// CHECK-LABEL: @test_matmulinteger_rhs_zero_point_only
+func.func @test_matmulinteger_rhs_zero_point_only(%arg0: !torch.vtensor<[4,3],ui8>, %arg1: !torch.vtensor<[3,2],si8>, %arg2: !torch.vtensor<[],si8>) -> !torch.vtensor<[4,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %none = torch.constant.none
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %none, %arg2) : (!torch.vtensor<[4,3],ui8>, !torch.vtensor<[3,2],si8>, !torch.none, !torch.vtensor<[],si8>) -> !torch.vtensor<[4,2],si32>
+  // CHECK: %[[ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK-NEXT: %[[A_ZP:.+]] = torch.constant.int 0{{$}}
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[ONE]], %[[A_ZP]], {{.*}} -> !torch.vtensor<[4,3],f64>
+  // CHECK: torch.aten.matmul %[[LHS]], %{{.+}} : !torch.vtensor<[4,3],f64>, !torch.vtensor<[3,2],f64> -> !torch.vtensor<[4,2],f64>
+  return %0 : !torch.vtensor<[4,2],si32>
+}
+
+// -----
+
+// A zero point that varies along a batch dim keeps the integer lowering, where
+// a 1-D zero point of `a` still holds one value per row.
+// CHECK-LABEL: @test_matmulinteger_batched_zero_point
+func.func @test_matmulinteger_batched_zero_point(%arg0: !torch.vtensor<[2,4,3],ui8>, %arg1: !torch.vtensor<[2,3,5],si8>, %arg2: !torch.vtensor<[4],ui8>, %arg3: !torch.vtensor<[2,1,5],si8>) -> !torch.vtensor<[2,4,5],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[2,4,3],ui8>, !torch.vtensor<[2,3,5],si8>, !torch.vtensor<[4],ui8>, !torch.vtensor<[2,1,5],si8>) -> !torch.vtensor<[2,4,5],si32>
+  // CHECK-NOT: torch.quantized_decomposed
+  // CHECK: %[[LHS:.+]] = torch.aten.to.dtype %arg0, {{.*}} -> !torch.vtensor<[2,4,3],si32>
+  // CHECK: %[[RHS:.+]] = torch.aten.to.dtype %arg1, {{.*}} -> !torch.vtensor<[2,3,5],si32>
+  // CHECK-NEXT: %[[DIM:.+]] = torch.constant.int 1
+  // CHECK-NEXT: %[[A_ZP:.+]] = torch.aten.unsqueeze %arg2, %[[DIM]] : !torch.vtensor<[4],ui8>, !torch.int -> !torch.vtensor<[4,1],ui8>
+  // CHECK: %[[LHS_MINUS_ZP:.+]] = torch.aten.sub.Tensor %[[LHS]], %[[A_ZP]], {{.*}} -> !torch.vtensor<[2,4,3],si32>
+  // CHECK: %[[RHS_MINUS_ZP:.+]] = torch.aten.sub.Tensor %[[RHS]], %arg3, {{.*}} -> !torch.vtensor<[2,3,5],si32>
+  // CHECK: torch.aten.matmul %[[LHS_MINUS_ZP]], %[[RHS_MINUS_ZP]] : !torch.vtensor<[2,4,3],si32>, !torch.vtensor<[2,3,5],si32> -> !torch.vtensor<[2,4,5],si32>
+  return %0 : !torch.vtensor<[2,4,5],si32>
+}
+
+// -----
+
+// With a dynamic number of rows, a 1-D zero point of `a` keeps the integer
+// lowering and still holds one value per row.
+// CHECK-LABEL: @test_matmulinteger_dynamic_rows_vector_lhs_zero_point
+func.func @test_matmulinteger_dynamic_rows_vector_lhs_zero_point(%arg0: !torch.vtensor<[?,3],ui8>, %arg1: !torch.vtensor<[3,2],si8>, %arg2: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[?,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2) : (!torch.vtensor<[?,3],ui8>, !torch.vtensor<[3,2],si8>, !torch.vtensor<[4],ui8>) -> !torch.vtensor<[?,2],si32>
+  // CHECK-NOT: torch.quantized_decomposed
+  // CHECK: %[[LHS:.+]] = torch.aten.to.dtype %arg0, {{.*}} -> !torch.vtensor<[?,3],si32>
+  // CHECK: %[[DIM:.+]] = torch.constant.int 1
+  // CHECK-NEXT: %[[A_ZP:.+]] = torch.aten.unsqueeze %arg2, %[[DIM]] : !torch.vtensor<[4],ui8>, !torch.int -> !torch.vtensor<[4,1],ui8>
+  // CHECK: torch.aten.sub.Tensor %[[LHS]], %[[A_ZP]], {{.*}} -> !torch.vtensor<[?,3],si32>
+  return %0 : !torch.vtensor<[?,2],si32>
+}
+
+// -----
+
+// Operands other than int8 or uint8 keep the integer lowering.
+// CHECK-LABEL: @test_matmulinteger_ui16_operands
+func.func @test_matmulinteger_ui16_operands(%arg0: !torch.vtensor<[4,3],ui16>, %arg1: !torch.vtensor<[3,2],ui16>, %arg2: !torch.vtensor<[],ui16>) -> !torch.vtensor<[4,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2) : (!torch.vtensor<[4,3],ui16>, !torch.vtensor<[3,2],ui16>, !torch.vtensor<[],ui16>) -> !torch.vtensor<[4,2],si32>
+  // CHECK-NOT: torch.quantized_decomposed
+  // CHECK: torch.aten.matmul {{.*}} : !torch.vtensor<[4,3],si32>, !torch.vtensor<[3,2],si32> -> !torch.vtensor<[4,2],si32>
+  return %0 : !torch.vtensor<[4,2],si32>
+}
+
+// -----
+
+// A result other than int32 keeps the integer lowering.
+// CHECK-LABEL: @test_matmulinteger_ui16_result
+func.func @test_matmulinteger_ui16_result(%arg0: !torch.vtensor<[4,3],ui8>, %arg1: !torch.vtensor<[3,2],ui8>, %arg2: !torch.vtensor<[],ui8>) -> !torch.vtensor<[4,2],ui16> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2) : (!torch.vtensor<[4,3],ui8>, !torch.vtensor<[3,2],ui8>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[4,2],ui16>
+  // CHECK-NOT: torch.quantized_decomposed
+  // CHECK: torch.aten.matmul {{.*}} : !torch.vtensor<[4,3],si32>, !torch.vtensor<[3,2],si32> -> !torch.vtensor<[4,2],ui16>
+  return %0 : !torch.vtensor<[4,2],ui16>
 }
 
 // -----
