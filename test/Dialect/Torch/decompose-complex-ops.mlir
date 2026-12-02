@@ -1913,6 +1913,47 @@ func.func @bool_mask_dim_mismatch(%input: !torch.vtensor<[4,4],f32>,
 
 // -----
 
+// Bool mask after a None index (`x[:, mask] = v`): the None covers input
+// dimension 0, so the mask is checked against dimension 1 ([3]) and expanded.
+// CHECK-LABEL: func.func @bool_mask_after_none(
+// CHECK:         torch.aten.cumsum
+// CHECK-NOT:     torch.aten.index_put %
+// CHECK:         torch.aten.index_put.hacked_twin
+func.func @bool_mask_after_none(%input: !torch.vtensor<[2,3],f32>,
+                                %mask: !torch.vtensor<[3],i1>,
+                                %vals: !torch.vtensor<[1],f32>) -> !torch.vtensor<[2,3],f32> {
+  %none = torch.constant.none
+  %false = torch.constant.bool false
+  %indices = torch.prim.ListConstruct %none, %mask
+      : (!torch.none, !torch.vtensor<[3],i1>) -> !torch.list<optional<vtensor>>
+  %result = torch.aten.index_put %input, %indices, %vals, %false
+      : !torch.vtensor<[2,3],f32>, !torch.list<optional<vtensor>>,
+        !torch.vtensor<[1],f32>, !torch.bool -> !torch.vtensor<[2,3],f32>
+  return %result : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// Bool mask after a None index that does not match the dimension it covers
+// (mask [3], input dimension 1 is [2]): left unconverted.
+// CHECK-LABEL: func.func @bool_mask_after_none_dim_mismatch(
+// CHECK-NOT:     torch.aten.nonzero
+// CHECK:         torch.aten.index_put %
+func.func @bool_mask_after_none_dim_mismatch(%input: !torch.vtensor<[3,2],f32>,
+                                             %mask: !torch.vtensor<[3],i1>,
+                                             %vals: !torch.vtensor<[1],f32>) -> !torch.vtensor<[3,2],f32> {
+  %none = torch.constant.none
+  %false = torch.constant.bool false
+  %indices = torch.prim.ListConstruct %none, %mask
+      : (!torch.none, !torch.vtensor<[3],i1>) -> !torch.list<optional<vtensor>>
+  %result = torch.aten.index_put %input, %indices, %vals, %false
+      : !torch.vtensor<[3,2],f32>, !torch.list<optional<vtensor>>,
+        !torch.vtensor<[1],f32>, !torch.bool -> !torch.vtensor<[3,2],f32>
+  return %result : !torch.vtensor<[3,2],f32>
+}
+
+// -----
+
 // Mixed integer and bool indices: the bool slot is expanded to an integer index
 // tensor; the integer slot is passed through unchanged.
 // CHECK-LABEL: func.func @mixed_int_and_bool(

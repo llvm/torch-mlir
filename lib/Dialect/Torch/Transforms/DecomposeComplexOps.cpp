@@ -12944,6 +12944,43 @@ static bool isBoolMaskIndex(Value idx) {
   return tt && tt.hasDtype() && tt.getDtype().isInteger(1);
 }
 
+// Checks, before any IR is emitted, that every bool mask in `indices` has a
+// known, non-zero rank and fits the input dimensions it covers. A None or
+// integer index covers one input dimension, a rank-k mask k of them.
+// Returns whether `indices` holds a bool mask.
+static FailureOr<bool> checkBoolMaskIndices(PatternRewriter &rewriter,
+                                            Operation *op,
+                                            ArrayRef<Value> indices,
+                                            ArrayRef<int64_t> inputSizes) {
+  bool hasBoolMask = false;
+  int64_t inputDim = 0;
+  for (Value idx : indices) {
+    if (!isBoolMaskIndex(idx)) {
+      ++inputDim;
+      continue;
+    }
+    auto tt = cast<BaseTensorType>(idx.getType());
+    if (!tt.hasSizes())
+      return rewriter.notifyMatchFailure(op,
+                                         "bool mask index needs a known rank");
+    if (tt.getSizes().empty())
+      return rewriter.notifyMatchFailure(op, "rank-0 bool mask not supported");
+    for (int64_t maskSize : tt.getSizes()) {
+      if (inputDim >= static_cast<int64_t>(inputSizes.size()))
+        return rewriter.notifyMatchFailure(
+            op, "bool mask rank exceeds remaining input dimensions");
+      if (maskSize != Torch::kUnknownSize &&
+          inputSizes[inputDim] != Torch::kUnknownSize &&
+          maskSize != inputSizes[inputDim])
+        return rewriter.notifyMatchFailure(
+            op, "bool mask dimension does not match input dimension");
+      ++inputDim;
+    }
+    hasBoolMask = true;
+  }
+  return hasBoolMask;
+}
+
 // A bool index tensor semantically selects positions where the mask is true.
 // Returns `indices` with each bool index replaced by its equivalent integer
 // indices:
@@ -13139,7 +13176,14 @@ public:
     // indexUsed without emitting anything.
     SmallVector<bool> indexUsed;
     {
-      int64_t inputDimOffset = 0;
+      for (Value idx : indices) {
+        auto tt = dyn_cast<BaseTensorType>(idx.getType());
+        if (tt && !tt.hasDtype())
+          return rewriter.notifyMatchFailure(
+              op, "index with unknown dtype not supported");
+      }
+      if (failed(checkBoolMaskIndices(rewriter, op, indices, inputSizes)))
+        return failure();
       for (Value idx : indices) {
         auto tt = dyn_cast<BaseTensorType>(idx.getType());
         if (!tt) {
@@ -13147,35 +13191,9 @@ public:
           indexUsed.push_back(false);
           continue;
         }
-        if (!tt.hasDtype())
-          return rewriter.notifyMatchFailure(
-              op, "index with unknown dtype not supported");
-        if (!tt.getDtype().isInteger(1)) {
-          indexUsed.push_back(true);
-          ++inputDimOffset;
-          continue;
-        }
-        if (!tt.hasSizes())
-          return rewriter.notifyMatchFailure(
-              op, "bool mask index with unknown rank not supported");
-        int64_t maskRank = tt.getSizes().size();
-        if (maskRank == 0)
-          return rewriter.notifyMatchFailure(op,
-                                             "rank-0 bool mask not supported");
-        auto maskSizes = tt.getSizes();
-        for (int64_t j = 0; j < maskRank; ++j) {
-          int64_t inputDim = inputDimOffset + j;
-          if (inputDim >= inputRank)
-            return rewriter.notifyMatchFailure(
-                op, "bool mask rank exceeds remaining input dimensions");
-          if (maskSizes[j] != Torch::kUnknownSize &&
-              inputSizes[inputDim] != Torch::kUnknownSize &&
-              maskSizes[j] != inputSizes[inputDim])
-            return rewriter.notifyMatchFailure(
-                op, "bool mask dimension does not match input dimension");
-          indexUsed.push_back(true); // each expanded slot is a tensor
-        }
-        inputDimOffset += maskRank;
+        // An integer index fills one slot, a rank-k mask k slots.
+        int64_t numSlots = isBoolMaskIndex(idx) ? tt.getSizes().size() : 1;
+        indexUsed.append(numSlots, true);
       }
       for (int64_t i = indexUsed.size(); i < inputRank; ++i)
         indexUsed.push_back(false);
