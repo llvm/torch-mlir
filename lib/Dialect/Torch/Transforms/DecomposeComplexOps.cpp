@@ -12939,6 +12939,59 @@ static FailureOr<Value> createNewIndices(Operation *op,
   return newIndexList;
 }
 
+static bool isBoolMaskIndex(Value idx) {
+  auto tt = dyn_cast<BaseTensorType>(idx.getType());
+  return tt && tt.hasDtype() && tt.getDtype().isInteger(1);
+}
+
+// A bool index tensor semantically selects positions where the mask is true.
+// Returns `indices` with each bool index replaced by its equivalent integer
+// indices:
+//   rank-1 mask → nonzero(mask).flatten() → one [N] index tensor
+//   rank-k mask → nonzero(mask) gives [N,k]; split into k [N] tensors
+//                 via select(nz, dim=1, i) for i in 0..k-1
+// Every bool index must have a known, non-zero rank; the callers check that
+// before emitting any IR.
+static SmallVector<Value> expandBoolMaskIndices(PatternRewriter &rewriter,
+                                                Location loc,
+                                                ArrayRef<Value> indices) {
+  SmallVector<Value> expandedIndices;
+  expandedIndices.reserve(indices.size());
+  // aten.nonzero returns int64 indices, as in PyTorch.
+  auto si64Ty =
+      IntegerType::get(rewriter.getContext(), 64, IntegerType::Signed);
+  auto colType = rewriter.getType<ValueTensorType>(
+      SmallVector<int64_t>{Torch::kUnknownSize}, si64Ty);
+  for (Value idx : indices) {
+    if (!isBoolMaskIndex(idx)) {
+      expandedIndices.push_back(idx);
+      continue;
+    }
+    int64_t maskRank = cast<BaseTensorType>(idx.getType()).getSizes().size();
+    auto nzType = rewriter.getType<ValueTensorType>(
+        SmallVector<int64_t>{Torch::kUnknownSize, maskRank}, si64Ty);
+    Value nz = AtenNonzeroOp::create(rewriter, loc, nzType, idx);
+    Value dimOne =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(1));
+    if (maskRank == 1) {
+      // Single column: flatten [N,1] → [N].
+      Value d0 =
+          ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(0));
+      expandedIndices.push_back(AtenFlattenUsingIntsOp::create(
+          rewriter, loc, colType, nz, d0, dimOne));
+    } else {
+      // k columns: emit one select per dimension.
+      for (int64_t col = 0; col < maskRank; ++col) {
+        Value colIdx = ConstantIntOp::create(rewriter, loc,
+                                             rewriter.getI64IntegerAttr(col));
+        expandedIndices.push_back(AtenSelectIntOp::create(
+            rewriter, loc, colType, nz, dimOne, colIdx));
+      }
+    }
+  }
+  return expandedIndices;
+}
+
 // The goal of this pattern is to eliminate `None` index in aten.Index.Tensor's
 // `indices` param and transform it to aten.index.Tensor_hacked_twin, for the
 // ease of various backend.
@@ -13144,41 +13197,7 @@ public:
     }
 
     // Emission pass: all checks passed, now build the expanded index list.
-    SmallVector<Value> expandedIndices;
-    expandedIndices.reserve(indices.size());
-    for (Value idx : indices) {
-      auto tt = dyn_cast<BaseTensorType>(idx.getType());
-      if (!tt || !tt.hasDtype() || !tt.getDtype().isInteger(1)) {
-        expandedIndices.push_back(idx);
-        continue;
-      }
-      int64_t maskRank = tt.getSizes().size();
-      auto si64Ty =
-          IntegerType::get(rewriter.getContext(), 64, IntegerType::Signed);
-      auto nzType = rewriter.getType<ValueTensorType>(
-          SmallVector<int64_t>{Torch::kUnknownSize, maskRank}, si64Ty);
-      Value nz = AtenNonzeroOp::create(rewriter, loc, nzType, idx);
-      auto colType = rewriter.getType<ValueTensorType>(
-          SmallVector<int64_t>{Torch::kUnknownSize}, si64Ty);
-      Value dimOne =
-          ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(1));
-      if (maskRank == 1) {
-        // Single column: flatten [N,1] → [N].
-        Value d0 =
-            ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(0));
-        expandedIndices.push_back(AtenFlattenUsingIntsOp::create(
-            rewriter, loc, colType, nz, d0, dimOne));
-      } else {
-        // k columns: emit one select per dimension.
-        for (int64_t col = 0; col < maskRank; ++col) {
-          Value colIdx = ConstantIntOp::create(rewriter, loc,
-                                               rewriter.getI64IntegerAttr(col));
-          expandedIndices.push_back(AtenSelectIntOp::create(
-              rewriter, loc, colType, nz, dimOne, colIdx));
-        }
-      }
-    }
-    indices = std::move(expandedIndices);
+    indices = expandBoolMaskIndices(rewriter, loc, indices);
 
     auto isTensor = [](Value v) {
       return isa<Torch::BaseTensorType>(v.getType());
