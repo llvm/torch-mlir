@@ -12945,13 +12945,14 @@ static bool isBoolMaskIndex(Value idx) {
 }
 
 // Checks, before any IR is emitted, that every bool mask in `indices` has a
-// known, non-zero rank and fits the input dimensions it covers. A None or
-// integer index covers one input dimension, a rank-k mask k of them.
+// known rank and fits the input dimensions it covers. A None or integer index
+// covers one input dimension, a rank-k mask k of them, and a rank-0 mask none.
 // Returns whether `indices` holds a bool mask.
 static FailureOr<bool> checkBoolMaskIndices(PatternRewriter &rewriter,
                                             Operation *op,
                                             ArrayRef<Value> indices,
-                                            ArrayRef<int64_t> inputSizes) {
+                                            ArrayRef<int64_t> inputSizes,
+                                            bool allowRank0) {
   bool hasBoolMask = false;
   int64_t inputDim = 0;
   for (Value idx : indices) {
@@ -12963,7 +12964,7 @@ static FailureOr<bool> checkBoolMaskIndices(PatternRewriter &rewriter,
     if (!tt.hasSizes())
       return rewriter.notifyMatchFailure(op,
                                          "bool mask index needs a known rank");
-    if (tt.getSizes().empty())
+    if (!allowRank0 && tt.getSizes().empty())
       return rewriter.notifyMatchFailure(op, "rank-0 bool mask not supported");
     for (int64_t maskSize : tt.getSizes()) {
       if (inputDim >= static_cast<int64_t>(inputSizes.size()))
@@ -13032,6 +13033,11 @@ static SmallVector<Value> expandBoolMaskIndices(PatternRewriter &rewriter,
 // The goal of this pattern is to eliminate `None` index in aten.Index.Tensor's
 // `indices` param and transform it to aten.index.Tensor_hacked_twin, for the
 // ease of various backend.
+//
+// Bool mask indices are handled first, in a separate rewrite: the pattern
+// replaces the op by a new aten.index.Tensor whose masks are expanded into
+// integer indices (via aten.nonzero), and relies on the rewrite driver to
+// apply it again to that new op, which then takes the path above.
 class DecomposeAtenIndexTensorOp : public OpRewritePattern<AtenIndexTensorOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
@@ -13053,6 +13059,99 @@ public:
     }
     auto inputSizes = inputType.getSizes();
     int64_t inputRank = inputSizes.size();
+
+    // Bool masks: replace them by their integer indices (as the
+    // aten.index_put decomposition does) and let this pattern run again on
+    // the result. Left alone, the hacked twin reads a mask as indices.
+    FailureOr<bool> hasBoolMask = checkBoolMaskIndices(
+        rewriter, op, indices, inputSizes, /*allowRank0=*/true);
+    if (failed(hasBoolMask))
+      return failure();
+    if (*hasBoolMask) {
+      // A rank-k mask would expand to k index tensors of the same dynamic
+      // length, which TorchToLinalg cannot prove equal ("overlapping dynamic
+      // dims"). Flatten the k input dimensions it covers, and the mask, into
+      // one: the selected elements and their order stay the same, and the
+      // mask expands to a single index tensor.
+      //
+      // A rank-0 mask (`x[True]`, `x[False]`) inserts a new dimension of size
+      // 1 or 0. Unsqueeze the input there and the mask to [1]: the mask then
+      // selects that size-1 dimension, or none of it.
+      auto product = [](ArrayRef<int64_t> sizes) {
+        int64_t numel = 1;
+        for (int64_t s : sizes) {
+          if (s == Torch::kUnknownSize)
+            return Torch::kUnknownSize;
+          numel *= s;
+        }
+        return numel;
+      };
+      Value newInput = input;
+      SmallVector<int64_t> newSizes(inputSizes);
+      SmallVector<Value> flatIndices;
+      int64_t dim = 0;
+      for (Value idx : indices) {
+        if (!isBoolMaskIndex(idx)) {
+          flatIndices.push_back(idx);
+          ++dim;
+          continue;
+        }
+        auto tt = cast<BaseTensorType>(idx.getType());
+        int64_t maskRank = tt.getSizes().size();
+        if (maskRank == 0) {
+          newSizes.insert(newSizes.begin() + dim, 1);
+          Value dimValue = ConstantIntOp::create(
+              rewriter, loc, rewriter.getI64IntegerAttr(dim));
+          newInput = AtenUnsqueezeOp::create(
+              rewriter, loc,
+              inputType.getWithSizesAndDtype(newSizes,
+                                             inputType.getOptionalDtype()),
+              newInput, dimValue);
+          Value zero = ConstantIntOp::create(rewriter, loc,
+                                             rewriter.getI64IntegerAttr(0));
+          idx = AtenUnsqueezeOp::create(
+              rewriter, loc,
+              tt.getWithSizesAndDtype(SmallVector<int64_t>{1}, tt.getDtype()),
+              idx, zero);
+        } else if (maskRank > 1) {
+          // The input and the mask each get the size from their own
+          // dimensions: a dynamic mask dimension is not proven equal to a
+          // static input dimension.
+          int64_t numel =
+              product(ArrayRef<int64_t>(newSizes).slice(dim, maskRank));
+          int64_t maskNumel = product(tt.getSizes());
+          newSizes.erase(newSizes.begin() + dim,
+                         newSizes.begin() + dim + maskRank);
+          newSizes.insert(newSizes.begin() + dim, numel);
+          Value start = ConstantIntOp::create(rewriter, loc,
+                                              rewriter.getI64IntegerAttr(dim));
+          Value end = ConstantIntOp::create(
+              rewriter, loc, rewriter.getI64IntegerAttr(dim + maskRank - 1));
+          newInput = AtenFlattenUsingIntsOp::create(
+              rewriter, loc,
+              inputType.getWithSizesAndDtype(newSizes,
+                                             inputType.getOptionalDtype()),
+              newInput, start, end);
+          Value zero = ConstantIntOp::create(rewriter, loc,
+                                             rewriter.getI64IntegerAttr(0));
+          Value last = ConstantIntOp::create(
+              rewriter, loc, rewriter.getI64IntegerAttr(maskRank - 1));
+          idx = AtenFlattenUsingIntsOp::create(
+              rewriter, loc,
+              tt.getWithSizesAndDtype(SmallVector<int64_t>{maskNumel},
+                                      tt.getDtype()),
+              idx, zero, last);
+        }
+        flatIndices.push_back(idx);
+        ++dim;
+      }
+      Value newIndices = PrimListConstructOp::create(
+          rewriter, loc, op.getIndices().getType(),
+          expandBoolMaskIndices(rewriter, loc, flatIndices));
+      rewriter.replaceOpWithNewOp<AtenIndexTensorOp>(op, op.getType(), newInput,
+                                                     newIndices);
+      return success();
+    }
 
     auto isTensor = [](Value v) {
       return isa<Torch::BaseTensorType>(v.getType());
@@ -13182,7 +13281,8 @@ public:
           return rewriter.notifyMatchFailure(
               op, "index with unknown dtype not supported");
       }
-      if (failed(checkBoolMaskIndices(rewriter, op, indices, inputSizes)))
+      if (failed(checkBoolMaskIndices(rewriter, op, indices, inputSizes,
+                                      /*allowRank0=*/false)))
         return failure();
       for (Value idx : indices) {
         auto tt = dyn_cast<BaseTensorType>(idx.getType());

@@ -1894,6 +1894,84 @@ func.func @rank2_bool_mask(%input: !torch.vtensor<[4,4],f32>,
 
 // -----
 
+// Bool mask read (`x[mask]`): the mask's dimensions are flattened into one,
+// so it becomes a single [N] index tensor. Two [N] index tensors (one per mask
+// dimension) would be "overlapping dynamic dims", which TorchToLinalg rejects.
+// CHECK-LABEL: func.func @index_tensor_rank2_bool_mask(
+// CHECK-SAME:      %[[INPUT:.*]]: !torch.vtensor<[1,16,64],f16>, %[[MASK:.*]]: !torch.vtensor<[1,16],i1>
+// CHECK:         %[[FLAT:.*]] = torch.aten.view %[[INPUT]], {{.*}} -> !torch.vtensor<[16,64],f16>
+// CHECK:         %[[FLATMASK:.*]] = torch.aten.view %[[MASK]], {{.*}} -> !torch.vtensor<[16],i1>
+// CHECK:         torch.aten.cumsum
+// CHECK:         %[[IDX:.*]] = torch.aten.view {{.*}} -> !torch.vtensor<[?],si64>
+// CHECK:         %[[LIST:.*]] = torch.prim.ListConstruct %[[IDX]] : (!torch.vtensor<[?],si64>) -> !torch.list<vtensor>
+// CHECK:         torch.aten.index.Tensor_hacked_twin %[[FLAT]], %[[LIST]] : !torch.vtensor<[16,64],f16>, !torch.list<vtensor> -> !torch.vtensor<[?,64],f16>
+func.func @index_tensor_rank2_bool_mask(%input: !torch.vtensor<[1,16,64],f16>,
+                                        %mask: !torch.vtensor<[1,16],i1>) -> !torch.vtensor<[?,64],f16> {
+  %indices = torch.prim.ListConstruct %mask
+      : (!torch.vtensor<[1,16],i1>) -> !torch.list<optional<vtensor>>
+  %0 = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[1,16,64],f16>, !torch.list<optional<vtensor>> -> !torch.vtensor<[?,64],f16>
+  return %0 : !torch.vtensor<[?,64],f16>
+}
+
+// -----
+
+// Bool mask read whose shape does not match the input: left unconverted.
+// CHECK-LABEL: func.func @index_tensor_bool_mask_dim_mismatch(
+// CHECK-NOT:     torch.aten.nonzero
+// CHECK:         torch.aten.index.Tensor %
+func.func @index_tensor_bool_mask_dim_mismatch(%input: !torch.vtensor<[4,4],f32>,
+                                               %mask: !torch.vtensor<[3],i1>) -> !torch.vtensor<[?,4],f32> {
+  %indices = torch.prim.ListConstruct %mask
+      : (!torch.vtensor<[3],i1>) -> !torch.list<optional<vtensor>>
+  %0 = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[4,4],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[?,4],f32>
+  return %0 : !torch.vtensor<[?,4],f32>
+}
+
+// -----
+
+// Bool mask read with dynamic mask dimensions and a static input: the input
+// flattens to its static size, but the mask keeps a dynamic size, since its
+// dimensions are not proven equal to the input's.
+// CHECK-LABEL: func.func @index_tensor_dynamic_bool_mask(
+// CHECK-SAME:      %[[INPUT:.*]]: !torch.vtensor<[2,3,8],f16>, %[[MASK:.*]]: !torch.vtensor<[?,?],i1>
+// CHECK-NOT:     !torch.vtensor<[6],i1>
+// CHECK:         %[[FLAT:.*]] = torch.aten.view %[[INPUT]], {{.*}} -> !torch.vtensor<[6,8],f16>
+// CHECK-NOT:     !torch.vtensor<[6],i1>
+// CHECK:         torch.aten.view %[[MASK]], {{.*}} -> !torch.vtensor<[?],i1>
+// CHECK-NOT:     !torch.vtensor<[6],i1>
+// CHECK:         torch.aten.index.Tensor_hacked_twin %[[FLAT]], {{.*}} -> !torch.vtensor<[?,8],f16>
+func.func @index_tensor_dynamic_bool_mask(%input: !torch.vtensor<[2,3,8],f16>,
+                                          %mask: !torch.vtensor<[?,?],i1>) -> !torch.vtensor<[?,8],f16> {
+  %indices = torch.prim.ListConstruct %mask
+      : (!torch.vtensor<[?,?],i1>) -> !torch.list<optional<vtensor>>
+  %0 = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[2,3,8],f16>, !torch.list<optional<vtensor>> -> !torch.vtensor<[?,8],f16>
+  return %0 : !torch.vtensor<[?,8],f16>
+}
+
+// -----
+
+// Rank-0 bool mask (`x[True]` / `x[False]`): adds a leading dimension of size
+// 1 or 0. The input and the mask are unsqueezed, and the mask then selects
+// that new dimension.
+// CHECK-LABEL: func.func @index_tensor_rank0_bool_mask(
+// CHECK-SAME:      %[[INPUT:.*]]: !torch.vtensor<[4,3],f32>, %[[MASK:.*]]: !torch.vtensor<[],i1>
+// CHECK:         %[[UNSQ:.*]] = torch.aten.unsqueeze %[[INPUT]], {{.*}} -> !torch.vtensor<[1,4,3],f32>
+// CHECK:         torch.aten.unsqueeze %[[MASK]], {{.*}} -> !torch.vtensor<[1],i1>
+// CHECK:         torch.aten.index.Tensor_hacked_twin %[[UNSQ]], {{.*}} -> !torch.vtensor<[?,4,3],f32>
+func.func @index_tensor_rank0_bool_mask(%input: !torch.vtensor<[4,3],f32>,
+                                        %mask: !torch.vtensor<[],i1>) -> !torch.vtensor<[?,4,3],f32> {
+  %indices = torch.prim.ListConstruct %mask
+      : (!torch.vtensor<[],i1>) -> !torch.list<optional<vtensor>>
+  %0 = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[4,3],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[?,4,3],f32>
+  return %0 : !torch.vtensor<[?,4,3],f32>
+}
+
+// -----
+
 // Mask dimension mismatch: mask[0]=3 but input[0]=4, so the decomposition
 // should bail and leave the op unconverted.
 // CHECK-LABEL: func.func @bool_mask_dim_mismatch(
