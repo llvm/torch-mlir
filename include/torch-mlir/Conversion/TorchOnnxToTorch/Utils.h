@@ -242,6 +242,21 @@ createDequantizePerChannelTensor(ConversionPatternRewriter &rewriter,
                                  Value zeroPoints, int64_t axis, Value &output,
                                  FloatType outFloatTy = nullptr);
 
+/// This utility dequantizes the integer tensor `input` with a scale of 1, as
+/// the ONNX ops ConvInteger and MatMulInteger do, to a tensor of element type
+/// `outFloatTy`.
+/// - Without `axis`, `quantized_decomposed.dequantize_per_tensor` is emitted.
+///   `zeroPoint` holds a single value, or is null for a zero point of 0.
+/// - With `axis`, `quantized_decomposed.dequantize_per_channel` is emitted.
+///   `zeroPoint` must be set and hold one value per index of dim `axis` of
+///   `input`, whose size must be static. The other dims of `zeroPoint`, if
+///   any, have size 1.
+LogicalResult
+createUnitScaleDequantizeTensor(ConversionPatternRewriter &rewriter,
+                                Location loc, Value input, Value zeroPoint,
+                                std::optional<int64_t> axis, Value &output,
+                                FloatType outFloatTy);
+
 /// This utility dequantizes an integer tensor `input` (rank >= 2) whose
 /// quantization parameters vary along the batch dims (all dims before
 /// rank-2) and along dim rank-2, which must have a static size. `scale` and
