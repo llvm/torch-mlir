@@ -8372,7 +8372,48 @@ class DecomposeAtenNativeLayerNormOp
     int64_t axis = inputRank - normalizedShapeSizesTorchInt.size();
     auto reduceDimInts =
         llvm::to_vector<4>(llvm::seq<int64_t>(axis, inputRank));
-    auto reducedTy = op.getResult(1).getType();
+    // Compute in the accumulator dtype (f32 for f16/bf16), as PyTorch's
+    // kernels do, and as DecomposeAtenInstanceNormOp does: in f16, the sum
+    // behind mean(x) overflows once it exceeds 65504 (e.g. ~700 elements of
+    // magnitude ~100), and the whole row becomes NaN.
+    if (!inputTy.hasDtype())
+      return rewriter.notifyMatchFailure(op, "expected input with known dtype");
+    Type inputDtype = inputTy.getDtype();
+    Type accDtype = getDefaultAccType(rewriter, inputDtype);
+    auto resultTy = cast<ValueTensorType>(op.getResult(0).getType());
+    auto meanTy = cast<ValueTensorType>(op.getResult(1).getType());
+    auto rstdTy = cast<ValueTensorType>(op.getResult(2).getType());
+    // Results with unknown dtype get PyTorch's defaults: the input dtype for
+    // the output, and the accumulator dtype for mean and rstd.
+    Type resultDtype = resultTy.getOptionalDtype();
+    if (!resultDtype)
+      resultDtype = inputDtype;
+    Type meanDtype = meanTy.getOptionalDtype();
+    if (!meanDtype)
+      meanDtype = accDtype;
+    Type rstdDtype = rstdTy.getOptionalDtype();
+    if (!rstdDtype)
+      rstdDtype = accDtype;
+    auto inputAccTy = cast<ValueTensorType>(
+        inputTy.getWithSizesAndDtype(inputTy.getSizes(), accDtype));
+    auto reducedTy = cast<ValueTensorType>(
+        meanTy.getWithSizesAndDtype(meanTy.getOptionalSizes(), accDtype));
+    // Converts `v` to `dtype`. Unlike convertTensorToDtype, this also accepts
+    // tensors with unknown sizes or dtype
+    auto toDtype = [&](Value v, Type dtype) -> Value {
+      if (isa<Torch::NoneType>(v.getType()))
+        return v;
+      auto vTy = cast<BaseTensorType>(v.getType());
+      if (vTy.getOptionalDtype() == dtype)
+        return v;
+      Type newTy = vTy.getWithSizesAndDtype(vTy.getOptionalSizes(), dtype);
+      Value dtypeInt = getDtypeIntValueForType(rewriter, loc, dtype);
+      Value cstFalse = Torch::ConstantBoolOp::create(rewriter, loc, false);
+      Value cstNone = Torch::ConstantNoneOp::create(rewriter, loc);
+      return AtenToDtypeOp::create(rewriter, loc, newTy, v, dtypeInt, cstFalse,
+                                   cstFalse, cstNone);
+    };
+    Value input = toDtype(op.getInput(), accDtype);
     auto sizeListType = ListType::get(IntType::get(context));
 
     // build reduce dims
@@ -8391,19 +8432,17 @@ class DecomposeAtenNativeLayerNormOp
     Value cstTrue = Torch::ConstantBoolOp::create(rewriter, loc, true);
     Value none = Torch::ConstantNoneOp::create(rewriter, loc);
     // mean(x)
-    Value inputMean = AtenMeanDimOp::create(
-        rewriter, loc, reducedTy, op.getInput(), reduceDimList, cstTrue, none);
+    Value inputMean = AtenMeanDimOp::create(rewriter, loc, reducedTy, input,
+                                            reduceDimList, cstTrue, none);
 
-    Value inputMeanCasted =
-        convertTensorToDtype(rewriter, loc, inputMean, inputTy.getDtype());
     // x - mean(x)
-    Value inputMeanExpanded = AtenExpandAsOp::create(
-        rewriter, loc, inputTy, inputMeanCasted, op.getInput());
+    Value inputMeanExpanded =
+        AtenExpandAsOp::create(rewriter, loc, inputAccTy, inputMean, input);
     Value inputZeroMean = AtenSubTensorOp::create(
-        rewriter, loc, inputTy, op.getInput(), inputMeanExpanded, one);
+        rewriter, loc, inputAccTy, input, inputMeanExpanded, one);
     // var(x) = mean((x - mean(x))^2)
     Value inputZeroMeanSquare = AtenMulTensorOp::create(
-        rewriter, loc, inputTy, inputZeroMean, inputZeroMean);
+        rewriter, loc, inputAccTy, inputZeroMean, inputZeroMean);
     Value inputVar =
         AtenMeanDimOp::create(rewriter, loc, reducedTy, inputZeroMeanSquare,
                               reduceDimList, cstTrue, none);
@@ -8414,38 +8453,28 @@ class DecomposeAtenNativeLayerNormOp
     Value inputRsqrtVar =
         AtenRsqrtOp::create(rewriter, loc, reducedTy, inputVarPlusEps);
 
-    Value inputRsqrtVarCasted =
-        convertTensorToDtype(rewriter, loc, inputRsqrtVar, inputTy.getDtype());
     // (x - mean(x)) * rsqrt(var(x) + eps)
-    Value inputRsqrtVarExpanded = AtenExpandAsOp::create(
-        rewriter, loc, inputTy, inputRsqrtVarCasted, op.getInput());
-    Value inputNormalized = AtenMulTensorOp::create(
-        rewriter, loc, inputTy, inputZeroMean, inputRsqrtVarExpanded);
-    // Convert resultType if dtype is different
-    auto resultTensorType =
-        dyn_cast<ValueTensorType>(op.getResult(0).getType());
-    if (inputTy.getDtype() != resultTensorType.getDtype()) {
-      Value dtypeValue = Torch::getDtypeIntValueForType(
-          rewriter, loc, resultTensorType.getDtype());
-      Value cstFalse = Torch::ConstantBoolOp::create(rewriter, loc, false);
-      inputNormalized = Torch::AtenToDtypeOp::create(
-          rewriter, loc, resultTensorType, inputNormalized,
-          /*dtype=*/dtypeValue, /*non_blocking=*/cstFalse, /*copy=*/cstFalse,
-          /*memory_format=*/none);
-    }
-    Value out = TensorStaticInfoCastOp::create(
-        rewriter, loc, op.getResult(0).getType(), inputNormalized);
+    Value inputRsqrtVarExpanded =
+        AtenExpandAsOp::create(rewriter, loc, inputAccTy, inputRsqrtVar, input);
+    Value out = AtenMulTensorOp::create(rewriter, loc, inputAccTy,
+                                        inputZeroMean, inputRsqrtVarExpanded);
 
-    Value weight = op.getWeight();
-    Value bias = op.getBias();
+    Value weight = toDtype(op.getWeight(), accDtype);
+    Value bias = toDtype(op.getBias(), accDtype);
     if (!isa<Torch::NoneType>(weight.getType())) {
-      out = AtenMulTensorOp::create(rewriter, loc, out.getType(), out, weight);
+      out = AtenMulTensorOp::create(rewriter, loc, inputAccTy, out, weight);
     }
     if (!isa<Torch::NoneType>(bias.getType())) {
-      out =
-          AtenAddTensorOp::create(rewriter, loc, out.getType(), out, bias, one);
+      out = AtenAddTensorOp::create(rewriter, loc, inputAccTy, out, bias, one);
     }
-    rewriter.replaceOp(op, {out, inputMean, inputRsqrtVar});
+    // Round once, at the end.
+    out = toDtype(out, resultDtype);
+    out = TensorStaticInfoCastOp::create(rewriter, loc, resultTy, out);
+    Value mean = TensorStaticInfoCastOp::create(rewriter, loc, meanTy,
+                                                toDtype(inputMean, meanDtype));
+    Value rstd = TensorStaticInfoCastOp::create(
+        rewriter, loc, rstdTy, toDtype(inputRsqrtVar, rstdDtype));
+    rewriter.replaceOp(op, {out, mean, rstd});
 
     return success();
   }
