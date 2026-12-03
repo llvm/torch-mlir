@@ -305,8 +305,7 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
     return rewriter.notifyMatchFailure(binder.op,
                                        "Unsupported layout attribute value.");
 
-  float clip;
-  if (!binder.f32FloatAttr(clip, "clip", 0.0) && clip != 0.0)
+  if (binder.op->hasAttr("torch.onnx.clip"))
     return rewriter.notifyMatchFailure(binder.op,
                                        "clip attribute not supported");
 
@@ -722,8 +721,7 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
       resolveRecurrentActivations(binder, rewriter, activationNames);
   if (failed(resolvedActivations))
     return failure();
-  // TODO : Add checks, defaults and fails for inputs - sequence_lens and
-  // attrs- clip, input_forget, layout
+  // TODO: support sequence_lens, P, clip and input_forget.
 
   Value P;
   if (!binder.tensorOperandAtIndex(P, 7))
@@ -753,8 +751,7 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
                                  (*resolvedActivations)[4],
                                  (*resolvedActivations)[5]};
 
-  float clip;
-  if (!binder.f32FloatAttr(clip, "clip", 0.0) && clip != 0.0)
+  if (binder.op->hasAttr("torch.onnx.clip"))
     return rewriter.notifyMatchFailure(binder.op,
                                        "clip attribute not supported");
 
@@ -1293,11 +1290,9 @@ LogicalResult OnnxGruExpander(OpBinder binder,
   if (binder.tensorOperandAtIndex(sequence_lens, 4))
     sequence_lens = ConstantNoneOp::create(b);
 
-  float clip;
-  if (!binder.f32FloatAttr(clip, "clip") && clip != 0.0f)
-    return rewriter.notifyMatchFailure(
-        binder.op, "Clip not supported (specified with a value of " +
-                       std::to_string(clip) + ")");
+  if (binder.op->hasAttr("torch.onnx.clip"))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "clip attribute not supported");
 
   int64_t linear_before_reset_int;
   if (binder.s64IntegerAttr(linear_before_reset_int, "linear_before_reset", 0))
