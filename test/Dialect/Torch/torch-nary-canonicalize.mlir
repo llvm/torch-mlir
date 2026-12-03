@@ -122,6 +122,56 @@ func.func @fold_aten_sub_splat_float() -> !torch.vtensor<[4],f32> {
 
 // -----
 
+// CHECK-LABEL: @fold_aten_add_arr0_si32
+func.func @fold_aten_add_arr0_si32() -> !torch.vtensor<[4],si32> {
+  // CHECK: torch.vtensor.literal(dense<[28, 29, 30, 31]> : tensor<4xsi32>)
+  %cst_7 = torch.vtensor.literal(dense<[6,7,8,9]> : tensor<4xsi32>) : !torch.vtensor<[4],si32>
+  %cst_11 = torch.vtensor.literal(dense<11> : tensor<4xsi32>) : !torch.vtensor<[4],si32>
+  %int2 = torch.constant.int 2
+  %0 = torch.aten.add.Tensor %cst_7, %cst_11, %int2 : !torch.vtensor<[4],si32>, !torch.vtensor<[4],si32>, !torch.int -> !torch.vtensor<[4],si32>
+  return %0 : !torch.vtensor<[4],si32>
+}
+
+// -----
+
+// Unsigned integers wrap around.
+// CHECK-LABEL: @fold_aten_sub_arr0_ui8
+func.func @fold_aten_sub_arr0_ui8() -> !torch.vtensor<[4],ui8> {
+  // CHECK: torch.vtensor.literal(dense<[16, 2, 0, 255]> : tensor<4xui8>)
+  %cst_lhs = torch.vtensor.literal(dense<[10,5,0,1]> : tensor<4xui8>) : !torch.vtensor<[4],ui8>
+  %cst_rhs = torch.vtensor.literal(dense<[250,3,0,2]> : tensor<4xui8>) : !torch.vtensor<[4],ui8>
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.sub.Tensor %cst_lhs, %cst_rhs, %int1 : !torch.vtensor<[4],ui8>, !torch.vtensor<[4],ui8>, !torch.int -> !torch.vtensor<[4],ui8>
+  return %0 : !torch.vtensor<[4],ui8>
+}
+
+// -----
+
+// The 64-bit scalar takes the width of the result.
+// CHECK-LABEL: @fold_aten_mul_scalar_arr0_si8
+func.func @fold_aten_mul_scalar_arr0_si8() -> !torch.vtensor<[4],si8> {
+  // CHECK: torch.vtensor.literal(dense<[-3, 6, -9, -128]> : tensor<4xsi8>)
+  %cst = torch.vtensor.literal(dense<[1,-2,3,-128]> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
+  %int-3 = torch.constant.int -3
+  %0 = torch.aten.mul.Scalar %cst, %int-3 : !torch.vtensor<[4],si8>, !torch.int -> !torch.vtensor<[4],si8>
+  return %0 : !torch.vtensor<[4],si8>
+}
+
+// -----
+
+// Bool addition saturates in PyTorch, so it is not folded as a 1-bit add.
+// CHECK-LABEL: @no_fold_aten_add_bool
+func.func @no_fold_aten_add_bool() -> !torch.vtensor<[2],i1> {
+  // CHECK: torch.aten.add.Tensor
+  %cst_lhs = torch.vtensor.literal(dense<[true,false]> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+  %cst_rhs = torch.vtensor.literal(dense<true> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.add.Tensor %cst_lhs, %cst_rhs, %int1 : !torch.vtensor<[2],i1>, !torch.vtensor<[2],i1>, !torch.int -> !torch.vtensor<[2],i1>
+  return %0 : !torch.vtensor<[2],i1>
+}
+
+// -----
+
 // CHECK-LABEL: @fold_aten_mul_splat_int
 func.func @fold_aten_mul_splat_int() -> !torch.vtensor<[4],si64> {
   // CHECK: torch.vtensor.literal(dense<77> : tensor<4xsi64>) : !torch.vtensor<[4],si64>
