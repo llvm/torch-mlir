@@ -72,8 +72,9 @@ static void assertInputSizesMatch(ImplicitLocOpBuilder &b, Value X, Value W) {
   if (getInputSize(X) != Torch::kUnknownSize &&
       getInputSize(W) != Torch::kUnknownSize)
     return;
-  Value eq = AtenEqIntOp::create(b, getTensorDimSize(b, X, 2),
-                                 getTensorDimSize(b, W, 2));
+  Value xInputSize = getTensorDimSize(b, X, 2);
+  Value wInputSize = getTensorDimSize(b, W, 2);
+  Value eq = AtenEqIntOp::create(b, xInputSize, wInputSize);
   RuntimeAssertOp::create(b, eq,
                           b.getStringAttr("The input_size of W must equal X."));
 }
@@ -491,6 +492,10 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
                                      /*numGates=*/1, hidden_size)))
     return failure();
 
+  if (binder.op->hasAttr("torch.onnx.clip"))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "clip attribute not supported");
+
   // Result types
   ValueTensorType yTy, Y_hType;
   auto hasResult0 = binder.tensorResultTypeAtIndex(yTy, 0);
@@ -836,8 +841,12 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
     return failure();
   // TODO: support P, clip and input_forget.
 
-  float clip;
-  if (!binder.f32FloatAttr(clip, "clip", 0.0) && clip != 0.0)
+  Value P;
+  if (!binder.tensorOperandAtIndex(P, 7))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "Peephole weights P are not supported");
+
+  if (binder.op->hasAttr("torch.onnx.clip"))
     return rewriter.notifyMatchFailure(binder.op,
                                        "clip attribute not supported");
 
@@ -1236,11 +1245,9 @@ LogicalResult OnnxGruExpander(OpBinder binder,
     initial_h = refineStateHiddenDim(b, initial_h, hidden_size);
   }
 
-  float clip;
-  if (!binder.f32FloatAttr(clip, "clip") && clip != 0.0f)
-    return rewriter.notifyMatchFailure(
-        binder.op, "Clip not supported (specified with a value of " +
-                       std::to_string(clip) + ")");
+  if (binder.op->hasAttr("torch.onnx.clip"))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "clip attribute not supported");
 
   int64_t linear_before_reset_int;
   if (binder.s64IntegerAttr(linear_before_reset_int, "linear_before_reset", 0))
