@@ -2,6 +2,7 @@
 #include "torch-mlir/Conversion/TorchOnnxToTorch/Utils.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include "llvm/ADT/StringSwitch.h"
 
 using namespace mlir;
 using namespace mlir::torch::Torch;
@@ -94,8 +95,7 @@ static Value refineStateHiddenDim(ImplicitLocOpBuilder &b, Value state,
   return TensorStaticInfoCastOp::create(b, refinedTy, state);
 }
 
-// The output of runRecurrentLoop: Y is [seq, batch, hidden] and each state is
-// [batch, hidden].
+// Y and the final states of a recurrent layer. H is the first state.
 struct RecurrentLoopOutput {
   Value Y;
   SmallVector<Value> states;
@@ -104,7 +104,7 @@ struct RecurrentLoopOutput {
 // Builds a prim.Loop over the seq dim of a [seq, batch, input] X. Each step
 // selects X_t and calls `cell(X_t, states)`, which returns the new states. The
 // first state is the hidden state H, which the loop writes to Y[t]. Returns Y
-// and the final states.
+// as [seq, batch, hidden] and the final states as [batch, hidden].
 //
 // The seq, batch and input sizes are read from X at run time. The states take
 // their batch from X, not from the initial states: the cells give every op,
@@ -186,6 +186,222 @@ runRecurrentLoop(ImplicitLocOpBuilder &b, Value X,
   return output;
 }
 
+enum class RecurrentDirection { Forward, Reverse, Bidirectional };
+
+// Reads the direction attribute of a recurrent op. Fails when it is not a
+// string or names an unsupported direction.
+static FailureOr<RecurrentDirection>
+parseRecurrentDirection(OpBinder binder, ConversionPatternRewriter &rewriter) {
+  std::string direction;
+  if (binder.customOpNameStringAttr(direction, "direction", "forward"))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "direction attribute must be a string");
+  std::optional<RecurrentDirection> parsed =
+      llvm::StringSwitch<std::optional<RecurrentDirection>>(direction)
+          .Case("forward", RecurrentDirection::Forward)
+          .Case("reverse", RecurrentDirection::Reverse)
+          .Case("bidirectional", RecurrentDirection::Bidirectional)
+          .Default(std::nullopt);
+  if (!parsed)
+    return rewriter.notifyMatchFailure(
+        binder.op, "Unsupported direction attribute value. Only 'forward', "
+                   "'reverse' and 'bidirectional' are supported but '" +
+                       direction + "' is provided.");
+  return *parsed;
+}
+
+// Runs a recurrent layer for each direction that the ONNX `direction`
+// attribute names and returns Y as [seq, num_directions, batch, hidden] and
+// each state as [num_directions, batch, hidden].
+//
+// `runLayer(d, X)` builds the layer on X with the parameters at index d of the
+// num_directions dim. The forward direction runs it on X. The reverse direction
+// runs it on X flipped along the seq dim and flips its Y back, so Y[t] is the
+// output for time step t and the final states are those after step 0.
+// Bidirectional runs forward with index 0 and reverse with index 1 and stacks
+// them in that order.
+static FailureOr<RecurrentLoopOutput> runRecurrentDirections(
+    ConversionPatternRewriter &rewriter, Operation *op,
+    RecurrentDirection direction, Value X,
+    function_ref<RecurrentLoopOutput(int64_t, Value)> runLayer) {
+  Location loc = op->getLoc();
+  auto intType = rewriter.getType<IntType>();
+  Value cstZero = ConstantIntOp::create(rewriter, loc, intType,
+                                        rewriter.getI64IntegerAttr(0));
+  Value cstOne = ConstantIntOp::create(rewriter, loc, intType,
+                                       rewriter.getI64IntegerAttr(1));
+
+  // One entry per pass, true for a reverse pass. An entry's position is its
+  // index into the num_directions dim of the weights and initial states.
+  SmallVector<bool> reversed;
+  if (direction != RecurrentDirection::Reverse)
+    reversed.push_back(false);
+  if (direction != RecurrentDirection::Forward)
+    reversed.push_back(true);
+
+  Value seqDim;
+  SmallVector<RecurrentLoopOutput> outputs;
+  for (auto [d, isReverse] : llvm::enumerate(reversed)) {
+    Value layerX = X;
+    if (isReverse) {
+      seqDim = PrimListConstructOp::create(rewriter, loc,
+                                           rewriter.getType<ListType>(intType),
+                                           SmallVector<Value>{cstZero});
+      layerX = AtenFlipOp::create(rewriter, loc, X.getType(), X, seqDim);
+    }
+    RecurrentLoopOutput layer = runLayer(d, layerX);
+    RecurrentLoopOutput output;
+    for (Value state : layer.states) {
+      FailureOr<Value> unsqueezed =
+          Torch::unsqueezeTensor(rewriter, op, state, cstZero);
+      if (failed(unsqueezed))
+        return failure();
+      output.states.push_back(*unsqueezed);
+    }
+    FailureOr<Value> Y = Torch::unsqueezeTensor(rewriter, op, layer.Y, cstOne);
+    if (failed(Y))
+      return failure();
+    output.Y = *Y;
+    if (isReverse)
+      output.Y = AtenFlipOp::create(rewriter, loc, output.Y.getType(), output.Y,
+                                    seqDim);
+    outputs.push_back(output);
+  }
+  if (outputs.size() == 1)
+    return outputs.front();
+
+  auto stack = [&](Value forward, Value reverse, int64_t dim,
+                   Value cstDim) -> Value {
+    auto ty = cast<ValueTensorType>(forward.getType());
+    SmallVector<int64_t> sizes(ty.getSizes());
+    sizes[dim] = 2;
+    Value list = PrimListConstructOp::create(
+        rewriter, loc, rewriter.getType<ListType>(ty),
+        SmallVector<Value>{forward, reverse});
+    return AtenCatOp::create(rewriter, loc,
+                             ty.getWithSizesAndDtype(sizes, ty.getDtype()),
+                             list, cstDim);
+  };
+  RecurrentLoopOutput result;
+  result.Y = stack(outputs[0].Y, outputs[1].Y, 1, cstOne);
+  for (auto [forward, reverse] :
+       llvm::zip_equal(outputs[0].states, outputs[1].states))
+    result.states.push_back(stack(forward, reverse, 0, cstZero));
+  return result;
+}
+
+// Returns the activation of every gate of every direction, forward direction
+// first. `defaults` holds the ONNX default activations of one direction.
+//
+// If the `activations` attribute is absent or empty, every direction uses
+// `defaults`. Otherwise it must list defaults.size() activations per direction.
+//
+// activation_alpha and activation_beta are single lists shared by all
+// directions. Each activation that takes an alpha or beta uses the next unused
+// value, in the order of the activations list.
+static FailureOr<SmallVector<RecurrentActivation>> resolveDirectionActivations(
+    OpBinder binder, ConversionPatternRewriter &rewriter, int64_t numDirections,
+    ArrayRef<std::string> defaults) {
+  SmallVector<std::string> names;
+  if (binder.stringArrayAttr(names, "activations"))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "activations must be a list of strings");
+  size_t expected = defaults.size() * numDirections;
+  if (names.empty()) {
+    for (int64_t d = 0; d < numDirections; ++d)
+      names.append(defaults.begin(), defaults.end());
+  } else if (names.size() != expected) {
+    return rewriter.notifyMatchFailure(
+        binder.op, "expected " + std::to_string(expected) + " activations (" +
+                       std::to_string(defaults.size()) + " per direction for " +
+                       std::to_string(numDirections) + " direction(s)), got " +
+                       std::to_string(names.size()));
+  }
+  return resolveRecurrentActivations(binder, rewriter, names);
+}
+
+// Fails when a recurrent op is given sequence_lens. The lowering runs every
+// batch item for the full sequence, which is wrong for a padded batch.
+// TODO: support sequence_lens.
+static LogicalResult checkNoSequenceLens(OpBinder binder,
+                                         ConversionPatternRewriter &rewriter) {
+  Value sequenceLens;
+  if (!binder.tensorOperandAtIndex(sequenceLens, 4))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "sequence_lens is not supported");
+  return success();
+}
+
+// Binds the layout attribute of a recurrent op, which defaults to 0. Fails
+// when it is not an integer or is neither 0 nor 1.
+static LogicalResult bindLayout(OpBinder binder,
+                                ConversionPatternRewriter &rewriter,
+                                int64_t &layout) {
+  if (binder.s64IntegerAttr(layout, "layout", 0))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "Unsupported layout attribute type.");
+  if (layout != 0 && layout != 1)
+    return rewriter.notifyMatchFailure(
+        binder.op, "invalid value of layout attribute, expecting 0 / 1 got " +
+                       std::to_string(layout));
+  return success();
+}
+
+// Checks the static sizes of the per-direction operands against the op's
+// attributes. Absent operands and dynamic dims are skipped.
+//
+// The num_directions dim of W, R, B, initial_h and initial_c must equal
+// `numDirections`. It is dim 0, except for initial_h and initial_c with
+// layout 1, where it is dim 1.
+//
+// Dim 1 of W and R must be numGates * hiddenSize. Dim 1 of B must be
+// 2 * numGates * hiddenSize, since B holds the Wb and Rb biases of every gate.
+static LogicalResult
+checkPerDirectionShapes(OpBinder binder, ConversionPatternRewriter &rewriter,
+                        int64_t numDirections, int64_t layout, int64_t numGates,
+                        int64_t hiddenSize) {
+  for (auto [idx, name] : {std::pair<int64_t, StringRef>{1, "W"},
+                           {2, "R"},
+                           {3, "B"},
+                           {5, "initial_h"},
+                           {6, "initial_c"}}) {
+    Value operand;
+    if (binder.tensorOperandAtIndex(operand, idx))
+      continue;
+    auto ty = cast<ValueTensorType>(operand.getType());
+    int64_t dim = idx >= 5 && layout == 1 ? 1 : 0;
+    if (!ty.hasSizes() || static_cast<int64_t>(ty.getSizes().size()) <= dim)
+      continue;
+    int64_t size = ty.getSizes()[dim];
+    if (size != Torch::kUnknownSize && size != numDirections)
+      return rewriter.notifyMatchFailure(
+          binder.op, "num_directions from shape of " + name + " (" +
+                         std::to_string(size) + ") does not match " +
+                         "num_directions (" + std::to_string(numDirections) +
+                         ") from the direction attribute");
+  }
+  for (auto [idx, name, rank, factor] :
+       {std::tuple<int64_t, StringRef, size_t, int64_t>{1, "W", 3, 1},
+        {2, "R", 3, 1},
+        {3, "B", 2, 2}}) {
+    Value operand;
+    if (binder.tensorOperandAtIndex(operand, idx))
+      continue;
+    auto ty = cast<ValueTensorType>(operand.getType());
+    int64_t expected = factor * numGates * hiddenSize;
+    if (!ty.hasSizes() || ty.getSizes().size() != rank ||
+        ty.getSizes()[1] == Torch::kUnknownSize || ty.getSizes()[1] == expected)
+      continue;
+    std::string factorText = factor == 1 ? "" : std::to_string(factor) + " * ";
+    return rewriter.notifyMatchFailure(
+        binder.op, "dim 1 of " + name + " (" +
+                       std::to_string(ty.getSizes()[1]) + ") does not match " +
+                       std::to_string(expected) + " (" + factorText +
+                       std::to_string(numGates) + " gates * hidden_size)");
+  }
+  return success();
+}
+
 struct RnnWeights {
   Value Wi;
   Value Ri;
@@ -256,37 +472,19 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
   int64_t hidden_size = Torch::kUnknownSize;
 
   // Attributes
-  llvm::SmallVector<std::string> activationsList;
-  llvm::SmallVector<std::string> activationNames = {"Tanh"};
-  if (!binder.stringArrayAttr(activationsList, "activations") &&
-      activationsList.size() > 0) {
-    if (activationsList.size() == 1) {
-      activationNames = activationsList;
-    } else if (activationsList.size() == 2) {
-      return rewriter.notifyMatchFailure(
-          binder.op, "Bi-directional RNN is not yet supported, yet two "
-                     "activation function names are provided");
-    } else {
-      return rewriter.notifyMatchFailure(
-          binder.op, "Unsupported number of activation functions: " +
-                         std::to_string(activationsList.size()) +
-                         " are provided.");
-    }
-  }
+  FailureOr<RecurrentDirection> direction =
+      parseRecurrentDirection(binder, rewriter);
+  if (failed(direction))
+    return failure();
+  num_directions = *direction == RecurrentDirection::Bidirectional ? 2 : 1;
+  if (failed(checkNoSequenceLens(binder, rewriter)))
+    return failure();
+
+  // One activation per direction.
   FailureOr<SmallVector<RecurrentActivation>> resolvedActivations =
-      resolveRecurrentActivations(binder, rewriter, activationNames);
+      resolveDirectionActivations(binder, rewriter, num_directions, {"Tanh"});
   if (failed(resolvedActivations))
     return failure();
-  RnnActivations activations{(*resolvedActivations)[0]};
-
-  std::string direction;
-  if (!binder.customOpNameStringAttr(direction, "direction", "forward") &&
-      direction != "forward")
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported direction attribute value. "
-                                       "Only 'forward' is supported but '" +
-                                           direction + "' is provided.");
-  num_directions = (direction == "bidirectional") ? 2 : 1;
 
   // hidden_size is required according to the docs,
   // but if we encounter a model that doesn't have it
@@ -298,13 +496,11 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
 
   // Other attributes
   int64_t layout;
-  if (binder.s64IntegerAttr(layout, "layout", 0))
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported layout attribute type.");
-
-  if (layout < 0 || layout > 1)
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported layout attribute value.");
+  if (failed(bindLayout(binder, rewriter, layout)))
+    return failure();
+  if (failed(checkPerDirectionShapes(binder, rewriter, num_directions, layout,
+                                     /*numGates=*/1, hidden_size)))
+    return failure();
 
   if (binder.op->hasAttr("torch.onnx.clip"))
     return rewriter.notifyMatchFailure(binder.op,
@@ -352,18 +548,9 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
   auto xTy = cast<ValueTensorType>(X.getType());
   auto wTy = cast<ValueTensorType>(W.getType());
   auto rTy = cast<ValueTensorType>(R.getType());
-  auto wShape = wTy.getSizes();
-  auto xShape = xTy.getSizes();
   auto rShape = rTy.getSizes();
-  assert(wShape.size() == 3);
+  assert(wTy.getSizes().size() == 3);
 
-  int64_t seq_len = xShape[0];
-  int64_t batch_size = xShape[1];
-
-  int64_t w_num_directions = wShape[0];
-  int64_t w_hidden_size = wShape[1];
-
-  int64_t r_num_directions = rShape[0];
   if (rShape[1] != rShape[2])
     return rewriter.notifyMatchFailure(
         binder.op,
@@ -372,46 +559,12 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
   int64_t r_hidden_size = rShape[1];
 
   // validate hidden size
-  if (w_hidden_size != Torch::kUnknownSize && hidden_size != w_hidden_size) {
-    return rewriter.notifyMatchFailure(
-        binder.op, "hidden_size inferred from shape of W (" +
-                       std::to_string(w_hidden_size) +
-                       ") does not match the hidden_size attribute value (" +
-                       std::to_string(hidden_size) + ")");
-  }
-
   if (r_hidden_size != Torch::kUnknownSize && hidden_size != r_hidden_size) {
     return rewriter.notifyMatchFailure(
         binder.op, "hidden_size inferred from shape of R (" +
                        std::to_string(r_hidden_size) +
                        ") does not match the hidden_size attribute value (" +
                        std::to_string(hidden_size) + ")");
-  }
-
-  // validate num directions
-  if (w_num_directions != Torch::kUnknownSize &&
-      w_num_directions != num_directions) {
-    return rewriter.notifyMatchFailure(
-        binder.op, "num_directions from shape of W (" +
-                       std::to_string(w_num_directions) +
-                       ") does not match the direction attribute value (" +
-                       direction + ")");
-  }
-
-  if (r_num_directions != Torch::kUnknownSize &&
-      r_num_directions != num_directions) {
-    return rewriter.notifyMatchFailure(
-        binder.op, "num_directions from shape of R (" +
-                       std::to_string(r_num_directions) +
-                       ") does not match the direction attribute value (" +
-                       direction + ")");
-  }
-
-  if (num_directions != 1) {
-    return rewriter.notifyMatchFailure(
-        binder.op,
-        "Unsupported num_directions. Only 1 is currently supported but " +
-            std::to_string(num_directions) + " is provided.");
   }
 
   assertInputSizesMatch(b, X, W);
@@ -448,47 +601,43 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
     initial_h = refineStateHiddenDim(b, initial_h, hidden_size);
   }
 
-  Value W_forward = getDirection(b, 0, W);
-  Value R_forward = getDirection(b, 0, R);
-  Value B_forward = getDirection(b, 0, B);
-  Value initial_h_forward = getDirection(b, 0, initial_h);
-
   Value cstHiddenSize =
       ConstantIntOp::create(b, intType, b.getI64IntegerAttr(hidden_size));
+  auto biasTy = b.getType<ValueTensorType>(
+      llvm::SmallVector<int64_t>{hidden_size}, wTy.getDtype());
 
-  RnnWeights weights;
-  weights.Wi = W_forward;
-  weights.Ri = R_forward;
-  weights.Wbi = AtenSliceTensorOp::create(
-      b,
-      b.getType<ValueTensorType>(llvm::SmallVector<int64_t>{hidden_size},
-                                 wTy.getDtype()),
-      B_forward, cstZero, cstZero, cstHiddenSize, cstOne);
-  weights.Rbi = AtenSliceTensorOp::create(
-      b,
-      b.getType<ValueTensorType>(llvm::SmallVector<int64_t>{hidden_size},
-                                 wTy.getDtype()),
-      B_forward, cstZero, cstHiddenSize,
-      AtenMulIntOp::create(
-          b, cstHiddenSize,
-          ConstantIntOp::create(b, intType, b.getI64IntegerAttr(2))),
-      cstOne);
+  SmallVector<RnnWeights> weights;
+  SmallVector<Value> initialStates;
+  for (int64_t d = 0; d < num_directions; ++d) {
+    // Row d of B is [Wbi, Rbi], each hidden_size long.
+    Value B_d = getDirection(b, d, B);
+    RnnWeights weights_d;
+    weights_d.Wi = getDirection(b, d, W);
+    weights_d.Ri = getDirection(b, d, R);
+    weights_d.Wbi = AtenSliceTensorOp::create(b, biasTy, B_d, cstZero, cstZero,
+                                              cstHiddenSize, cstOne);
+    weights_d.Rbi = AtenSliceTensorOp::create(
+        b, biasTy, B_d, cstZero, cstHiddenSize,
+        AtenMulIntOp::create(
+            b, cstHiddenSize,
+            ConstantIntOp::create(b, intType, b.getI64IntegerAttr(2))),
+        cstOne);
+    weights.push_back(weights_d);
+    initialStates.push_back(getDirection(b, d, initial_h));
+  }
 
-  RnnLayerOutput rnnLayerOutput =
-      rnn_layer(b, X, initial_h_forward, weights, activations);
-
-  auto Y_h_unsqueezed_type = b.getType<ValueTensorType>(
-      llvm::SmallVector<int64_t>{num_directions, batch_size, hidden_size},
-      cast<ValueTensorType>(rnnLayerOutput.Y_h.getType()).getDtype());
-  Value Y_h_unsqueezed = AtenUnsqueezeOp::create(b, Y_h_unsqueezed_type,
-                                                 rnnLayerOutput.Y_h, cstZero);
-
-  auto Y_unsqueezed_type = b.getType<ValueTensorType>(
-      llvm::SmallVector<int64_t>{seq_len, num_directions, batch_size,
-                                 hidden_size},
-      cast<ValueTensorType>(rnnLayerOutput.Y_h.getType()).getDtype());
-  Value Y_unsqueezed =
-      AtenUnsqueezeOp::create(b, Y_unsqueezed_type, rnnLayerOutput.Y, cstOne);
+  FailureOr<RecurrentLoopOutput> rnnOutput = runRecurrentDirections(
+      rewriter, binder.op, *direction, X,
+      [&](int64_t d, Value layerX) -> RecurrentLoopOutput {
+        RnnLayerOutput layer =
+            rnn_layer(b, layerX, initialStates[d], weights[d],
+                      RnnActivations{(*resolvedActivations)[d]});
+        return {layer.Y, {layer.Y_h}};
+      });
+  if (failed(rnnOutput))
+    return failure();
+  Value Y_unsqueezed = rnnOutput->Y;
+  Value Y_h_unsqueezed = rnnOutput->states[0];
 
   if (layout == 1) {
     Y_h_unsqueezed = StaticTranspose(b, Y_h_unsqueezed, 0, 1);
@@ -501,7 +650,10 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
   Y_unsqueezed = yTy ? castToType(b, Y_unsqueezed, yTy) : cstNone;
   Y_h_unsqueezed = Y_hType ? castToType(b, Y_h_unsqueezed, Y_hType) : cstNone;
 
-  rewriter.replaceOp(binder.op, {Y_unsqueezed, Y_h_unsqueezed});
+  // The op may declare only Y.
+  SmallVector<Value> outputs = {Y_unsqueezed, Y_h_unsqueezed};
+  outputs.resize(binder.getNumResults());
+  rewriter.replaceOp(binder.op, outputs);
   return success();
 }
 
@@ -653,8 +805,6 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
   Location loc = binder.getLoc();
   mlir::ImplicitLocOpBuilder b(loc, rewriter);
 
-  std::string direction;
-
   ValueTensorType yTy, Y_hType, Y_cType;
   if (binder.tensorResultTypeAtIndex(yTy, 0) &&
       binder.tensorResultTypeAtIndex(Y_hType, 1) &&
@@ -684,52 +834,52 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
   auto xTy = cast<ValueTensorType>(X.getType());
   auto wTy = cast<ValueTensorType>(W.getType());
 
-  llvm::SmallVector<std::string> activationsList;
-  if (binder.stringArrayAttr(activationsList, "activations"))
-    return rewriter.notifyMatchFailure(
-        binder.op, "Missing required attribute; activations");
+  FailureOr<RecurrentDirection> direction =
+      parseRecurrentDirection(binder, rewriter);
+  if (failed(direction))
+    return failure();
+  bool isBidirectional = *direction == RecurrentDirection::Bidirectional;
+  int64_t num_directions = isBidirectional ? 2 : 1;
+  if (failed(checkNoSequenceLens(binder, rewriter)))
+    return failure();
 
-  if (!binder.customOpNameStringAttr(direction, "direction", "forward") &&
-      direction != "forward" && direction != "bidirectional")
-    return rewriter.notifyMatchFailure(
-        binder.op, "Unsupported direction attribute value. "
-                   "Only 'forward' / 'bidrectional' are supported but '" +
-                       direction + "' is provided.");
-  int64_t num_directions = 1 + (direction == "bidirectional");
-  bool isBidirectional = direction == "bidirectional";
-
-  // TODO: The count is not checked against the direction. A bidirectional LSTM
-  // with 3 activations gives the reverse direction the defaults, and a forward
-  // LSTM with 6 ignores the last 3; the ONNX spec and onnxruntime require 3 for
-  // forward and 6 for bidirectional.
-  int64_t num_activations = activationsList.size();
-  if (num_activations != 0 && num_activations != 3 && num_activations != 6) {
-    return rewriter.notifyMatchFailure(
-        binder.op, "activations must either be empty (default), have 3 elements"
-                   " (forward) or, have 6 elements (bidirectional), but " +
-                       std::to_string(activationsList.size()) +
-                       " are provided.");
-  }
-
-  // Forward f, g, h then reverse f, g, h, starting from the ONNX defaults and
-  // replaced by the activations the model gives. activation_alpha and
-  // activation_beta are consumed across all six in this order.
-  llvm::SmallVector<std::string> activationNames = {"Sigmoid", "Tanh", "Tanh",
-                                                    "Sigmoid", "Tanh", "Tanh"};
-  for (int64_t i = 0; i < num_activations; ++i)
-    activationNames[i] = activationsList[i];
+  // Three activations (f, g, h) per direction.
   FailureOr<SmallVector<RecurrentActivation>> resolvedActivations =
-      resolveRecurrentActivations(binder, rewriter, activationNames);
+      resolveDirectionActivations(binder, rewriter, num_directions,
+                                  {"Sigmoid", "Tanh", "Tanh"});
   if (failed(resolvedActivations))
     return failure();
-  // TODO: support sequence_lens, P, clip and input_forget.
+  // TODO: support P, clip and input_forget.
 
   Value P;
   if (!binder.tensorOperandAtIndex(P, 7))
     return rewriter.notifyMatchFailure(binder.op,
                                        "Peephole weights P are not supported");
 
+  if (binder.op->hasAttr("torch.onnx.clip"))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "clip attribute not supported");
+
+  int64_t input_forget;
+  if (!binder.s64IntegerAttr(input_forget, "input_forget", 0) &&
+      input_forget != 0)
+    return rewriter.notifyMatchFailure(
+        binder.op, "only input_forget = 0 supported. Got input_forgt = " +
+                       std::to_string(input_forget));
+
+  int64_t layout;
+  if (failed(bindLayout(binder, rewriter, layout)))
+    return failure();
+  if (failed(checkPerDirectionShapes(binder, rewriter, num_directions, layout,
+                                     /*numGates=*/4, hidden_size)))
+    return failure();
+
+  // B is [num_directions, 8 * hidden_size]: each row is Wb followed by Rb, the
+  // input and recurrence biases of the four gates (i, o, f, c). Each direction
+  // slices its row into Wb and Rb below.
   Value B;
+  // tensorOperandAtIndex fails when B is absent or none. ONNX then defaults B
+  // to zeros.
   if (binder.tensorOperandAtIndex(B, 3)) {
     Value none = ConstantNoneOp::create(b);
     Value cstHiddenx8 = ConstantIntOp::create(
@@ -745,60 +895,13 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
     B = AtenZerosOp::create(b, BType, zerosShapeList, none, none, none, none);
   }
 
-  LstmActivations activations{(*resolvedActivations)[0],
-                              (*resolvedActivations)[1],
-                              (*resolvedActivations)[2]};
-  LstmActivations activationsRev{(*resolvedActivations)[3],
-                                 (*resolvedActivations)[4],
-                                 (*resolvedActivations)[5]};
-
-  if (binder.op->hasAttr("torch.onnx.clip"))
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "clip attribute not supported");
-
-  int64_t input_forget;
-  if (!binder.s64IntegerAttr(input_forget, "input_forget", 0) &&
-      input_forget != 0)
-    return rewriter.notifyMatchFailure(
-        binder.op, "only input_forget = 0 supported. Got input_forgt = " +
-                       std::to_string(input_forget));
-
-  int64_t layout;
-  if (!binder.s64IntegerAttr(layout, "layout", 0) && layout != 0 && layout != 1)
-    return rewriter.notifyMatchFailure(
-        binder.op, "invalid value of layout attribute, expecting 0 / 1 got " +
-                       std::to_string(layout));
-
   // X is not yet transposed: it is [seq, batch, input] for layout 0 and
   // [batch, seq, input] for layout 1.
-  Value seqLen = getTensorDimSize(rewriter, X, layout == 0 ? 0 : 1);
   Value batchSize = getTensorDimSize(rewriter, X, layout == 0 ? 1 : 0);
 
   int64_t w_input_size = wTy.getSizes()[2];
   int64_t input_size = w_input_size;
-  if (num_directions != wTy.getSizes()[0])
-    return rewriter.notifyMatchFailure(
-        binder.op, "num_directions (" + std::to_string(num_directions) +
-                       ") does not match the first dimension of wTy (" +
-                       std::to_string(wTy.getSizes()[0]) + ")");
-
-  if (4 * hidden_size != wTy.getSizes()[1])
-    return rewriter.notifyMatchFailure(
-        binder.op, "4 times hidden_size (" + std::to_string(4 * hidden_size) +
-                       ") does not match the second dimension of wTy (" +
-                       std::to_string(wTy.getSizes()[1]) + ")");
   assertInputSizesMatch(b, X, W);
-
-  Value W_forward = getDirection(b, 0, W);
-  Value R_forward = getDirection(b, 0, R);
-  Value B_forward = getDirection(b, 0, B);
-
-  Value W_reverse, R_reverse, B_reverse;
-  if (isBidirectional) {
-    W_reverse = getDirection(b, 1, W);
-    R_reverse = getDirection(b, 1, R);
-    B_reverse = getDirection(b, 1, B);
-  }
 
   auto intType = b.getType<IntType>();
 
@@ -846,71 +949,24 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
 
   // X, initial_h, initial_c are now in layout 0
 
-  Value initial_h_forward = getDirection(b, 0, initial_h);
-  Value initial_c_forward = getDirection(b, 0, initial_c);
-
-  Value initial_h_reverse, initial_c_reverse;
-  if (isBidirectional) {
-    initial_h_reverse = getDirection(b, 1, initial_h);
-    initial_c_reverse = getDirection(b, 1, initial_c);
-  }
-
-  // Everything hereon is for the forward direction (unless in bidirectional if
-  // block), with the direction dimention squeezed out and all inputs in layout
-  // 0 format
-
-  LstmWeights weights, weightsRev; // weights and biases
-
   auto intConst = [&](int64_t val) {
     return ConstantIntOp::create(b, intType, b.getI64IntegerAttr(val));
   };
 
-  // split B into Wb and Rb
+  // B is split into Wb and Rb, and Wb, Rb, W and R into the i, o, f and c
+  // gates.
   Value inputWeightsEndIdx = intConst(4 * hidden_size);
   Value recurrentWeightsStartIdx = inputWeightsEndIdx;
   Value recurrentWeightsEndIdx = intConst(8 * hidden_size);
   auto biasType = b.getType<ValueTensorType>(
       llvm::SmallVector<int64_t>{hidden_size * 4}, wTy.getDtype());
-  // forward
-  Value Wb = AtenSliceTensorOp::create(b, biasType,
-                                       /*input=*/B_forward,
-                                       /*dim=*/cstZero,
-                                       /*start=*/cstZero,
-                                       /*end=*/inputWeightsEndIdx,
-                                       /*step=*/cstOne);
-  Value Rb = AtenSliceTensorOp::create(b, biasType,
-                                       /*input=*/B_forward,
-                                       /*dim=*/cstZero,
-                                       /*start=*/recurrentWeightsStartIdx,
-                                       /*end=*/recurrentWeightsEndIdx,
-                                       /*step=*/cstOne);
-  Value Wb_reverse, Rb_reverse;
-  if (isBidirectional) {
-    // reverse
-    Wb_reverse = AtenSliceTensorOp::create(b, biasType,
-                                           /*input=*/B_reverse,
-                                           /*dim=*/cstZero,
-                                           /*start=*/cstZero,
-                                           /*end=*/inputWeightsEndIdx,
-                                           /*step=*/cstOne);
-    Rb_reverse = AtenSliceTensorOp::create(b, biasType,
-                                           /*input=*/B_reverse,
-                                           /*dim=*/cstZero,
-                                           /*start=*/recurrentWeightsStartIdx,
-                                           /*end=*/recurrentWeightsEndIdx,
-                                           /*step=*/cstOne);
-  }
-
-  // gate splitting
   auto gateBiasType = b.getType<ValueTensorType>(
-      llvm::SmallVector<int64_t>{hidden_size},
-      cast<ValueTensorType>(Wb.getType()).getDtype());
+      llvm::SmallVector<int64_t>{hidden_size}, wTy.getDtype());
   auto gateWeightsTypeIH = b.getType<ValueTensorType>(
-      llvm::SmallVector<int64_t>{hidden_size, input_size},
-      cast<ValueTensorType>(W_forward.getType()).getDtype());
+      llvm::SmallVector<int64_t>{hidden_size, input_size}, wTy.getDtype());
   auto gateWeightsTypeHH = b.getType<ValueTensorType>(
       llvm::SmallVector<int64_t>{hidden_size, hidden_size},
-      cast<ValueTensorType>(R_forward.getType()).getDtype());
+      cast<ValueTensorType>(R.getType()).getDtype());
 
   Value inputGateWeightsEndIdx = intConst(hidden_size);
   Value outputGateWeightsEndIdx = intConst(2 * hidden_size);
@@ -926,133 +982,61 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
         slicerFunction(outputGateWeightsEndIdx, forgetGateWeightsEndIdx, WoB),
         slicerFunction(forgetGateWeightsEndIdx, cellGateWeightsEndIdx, WoB));
   };
-
   auto sliceGateBias = [&](Value startIdx, Value endIdx, Value WoB) {
     return AtenSliceTensorOp::create(b, gateBiasType, WoB, cstZero, startIdx,
                                      endIdx, cstOne);
   };
-  std::tie(weights.Wb_i, weights.Wb_o, weights.Wb_f, weights.Wb_c) =
-      sliceIOFC(sliceGateBias, Wb);
-
-  if (isBidirectional)
-    std::tie(weightsRev.Wb_i, weightsRev.Wb_o, weightsRev.Wb_f,
-             weightsRev.Wb_c) = sliceIOFC(sliceGateBias, Wb_reverse);
-
-  auto sliceGateBiasR = [&](Value startIdx, Value endIdx, Value WoB) {
-    return AtenSliceTensorOp::create(b, gateBiasType, WoB, cstZero, startIdx,
-                                     endIdx, cstOne);
-  };
-  std::tie(weights.Rb_i, weights.Rb_o, weights.Rb_f, weights.Rb_c) =
-      sliceIOFC(sliceGateBiasR, Rb);
-
-  if (isBidirectional)
-    std::tie(weightsRev.Rb_i, weightsRev.Rb_o, weightsRev.Rb_f,
-             weightsRev.Rb_c) = sliceIOFC(sliceGateBiasR, Rb_reverse);
-
   auto sliceGateWeightsIH = [&](Value startIdx, Value endIdx, Value WoB) {
     return AtenSliceTensorOp::create(b, gateWeightsTypeIH, WoB, cstZero,
                                      startIdx, endIdx, cstOne);
   };
-  std::tie(weights.W_i, weights.W_o, weights.W_f, weights.W_c) =
-      sliceIOFC(sliceGateWeightsIH, W_forward);
-
-  if (isBidirectional)
-    std::tie(weightsRev.W_i, weightsRev.W_o, weightsRev.W_f, weightsRev.W_c) =
-        sliceIOFC(sliceGateWeightsIH, W_reverse);
-
   auto sliceGateWeightsHH = [&](Value startIdx, Value endIdx, Value WoB) {
     return AtenSliceTensorOp::create(b, gateWeightsTypeHH, WoB, cstZero,
                                      startIdx, endIdx, cstOne);
   };
 
-  std::tie(weights.R_i, weights.R_o, weights.R_f, weights.R_c) =
-      sliceIOFC(sliceGateWeightsHH, R_forward);
-
-  if (isBidirectional)
-    std::tie(weightsRev.R_i, weightsRev.R_o, weightsRev.R_f, weightsRev.R_c) =
-        sliceIOFC(sliceGateWeightsHH, R_reverse);
-
-  LstmLayerOutput lstmLayerOutput =
-      lstm_layer(rewriter, loc, X, initial_h_forward, initial_c_forward,
-                 weights, activations);
-
-  Value Y_h_result, Y_c_result, Y_result;
-
-  // if forward (unidirectional) unsqueeze and output
-  auto YallDtype =
-      cast<ValueTensorType>(lstmLayerOutput.Y_h.getType()).getDtype();
-  auto Y_h_Y_c_uni_type = getTensorTypeFromShapeValues(
-      {cstOne, batchSize, cstHiddenSize}, YallDtype);
-
-  auto Y_uni_type = getTensorTypeFromShapeValues(
-      {seqLen, cstOne, batchSize, cstHiddenSize}, YallDtype);
-
-  auto Y_h_Y_c_res_type = getTensorTypeFromShapeValues(
-      {cstNumDirections, batchSize, cstHiddenSize}, YallDtype);
-
-  auto Y_res_type = getTensorTypeFromShapeValues(
-      {seqLen, cstNumDirections, batchSize, cstHiddenSize}, YallDtype);
-
-  Value Y_h_forward = AtenUnsqueezeOp::create(b, Y_h_Y_c_uni_type,
-                                              lstmLayerOutput.Y_h, cstZero);
-
-  Value Y_c_forward = AtenUnsqueezeOp::create(b, Y_h_Y_c_uni_type,
-                                              lstmLayerOutput.Y_c, cstZero);
-
-  // unsqueeze num_directions dim1 of Y
-  // to create the onnx.LSTM output shape [seq_length, num_directions,
-  // batch_size, hidden_size]
-  Value Y_forward =
-      AtenUnsqueezeOp::create(b, Y_uni_type, lstmLayerOutput.Y, cstOne);
-
-  Y_result = Y_forward;
-  Y_h_result = Y_h_forward;
-  Y_c_result = Y_c_forward;
-
-  // add bidrectional reverse layer
-  // this is just flip X, lstm layer, flip results, stack
-  // flip X
-  Value dim0, X_reverse, Y_h_reverse, Y_c_reverse, Y_reverse_unflipped,
-      Y_reverse, Y_output_list, Y_h_output_list, Y_c_output_list;
-  LstmLayerOutput revLstmLayerOutput;
-  if (isBidirectional) {
-    dim0 = PrimListConstructOp::create(b, b.getType<ListType>(intType),
-                                       SmallVector<Value>{cstZero});
-    X_reverse = AtenFlipOp::create(b, xTy, X, dim0); // flip along seq_len dim
-    revLstmLayerOutput =
-        lstm_layer(rewriter, loc, X_reverse, initial_h_reverse,
-                   initial_c_reverse, weightsRev, activationsRev);
-
-    // unsqueeze  Y_rev, Y_h_rev, Y_c_rev
-    Y_h_reverse = AtenUnsqueezeOp::create(b, Y_h_Y_c_uni_type,
-                                          revLstmLayerOutput.Y_h, cstZero);
-    Y_c_reverse = AtenUnsqueezeOp::create(b, Y_h_Y_c_uni_type,
-                                          revLstmLayerOutput.Y_c, cstZero);
-    Y_reverse_unflipped =
-        AtenUnsqueezeOp::create(b, Y_uni_type, revLstmLayerOutput.Y, cstOne);
-
-    // flip Y_rev on dim 0 [seq_len]
-    Y_reverse = AtenFlipOp::create(b, Y_uni_type, Y_reverse_unflipped, dim0);
-
-    // Concat forward and reverse results on dim 1
-    Y_output_list =
-        PrimListConstructOp::create(b, b.getType<ListType>(Y_uni_type),
-                                    SmallVector<Value>{Y_forward, Y_reverse});
-    Y_result = AtenCatOp::create(b, Y_res_type, Y_output_list, cstOne);
-
-    // Concat forward and reverse results on dim 0
-    Y_h_output_list = PrimListConstructOp::create(
-        b, b.getType<ListType>(Y_h_Y_c_uni_type),
-        SmallVector<Value>{Y_h_forward, Y_h_reverse});
-    Y_h_result =
-        AtenCatOp::create(b, Y_h_Y_c_res_type, Y_h_output_list, cstZero);
-
-    Y_c_output_list = PrimListConstructOp::create(
-        b, b.getType<ListType>(Y_h_Y_c_uni_type),
-        SmallVector<Value>{Y_c_forward, Y_c_reverse});
-    Y_c_result =
-        AtenCatOp::create(b, Y_h_Y_c_res_type, Y_c_output_list, cstZero);
+  // The weights and initial states of each direction, with the direction dim
+  // squeezed out.
+  SmallVector<LstmWeights> weights;
+  SmallVector<Value> initialHs, initialCs;
+  for (int64_t d = 0; d < num_directions; ++d) {
+    Value B_d = getDirection(b, d, B);
+    Value Wb = AtenSliceTensorOp::create(b, biasType, B_d, cstZero, cstZero,
+                                         inputWeightsEndIdx, cstOne);
+    Value Rb = AtenSliceTensorOp::create(b, biasType, B_d, cstZero,
+                                         recurrentWeightsStartIdx,
+                                         recurrentWeightsEndIdx, cstOne);
+    LstmWeights weights_d;
+    std::tie(weights_d.Wb_i, weights_d.Wb_o, weights_d.Wb_f, weights_d.Wb_c) =
+        sliceIOFC(sliceGateBias, Wb);
+    std::tie(weights_d.Rb_i, weights_d.Rb_o, weights_d.Rb_f, weights_d.Rb_c) =
+        sliceIOFC(sliceGateBias, Rb);
+    std::tie(weights_d.W_i, weights_d.W_o, weights_d.W_f, weights_d.W_c) =
+        sliceIOFC(sliceGateWeightsIH, getDirection(b, d, W));
+    std::tie(weights_d.R_i, weights_d.R_o, weights_d.R_f, weights_d.R_c) =
+        sliceIOFC(sliceGateWeightsHH, getDirection(b, d, R));
+    weights.push_back(weights_d);
+    initialHs.push_back(getDirection(b, d, initial_h));
+    initialCs.push_back(getDirection(b, d, initial_c));
   }
+
+  FailureOr<RecurrentLoopOutput> lstmOutput = runRecurrentDirections(
+      rewriter, binder.op, *direction, X,
+      [&](int64_t d, Value layerX) -> RecurrentLoopOutput {
+        // Direction d's activations (f, g, h) start at index 3 * d.
+        LstmActivations activations{(*resolvedActivations)[3 * d],
+                                    (*resolvedActivations)[3 * d + 1],
+                                    (*resolvedActivations)[3 * d + 2]};
+        LstmLayerOutput layer =
+            lstm_layer(rewriter, loc, layerX, initialHs[d], initialCs[d],
+                       weights[d], activations);
+        return {layer.Y, {layer.Y_h, layer.Y_c}};
+      });
+  if (failed(lstmOutput))
+    return failure();
+  Value Y_result = lstmOutput->Y;
+  Value Y_h_result = lstmOutput->states[0];
+  Value Y_c_result = lstmOutput->states[1];
 
   if (layout == 1) {
     // Update Y, Y_h, Y_c results to layout 1
@@ -1084,7 +1068,6 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
 // R[zrh] - R recurrence weight matrix for update, reset, and hidden gates
 // Wb[zrh] - W bias vectors for update, reset, and hidden gates
 // Rb[zrh] - R bias vectors for update, reset, and hidden gates
-// backwards currently not supported
 
 struct GruWeights {
   Value Wz;
@@ -1191,7 +1174,7 @@ LogicalResult OnnxGruExpander(OpBinder binder,
                                        "At least one output must be present");
   }
 
-  Value X, W, R, B, initial_h, sequence_lens;
+  Value X, W, R, B, initial_h;
   if (binder.tensorOperandAtIndex(X, 0) || binder.tensorOperandAtIndex(W, 1) ||
       binder.tensorOperandAtIndex(R, 2))
     return rewriter.notifyMatchFailure(binder.op,
@@ -1212,57 +1195,32 @@ LogicalResult OnnxGruExpander(OpBinder binder,
   auto xTy = cast<ValueTensorType>(X.getType());
   auto wTy = cast<ValueTensorType>(W.getType());
 
-  // Setting up activations
-  llvm::SmallVector<std::string> activationNames = {"Sigmoid", "Tanh"};
-  llvm::SmallVector<std::string> activationsList;
-  if (!binder.stringArrayAttr(activationsList, "activations") &&
-      activationsList.size() == 2) {
-    activationNames = activationsList;
-  } else if (activationsList.size() > 0) {
-    return rewriter.notifyMatchFailure(
-        binder.op, "Unsupported number of activation functions");
-  }
+  FailureOr<RecurrentDirection> direction =
+      parseRecurrentDirection(binder, rewriter);
+  if (failed(direction))
+    return failure();
+  int64_t num_directions =
+      *direction == RecurrentDirection::Bidirectional ? 2 : 1;
+  if (failed(checkNoSequenceLens(binder, rewriter)))
+    return failure();
+
+  // Two activations (f, g) per direction.
   FailureOr<SmallVector<RecurrentActivation>> resolvedActivations =
-      resolveRecurrentActivations(binder, rewriter, activationNames);
+      resolveDirectionActivations(binder, rewriter, num_directions,
+                                  {"Sigmoid", "Tanh"});
   if (failed(resolvedActivations))
     return failure();
-  GruActivations activations{(*resolvedActivations)[0],
-                             (*resolvedActivations)[1]};
 
   // Other attributes
   int64_t layout;
-  if (binder.s64IntegerAttr(layout, "layout", 0))
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported layout attribute type.");
+  if (failed(bindLayout(binder, rewriter, layout)))
+    return failure();
+  if (failed(checkPerDirectionShapes(binder, rewriter, num_directions, layout,
+                                     /*numGates=*/3, hidden_size)))
+    return failure();
 
-  std::string direction;
-  if (!binder.customOpNameStringAttr(direction, "direction", "forward") &&
-      direction != "forward")
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported direction attribute value");
-
-  int64_t num_directions = direction == "bidirectional" ? 2 : 1;
   // Validations
-  auto XShape = xTy.getSizes();
-  int64_t batch_size = (layout == 0) ? XShape[1] : XShape[0];
-  int64_t seq_len = (layout == 0) ? XShape[0] : XShape[1];
-  int64_t input_size = XShape[2];
-
-  std::ostringstream oss;
-
-  if (num_directions != 1) {
-    oss << "Expected num_directions to be 1, but got " << num_directions
-        << ". ";
-  }
-
-  if (hidden_size * 3 != wTy.getSizes()[1]) {
-    oss << "Expected dim 1 of W to be the same as 3*hidden_size "
-        << 3 * hidden_size << ", but got " << wTy.getSizes()[1] << ". ";
-  }
-
-  if (!oss.str().empty()) {
-    return rewriter.notifyMatchFailure(binder.op, oss.str());
-  }
+  int64_t input_size = xTy.getSizes()[2];
 
   // Setting up initial_h
   if (binder.tensorOperandAtIndex(initial_h, 5)) {
@@ -1287,9 +1245,6 @@ LogicalResult OnnxGruExpander(OpBinder binder,
     }
     initial_h = refineStateHiddenDim(b, initial_h, hidden_size);
   }
-
-  if (binder.tensorOperandAtIndex(sequence_lens, 4))
-    sequence_lens = ConstantNoneOp::create(b);
 
   if (binder.op->hasAttr("torch.onnx.clip"))
     return rewriter.notifyMatchFailure(binder.op,
@@ -1316,13 +1271,6 @@ LogicalResult OnnxGruExpander(OpBinder binder,
     B = Torch::AtenZerosOp::create(b, BType, BShapeList, cstXDtype, cstNone,
                                    cstNone, cstNone);
   }
-
-  Value W_forward = getDirection(b, 0, W);
-  Value R_forward = getDirection(b, 0, R);
-  Value B_forward = getDirection(b, 0, B);
-  Value initial_h_forward = getDirection(b, 0, initial_h);
-
-  GruWeights weights;
 
   // Slice a tensor into numSlices slices of size sliceSize
   // This is used for slicing the weights & biases into the individual gates
@@ -1353,25 +1301,36 @@ LogicalResult OnnxGruExpander(OpBinder binder,
       wTy.getSizes()[2] != Torch::kUnknownSize ? wTy.getSizes()[2] : input_size;
   auto wSliceType = b.getType<ValueTensorType>(
       llvm::SmallVector<int64_t>{hidden_size, wInputSize}, wTy.getDtype());
-  auto W_slices = sliceTensor(W_forward, hidden_size, 3, wSliceType);
-  std::tie(weights.Wz, weights.Wr, weights.Wh) =
-      std::make_tuple(W_slices[0], W_slices[1], W_slices[2]);
-
-  // Slice R
   auto rSliceType = b.getType<ValueTensorType>(
       llvm::SmallVector<int64_t>{hidden_size, hidden_size}, wTy.getDtype());
-  auto R_slices = sliceTensor(R_forward, hidden_size, 3, rSliceType);
-  std::tie(weights.Rz, weights.Rr, weights.Rh) =
-      std::make_tuple(R_slices[0], R_slices[1], R_slices[2]);
-
-  // Slice B
   auto bSliceType = b.getType<ValueTensorType>(
       llvm::SmallVector<int64_t>{hidden_size}, wTy.getDtype());
-  auto B_slices = sliceTensor(B_forward, hidden_size, 6, bSliceType);
-  std::tie(weights.Wbz, weights.Wbr, weights.Wbh, weights.Rbz, weights.Rbr,
-           weights.Rbh) =
-      std::make_tuple(B_slices[0], B_slices[1], B_slices[2], B_slices[3],
-                      B_slices[4], B_slices[5]);
+
+  // Slice W, R and B of each direction into the z, r and h gates. Row d of B
+  // is [Wbz, Wbr, Wbh, Rbz, Rbr, Rbh].
+  SmallVector<GruWeights> weights;
+  SmallVector<Value> initialStates;
+  for (int64_t d = 0; d < num_directions; ++d) {
+    GruWeights weights_d;
+    auto W_slices =
+        sliceTensor(getDirection(b, d, W), hidden_size, 3, wSliceType);
+    std::tie(weights_d.Wz, weights_d.Wr, weights_d.Wh) =
+        std::make_tuple(W_slices[0], W_slices[1], W_slices[2]);
+
+    auto R_slices =
+        sliceTensor(getDirection(b, d, R), hidden_size, 3, rSliceType);
+    std::tie(weights_d.Rz, weights_d.Rr, weights_d.Rh) =
+        std::make_tuple(R_slices[0], R_slices[1], R_slices[2]);
+
+    auto B_slices =
+        sliceTensor(getDirection(b, d, B), hidden_size, 6, bSliceType);
+    std::tie(weights_d.Wbz, weights_d.Wbr, weights_d.Wbh, weights_d.Rbz,
+             weights_d.Rbr, weights_d.Rbh) =
+        std::make_tuple(B_slices[0], B_slices[1], B_slices[2], B_slices[3],
+                        B_slices[4], B_slices[5]);
+    weights.push_back(weights_d);
+    initialStates.push_back(getDirection(b, d, initial_h));
+  }
 
   // Process inputs based on layout
   if (layout == 1) {
@@ -1379,8 +1338,19 @@ LogicalResult OnnxGruExpander(OpBinder binder,
   }
 
   // Weights and biases ready. Calling GRU layer to insert the actual ops.
-  GruLayerOutput gruLayerOutput = gru_layer(b, X, initial_h_forward, weights,
-                                            activations, linear_before_reset);
+  FailureOr<RecurrentLoopOutput> gruOutput = runRecurrentDirections(
+      rewriter, binder.op, *direction, X,
+      [&](int64_t d, Value layerX) -> RecurrentLoopOutput {
+        // Direction d's activations (f, g) start at index 2 * d.
+        GruActivations activations{(*resolvedActivations)[2 * d],
+                                   (*resolvedActivations)[2 * d + 1]};
+        GruLayerOutput layer =
+            gru_layer(b, layerX, initialStates[d], weights[d], activations,
+                      linear_before_reset);
+        return {layer.Y, {layer.Y_h}};
+      });
+  if (failed(gruOutput))
+    return failure();
 
   // Process outputs based on layout. A declared result type can be more static
   // than the computed one (a static Y for a dynamic X); cast to it.
@@ -1388,11 +1358,7 @@ LogicalResult OnnxGruExpander(OpBinder binder,
   if (binder.tensorResultTypeAtIndex(yTy, 0)) {
     Y_final = cstNone;
   } else {
-    Type yTy_original = b.getType<ValueTensorType>(
-        llvm::SmallVector<int64_t>{seq_len, 1, batch_size, hidden_size},
-        yTy.getDtype());
-    Y_final =
-        AtenUnsqueezeOp::create(b, yTy_original, gruLayerOutput.Y, cstOne);
+    Y_final = gruOutput->Y;
     if (layout == 1) {
       Y_final = StaticTranspose(b, Y_final, 1, 2);
       Y_final = StaticTranspose(b, Y_final, 0, 1);
@@ -1404,17 +1370,16 @@ LogicalResult OnnxGruExpander(OpBinder binder,
   if (binder.tensorResultTypeAtIndex(Y_hType, 1)) {
     Y_h_final = cstNone;
   } else {
-    Type y_hTy_original = b.getType<ValueTensorType>(
-        llvm::SmallVector<int64_t>{1, batch_size, hidden_size},
-        Y_hType.getDtype());
-    Y_h_final =
-        AtenUnsqueezeOp::create(b, y_hTy_original, gruLayerOutput.Y_h, cstZero);
+    Y_h_final = gruOutput->states[0];
     if (layout == 1)
       Y_h_final = StaticTranspose(b, Y_h_final, 0, 1);
     Y_h_final = castToType(b, Y_h_final, Y_hType);
   }
 
-  rewriter.replaceOp(binder.op, mlir::ValueRange{Y_final, Y_h_final});
+  // The op may declare only Y.
+  SmallVector<Value> outputs = {Y_final, Y_h_final};
+  outputs.resize(binder.getNumResults());
+  rewriter.replaceOp(binder.op, outputs);
   return success();
 }
 
