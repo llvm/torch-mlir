@@ -10858,6 +10858,16 @@ public:
     Value includeLastOffset = op.getIncludeLastOffset();
     Value paddingIdx = op.getPaddingIdx();
 
+    // _embedding_bag takes padding_idx already wrapped into
+    // [0, num_embeddings) and marks "no padding" with a negative value, while
+    // embedding_bag.padding_idx takes None for that and wraps negative values.
+    int64_t paddingIdxInt;
+    if (!matchPattern(paddingIdx, m_TorchConstantInt(&paddingIdxInt)))
+      return rewriter.notifyMatchFailure(
+          op, "padding_idx is expected to be a constant integer value.");
+    if (paddingIdxInt < 0)
+      paddingIdx = ConstantNoneOp::create(rewriter, op.getLoc());
+
     auto resultType0 = op->getResult(0).getType();
     auto resultType1 = op->getResult(1).getType();
     auto resultType2 = op->getResult(2).getType();
