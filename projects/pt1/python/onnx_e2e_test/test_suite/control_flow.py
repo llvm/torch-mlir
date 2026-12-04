@@ -68,3 +68,23 @@ class OnnxLoop_constTrueInitComputedCond(OnnxTestCase):
             ),
         ]
         return nodes, ["y"]
+
+
+# Same loop with n in {1, 2}. sum(y) stays below 24 after two iterations, so
+# the trip count stops the loop while the body condition is still true.
+@register_onnx_test
+class OnnxLoop_constTrueInitComputedCondTripCountExit(OnnxTestCase):
+    @annotate_inputs(
+        [
+            ("n", torch.int64, [], (1, 3)),
+            ("x", torch.float32, _SHAPE, (1.0, 2.0)),
+        ]
+    )
+    def graph(self):
+        nodes = [
+            _const("cond", np.bool_(True)),
+            onnx.helper.make_node(
+                "Loop", ["n", "cond", "x"], ["y"], body=_double_while_below_limit_body()
+            ),
+        ]
+        return nodes, ["y"]

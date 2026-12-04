@@ -98,6 +98,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxRNN_thresholdedrelu_at_alpha",
     # Loop lowers to torch.prim.Loop, which has no torch -> tosa lowering.
     "OnnxLoop_constTrueInitComputedCond",
+    "OnnxLoop_constTrueInitComputedCondTripCountExit",
     # Onnx{LSTM,GRU,RNN}_dynamic*: no torch -> tosa lowering of the recurrent
     # loop (torch.prim.Loop) or of the dynamic sizes (torch.aten.size.int).
     "OnnxLSTM_dynamicSeq",
