@@ -22,6 +22,13 @@ ONNX_E2E_LINALG_XFAIL_SET = {
     # rounds differently from the dequantize/avg_pool/quantize lowering).
     "QLinearAveragePool_ui8_basic",
     "QLinearAveragePool_i8_basic",
+    # QLinearMatMul_i8_batchedA_vectorB: [B,M,K] x [K] is emitted as an
+    # N-D x 1-D torch.aten.matmul, which TorchToLinalg cannot lower
+    # ("failed to legalize operation 'torch.aten.matmul'").
+    # TODO: Remove this entry once ConvertAtenMatmulOp in
+    # lib/Conversion/TorchToLinalg/Linear.cpp supports a rank >= 3 operand
+    # with a rank 1 operand (see the TODO at its "Fifth Case").
+    "QLinearMatMul_i8_batchedA_vectorB",
 }
 
 # Tests that crash the interpreter and cannot be XFAILed safely.
@@ -40,6 +47,14 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxGroupQueryAttention_packedQkvNoRotary",
     "OnnxGroupQueryAttention_packedQkvPastKv",
     "OnnxGroupQueryAttention_separateQkvRotary",
+    # TOSA lowers uint8 matmul operands to a signed i8 tosa.matmul, which
+    # gives incorrect numerical results for inputs above 127.
+    "OnnxMatMulInteger_ui8_basic",
+    "OnnxMatMulInteger_ui8_batched",
+    "OnnxMatMulInteger_ui8_broadcastBatch",
+    "OnnxMatMulInteger_ui8_vecmat",
+    "OnnxMatMulInteger_ui8i8_batched",
+    "OnnxMatMulInteger_ui8i8_broadcastBatch",
     # TOSA per-tensor DQ gives incorrect numerical results for uint8 inputs
     # above 127. Keep the full unsigned range in these tests to expose it.
     "OnnxMatMulIntegerToFloat_aZeroPoint",
@@ -83,6 +98,24 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxRNN_thresholdedrelu_at_alpha",
     # Loop lowers to torch.prim.Loop, which has no torch -> tosa lowering.
     "OnnxLoop_constTrueInitComputedCond",
+    # Onnx{LSTM,GRU,RNN}_dynamic*: no torch -> tosa lowering of the recurrent
+    # loop (torch.prim.Loop) or of the dynamic sizes (torch.aten.size.int).
+    "OnnxLSTM_dynamicSeq",
+    "OnnxLSTM_dynamicBatch",
+    "OnnxLSTM_dynamicAllDims",
+    "OnnxGRU_dynamicSeq",
+    "OnnxGRU_dynamicBatch",
+    "OnnxGRU_dynamicAllDims",
+    "OnnxRNN_dynamicSeq",
+    "OnnxRNN_dynamicBatch",
+    "OnnxRNN_dynamicAllDims",
+    # NonMaxSuppression: the torchvision.nms decomposition is a torch.prim.Loop,
+    # and the score_threshold filter uses aten.nonzero, whose decomposition
+    # needs aten.Int.Tensor for its data-dependent size. Neither has a
+    # torch -> tosa lowering.
+    "OnnxNonMaxSuppression_scoreThreshold_basic",
+    "OnnxNonMaxSuppression_dropsNanAndEqualToThresholdScores",
+    "OnnxNonMaxSuppression_allScoresBelowThreshold",
     # OnnxSTFT_onesided_basic: STFT has no torch -> tosa lowering.
     "OnnxSTFT_onesided_basic",
     # OnnxRotaryEmbedding_*: RotaryEmbedding has no torch -> tosa lowering.
@@ -109,6 +142,21 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     # QLinearAveragePool_i8_basic: off by one quantized step versus the
     # onnxruntime golden (same rounding difference as on linalg).
     "QLinearAveragePool_i8_basic",
+    # QLinearMatMul_ui8_basic, QLinearMatMul_ui8_i8_mixed: wrong numerics for
+    # uint8 inputs above 127 (same TOSA per-tensor DQ issue as
+    # OnnxMatMulIntegerToFloat_aZeroPoint); the TOSA output saturates.
+    "QLinearMatMul_ui8_basic",
+    "QLinearMatMul_ui8_i8_mixed",
+    # QLinearMatMul_i8_perColumnB, QLinearMatMul_i8_perRowA: per-axis qparams
+    # lower to quantized_decomposed.dequantize_per_channel, which TOSA cannot
+    # legalize.
+    "QLinearMatMul_i8_perColumnB",
+    "QLinearMatMul_i8_perRowA",
+    # QLinearMatMul_i8_batchedParams*: batched qparams lower to
+    # quantized_decomposed.dequantize_per_token, which TOSA cannot legalize.
+    "QLinearMatMul_i8_batchedParamsA",
+    "QLinearMatMul_i8_batchedParamsB",
+    "QLinearMatMul_i8_batchedParamsAB",
     # OnnxConvInteger_*: ConvInteger is lowered with an f64 convolution so the
     # int32 accumulator stays exact, but TOSA has no f64 support (tosa.conv2d
     # rejects acc_type = f64).

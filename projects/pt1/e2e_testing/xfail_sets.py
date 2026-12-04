@@ -538,6 +538,28 @@ FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
 }
 
 FX_IMPORTER_STABLEHLO_XFAIL_SET = {
+    # The compare lowering promotes a 0-d integer tensor instead of casting it
+    # to the uint8 dtype of the other operand.
+    "ElementwiseGtUInt8ZeroRankTensorModule_basic",
+    "ElementwiseLtZeroRankTensorUInt8Module_basic",
+    # The compare lowering compares uint8 and int8 in i8 instead of int16.
+    "ElementwiseGtUInt8Int8Module_basic",
+    # The compare lowering compares a bool tensor with an int scalar as
+    # unsigned.
+    "ElementwiseGtBoolNegScalarModule_basic",
+    # The uint8 sort, kthvalue and scatter_reduce tests fail, as their int
+    # versions do. The StableHLO clamp lowering does not convert mixed operand
+    # dtypes.
+    "AtenKthvalueUInt8Module_basic",
+    "ElementwiseClampTensorUInt8Int16Module_basic",
+    "ScatterReduceUInt8MaxModule",
+    "ScatterReduceUInt8MaxModuleIncludeSelf",
+    "ScatterReduceUInt8MeanModule",
+    "ScatterReduceUInt8MeanModuleIncludeSelf",
+    "ScatterReduceUInt8MinModule",
+    "ScatterReduceUInt8MinModuleIncludeSelf",
+    "SortTensorUInt8Descending_basic",
+    "SortTensorUInt8_basic",
     # AvgPool3d lowering ignores divisor_override.
     "AvgPool3dSignedZero_basic",
     # StableHLO scatter lowering fails bufferization for these tests.
@@ -546,6 +568,13 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "ScatterAddSortedFloat16Module_basic",
     "ScatterAddSortedModule_basic",
     "ScatterAddSortedSignedZeroModule_basic",
+    # torch.export decomposes a circular pad before import, and the
+    # resulting StableHLO fails bufferization.
+    "CircularPad1dModule_basic",
+    "CircularPad2dModule_basic",
+    "CircularPad3dModule_basic",
+    "CircularPadDynamicModule_basic",
+    "CircularPadNegativeModule_basic",
     "ArgsortTensor_basic",
     "ArgsortTensorInteger_basic",
     "AddFloatIntModule_basic",
@@ -2811,6 +2840,23 @@ LTC_XFAIL_SET = {
 }
 
 ONNX_XFAIL_SET = {
+    # The onnx.Cast lowering does not support int16 targets.
+    "ElementwiseGtUInt8Int8Module_basic",
+    # The ONNX importer does not legalize Cast from ui8 to si16 or a ui8
+    # ScatterElements with a min/max reduction. torch.onnx exports
+    # scatter_reduce mean as a ScatterElements with no reduction and has no
+    # export for kthvalue. The int versions of scatter_reduce and kthvalue are
+    # xfailed here as well.
+    "AtenKthvalueUInt8Module_basic",
+    "ElementwiseClampTensorUInt8Int16Module_basic",
+    "ElementwiseMaximumUInt8Int16Module_basic",
+    "ElementwiseMinimumUInt8Int16Module_basic",
+    "ScatterReduceUInt8MaxModule",
+    "ScatterReduceUInt8MaxModuleIncludeSelf",
+    "ScatterReduceUInt8MeanModule",
+    "ScatterReduceUInt8MeanModuleIncludeSelf",
+    "ScatterReduceUInt8MinModule",
+    "ScatterReduceUInt8MinModuleIncludeSelf",
     # ONNX export drops avg_pool3d divisor_override.
     "AvgPool3dSignedZero_basic",
     # The ONNX test configuration replaces annotated integer inputs with
@@ -2857,7 +2903,6 @@ ONNX_XFAIL_SET = {
     "ElementwiseFmaxModule_basic",
     "MultinomialModule2D_basic",
     "MultinomialModule2D_F32",
-    "PixelShuffleModuleStaticRank4Float32_basic",
     "SliceCopyEndGreaterThanDimSize_Module_basic",
     "SliceCopyNegative_Module_basic",
     "SliceCopyNonZeroDim_Module_basic",
@@ -3126,7 +3171,6 @@ ONNX_XFAIL_SET = {
     "NumelZeroRankModule_basic",
     "PixelShuffleModuleFullDynamic_basic",
     "PixelShuffleModuleSpatiallyStatic_basic",
-    "PixelShuffleModuleStaticRank3Int64_basic",
     "ChannelShuffleDynamicDims_basic",
     "PowIntIntModule_basic",
     "PrimMaxIntModule_basic",
@@ -3141,7 +3185,6 @@ ONNX_XFAIL_SET = {
     "QuantizedDecomposedDequantizePerChannelGroupUnsignedSymmetric_basic",
     "QuantizedDecomposedQuantizePerChannelGroup_basic",
     "QuantizedDecomposedPerChannelGroupGptqSingleCol_basic",
-    "QuantizedDecomposedQuantizePerChannelUnsignedZeroPoint_basic",
     "QuantizedDecomposedChooseQparamsPerTokenAsymmetric_basic",
     "QuantizedDecomposedChooseQparamsPerTokenSymmetric_basic",
     "QuantizedDecomposedDequantizePerToken3D_basic",
@@ -3358,7 +3401,6 @@ if torch_version_for_comparison() >= version.parse("2.13.0"):
 if torch_version_for_comparison() >= version.parse("2.16.0.dev"):
     # PyTorch 2.16 and newer export these through the ONNX exporter.
     ONNX_XFAIL_SET = ONNX_XFAIL_SET - {
-        "QuantizedDecomposedQuantizePerChannelUnsignedZeroPoint_basic",
         "QuantizedDecomposedQuantizePerTensorTensor_basic",
         "QuantizedDecomposedQuantizePerTensorTensor2_basic",
     }
@@ -3867,6 +3909,44 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "ElementwiseClampMinModule_bfloat16",
     "ElementwiseClampModule_bfloat16",
     "ElementwiseReluModule_bfloat16",
+    # The TOSA aten.cat lowering casts the uint8 tensor as signed.
+    "TensorsConcatUInt8FloatModule_basic",
+    # aten.outer is decomposed to aten.mul.Tensor, whose TOSA lowering casts
+    # the uint8 tensor as signed.
+    "AtenOuterFloatUInt8_basic",
+    "AtenOuterUInt8Int_basic",
+    # TOSA integer arithmetic is signed, so uint8 values of 128 and above give
+    # wrong results. The uint8 prod and threshold lowerings emit invalid TOSA,
+    # and TOSA has no lowering for sort, kthvalue or scatter_reduce on these
+    # types.
+    "AtenKthvalueUInt8Module_basic",
+    "ElementwiseClampTensorUInt8Int16Module_basic",
+    "ElementwiseClampTensorUInt8Module_basic",
+    "ElementwiseGtUInt8Int8Module_basic",
+    "ElementwiseGtUInt8ScalarModule_basic",
+    "ElementwiseGtUInt8WrappedScalarModule_basic",
+    "ElementwiseGtUInt8ZeroRankTensorModule_basic",
+    "ElementwiseLtZeroRankTensorUInt8Module_basic",
+    "ElementwiseMaximumUInt8Int16Module_basic",
+    "ElementwiseMinimumUInt8Int16Module_basic",
+    "ElementwiseRemainderScalarUInt8Module_basic",
+    "ElementwiseRemainderScalarUInt8NegativeModule_basic",
+    "ElementwiseRemainderTensorUInt8Module_basic",
+    "ReduceMaxUInt8Module_basic",
+    "ReduceMinUInt8Module_basic",
+    "ReduceProdUInt8Module_basic",
+    "ReduceSumDimIntListUInt8Module_basic",
+    "ReduceSumUInt8Module_basic",
+    "ScatterReduceUInt8MaxModule",
+    "ScatterReduceUInt8MaxModuleIncludeSelf",
+    "ScatterReduceUInt8MeanModule",
+    "ScatterReduceUInt8MeanModuleIncludeSelf",
+    "ScatterReduceUInt8MinModule",
+    "ScatterReduceUInt8MinModuleIncludeSelf",
+    "SortTensorUInt8Descending_basic",
+    "SortTensorUInt8_basic",
+    "ThresholdBackwardUInt8Module_basic",
+    "ThresholdUInt8Module_basic",
 }
 
 ONNX_TOSA_CRASHING_SET = {

@@ -157,6 +157,139 @@ func.func @torch.aten.matmul$generic_f16(%arg0: !torch.vtensor<[?,?,8,16],f16>, 
 
 // -----
 
+// CHECK-DAG:  #[[$DOT_IN:.+]] = affine_map<(d0) -> (d0)>
+// CHECK-DAG:  #[[$DOT_OUT:.+]] = affine_map<(d0) -> ()>
+// CHECK-LABEL: func.func @torch.aten.matmul$dot_ui8
+// CHECK:      linalg.generic
+// CHECK-SAME: indexing_maps = [#[[$DOT_IN]], #[[$DOT_IN]], #[[$DOT_OUT]]], iterator_types = ["reduction"]
+// CHECK-SAME: ins(%{{.*}}, %{{.*}} : tensor<4xi8>, tensor<4xi8>) outs(%{{.*}} : tensor<i32>)
+// CHECK:      ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %[[ACC:.*]]: i32):
+// CHECK:        %[[LHS_EXT:.*]] = arith.extui %[[LHS]] : i8 to i32
+// CHECK:        %[[RHS_EXT:.*]] = arith.extui %[[RHS]] : i8 to i32
+// CHECK:        %[[MUL:.*]] = arith.muli %[[LHS_EXT]], %[[RHS_EXT]] : i32
+// CHECK:        %[[SUM:.*]] = arith.addi %[[ACC]], %[[MUL]] : i32
+// CHECK:        linalg.yield %[[SUM]] : i32
+func.func @torch.aten.matmul$dot_ui8(%arg0: !torch.vtensor<[4],ui8>, %arg1: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[],si32> {
+  %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[4],ui8>, !torch.vtensor<[4],ui8> -> !torch.vtensor<[],si32>
+  return %0 : !torch.vtensor<[],si32>
+}
+
+// -----
+
+// CHECK-DAG:  #[[$VECMAT_LHS:.+]] = affine_map<(d0, d1) -> (d1)>
+// CHECK-DAG:  #[[$VECMAT_RHS:.+]] = affine_map<(d0, d1) -> (d1, d0)>
+// CHECK-DAG:  #[[$VECMAT_OUT:.+]] = affine_map<(d0, d1) -> (d0)>
+// CHECK-LABEL: func.func @torch.aten.matmul$vecmat_ui8_si8
+// CHECK:      linalg.generic
+// CHECK-SAME: indexing_maps = [#[[$VECMAT_LHS]], #[[$VECMAT_RHS]], #[[$VECMAT_OUT]]], iterator_types = ["parallel", "reduction"]
+// CHECK-SAME: ins(%{{.*}}, %{{.*}} : tensor<4xi8>, tensor<4x8xi8>) outs(%{{.*}} : tensor<8xi32>)
+// CHECK:      ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %[[ACC:.*]]: i32):
+// CHECK:        %[[LHS_EXT:.*]] = arith.extui %[[LHS]] : i8 to i32
+// CHECK:        %[[RHS_EXT:.*]] = arith.extsi %[[RHS]] : i8 to i32
+// CHECK:        %[[MUL:.*]] = arith.muli %[[LHS_EXT]], %[[RHS_EXT]] : i32
+// CHECK:        %[[SUM:.*]] = arith.addi %[[ACC]], %[[MUL]] : i32
+// CHECK:        linalg.yield %[[SUM]] : i32
+func.func @torch.aten.matmul$vecmat_ui8_si8(%arg0: !torch.vtensor<[4],ui8>, %arg1: !torch.vtensor<[4,8],si8>) -> !torch.vtensor<[8],si32> {
+  %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[4],ui8>, !torch.vtensor<[4,8],si8> -> !torch.vtensor<[8],si32>
+  return %0 : !torch.vtensor<[8],si32>
+}
+
+// -----
+
+// CHECK-DAG:  #[[$MATVEC_LHS:.+]] = affine_map<(d0, d1) -> (d0, d1)>
+// CHECK-DAG:  #[[$MATVEC_RHS:.+]] = affine_map<(d0, d1) -> (d1)>
+// CHECK-DAG:  #[[$MATVEC_OUT:.+]] = affine_map<(d0, d1) -> (d0)>
+// CHECK-LABEL: func.func @torch.aten.matmul$matvec_si8_ui8
+// CHECK:      linalg.generic
+// CHECK-SAME: indexing_maps = [#[[$MATVEC_LHS]], #[[$MATVEC_RHS]], #[[$MATVEC_OUT]]], iterator_types = ["parallel", "reduction"]
+// CHECK-SAME: ins(%{{.*}}, %{{.*}} : tensor<8x4xi8>, tensor<4xi8>) outs(%{{.*}} : tensor<8xi32>)
+// CHECK:      ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %[[ACC:.*]]: i32):
+// CHECK:        %[[LHS_EXT:.*]] = arith.extsi %[[LHS]] : i8 to i32
+// CHECK:        %[[RHS_EXT:.*]] = arith.extui %[[RHS]] : i8 to i32
+// CHECK:        %[[MUL:.*]] = arith.muli %[[LHS_EXT]], %[[RHS_EXT]] : i32
+// CHECK:        %[[SUM:.*]] = arith.addi %[[ACC]], %[[MUL]] : i32
+// CHECK:        linalg.yield %[[SUM]] : i32
+func.func @torch.aten.matmul$matvec_si8_ui8(%arg0: !torch.vtensor<[8,4],si8>, %arg1: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[8],si32> {
+  %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[8,4],si8>, !torch.vtensor<[4],ui8> -> !torch.vtensor<[8],si32>
+  return %0 : !torch.vtensor<[8],si32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.matmul$2d_ui8
+// CHECK:      linalg.matmul {cast = #linalg.type_fn<cast_unsigned>} ins(%{{.*}}, %{{.*}} : tensor<8x16xi8>, tensor<16x8xi8>) outs(%{{.*}} : tensor<8x8xi32>) -> tensor<8x8xi32>
+func.func @torch.aten.matmul$2d_ui8(%arg0: !torch.vtensor<[8,16],ui8>, %arg1: !torch.vtensor<[16,8],ui8>) -> !torch.vtensor<[8,8],si32> {
+  %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[8,16],ui8>, !torch.vtensor<[16,8],ui8> -> !torch.vtensor<[8,8],si32>
+  return %0 : !torch.vtensor<[8,8],si32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.matmul$4d_ui8_si8
+// CHECK:      linalg.generic
+// CHECK-SAME: iterator_types = ["parallel", "parallel", "parallel", "reduction"]
+// CHECK-SAME: ins(%{{.*}}, %{{.*}} : tensor<2x8x16xi8>, tensor<2x16x8xi8>) outs(%{{.*}} : tensor<2x8x8xi32>)
+// CHECK:      ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %[[ACC:.*]]: i32):
+// CHECK:        %[[LHS_EXT:.*]] = arith.extui %[[LHS]] : i8 to i32
+// CHECK:        %[[RHS_EXT:.*]] = arith.extsi %[[RHS]] : i8 to i32
+// CHECK:        %[[MUL:.*]] = arith.muli %[[LHS_EXT]], %[[RHS_EXT]] : i32
+// CHECK:        %[[SUM:.*]] = arith.addi %[[ACC]], %[[MUL]] : i32
+// CHECK:        linalg.yield %[[SUM]] : i32
+func.func @torch.aten.matmul$4d_ui8_si8(%arg0: !torch.vtensor<[1,2,8,16],ui8>, %arg1: !torch.vtensor<[1,2,16,8],si8>) -> !torch.vtensor<[1,2,8,8],si32> {
+  %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[1,2,8,16],ui8>, !torch.vtensor<[1,2,16,8],si8> -> !torch.vtensor<[1,2,8,8],si32>
+  return %0 : !torch.vtensor<[1,2,8,8],si32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.matmul$generic_si8_ui8
+// CHECK:      linalg.generic
+// CHECK-SAME: iterator_types = ["parallel", "parallel", "parallel", "reduction", "parallel"]
+// CHECK-SAME: ins(%{{.*}}, %{{.*}} : tensor<?x?x8x16xi8>, tensor<?x?x16x8xi8>) outs(%{{.*}} : tensor<?x?x8x8xi32>)
+// CHECK:      ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %[[ACC:.*]]: i32):
+// CHECK:        %[[LHS_EXT:.*]] = arith.extsi %[[LHS]] : i8 to i32
+// CHECK:        %[[RHS_EXT:.*]] = arith.extui %[[RHS]] : i8 to i32
+// CHECK:        %[[MUL:.*]] = arith.muli %[[LHS_EXT]], %[[RHS_EXT]] : i32
+// CHECK:        %[[SUM:.*]] = arith.addi %[[ACC]], %[[MUL]] : i32
+// CHECK:        linalg.yield %[[SUM]] : i32
+func.func @torch.aten.matmul$generic_si8_ui8(%arg0: !torch.vtensor<[?,?,8,16],si8>, %arg1: !torch.vtensor<[?,?,16,8],ui8>) -> !torch.vtensor<[?,?,8,8],si32> {
+  %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[?,?,8,16],si8>, !torch.vtensor<[?,?,16,8],ui8> -> !torch.vtensor<[?,?,8,8],si32>
+  return %0 : !torch.vtensor<[?,?,8,8],si32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.matmul$generic_si8(
+// CHECK:      linalg.generic
+// CHECK-SAME: iterator_types = ["parallel", "parallel", "parallel", "reduction", "parallel"]
+// CHECK-SAME: ins(%{{.*}}, %{{.*}} : tensor<?x?x8x16xi8>, tensor<?x?x16x8xi8>) outs(%{{.*}} : tensor<?x?x8x8xi32>)
+// CHECK:      ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %[[ACC:.*]]: i32):
+// CHECK:        %[[LHS_EXT:.*]] = arith.extsi %[[LHS]] : i8 to i32
+// CHECK:        %[[RHS_EXT:.*]] = arith.extsi %[[RHS]] : i8 to i32
+// CHECK:        %[[MUL:.*]] = arith.muli %[[LHS_EXT]], %[[RHS_EXT]] : i32
+// CHECK:        %[[SUM:.*]] = arith.addi %[[ACC]], %[[MUL]] : i32
+// CHECK:        linalg.yield %[[SUM]] : i32
+func.func @torch.aten.matmul$generic_si8(%arg0: !torch.vtensor<[?,?,8,16],si8>, %arg1: !torch.vtensor<[?,?,16,8],si8>) -> !torch.vtensor<[?,?,8,8],si32> {
+  %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[?,?,8,16],si8>, !torch.vtensor<[?,?,16,8],si8> -> !torch.vtensor<[?,?,8,8],si32>
+  return %0 : !torch.vtensor<[?,?,8,8],si32>
+}
+
+// -----
+
+// The generic contraction for two or more dynamic batch dimensions has no zero
+// point handling, so quantized operands are not lowered.
+func.func @torch.aten.matmul$no_convert$quantized_dynamic_batch(%arg0: !torch.vtensor<[?,?,8,16],si8>, %arg1: !torch.vtensor<[?,?,16,8],si8>) -> !torch.vtensor<[?,?,8,8],!torch.qint32> {
+  %scale = torch.constant.float 1.000000e-02
+  %zp = torch.constant.int 3
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %scale, %zp : !torch.vtensor<[?,?,8,16],si8>, !torch.float, !torch.int -> !torch.vtensor<[?,?,8,16],!torch.qint8>
+  %1 = torch.aten._make_per_tensor_quantized_tensor %arg1, %scale, %zp : !torch.vtensor<[?,?,16,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[?,?,16,8],!torch.qint8>
+  // expected-error@+1 {{failed to legalize}}
+  %2 = torch.aten.matmul %0, %1 : !torch.vtensor<[?,?,8,16],!torch.qint8>, !torch.vtensor<[?,?,16,8],!torch.qint8> -> !torch.vtensor<[?,?,8,8],!torch.qint32>
+  return %2 : !torch.vtensor<[?,?,8,8],!torch.qint32>
+}
+
+// -----
+
 // Verify that aten.bmm(si8, si8) -> si32 uses i32 accumulator (not i64),
 // enabling downstream i8 HW intrinsics.
 // CHECK-LABEL: func.func @torch.aten.bmm$i8
@@ -174,6 +307,34 @@ func.func @torch.aten.bmm$i8(%arg0: !torch.vtensor<[2,8,16],si8>, %arg1: !torch.
 // CHECK:      linalg.batch_matmul ins(%{{.*}}, %{{.*}} : tensor<1x4x8xf16>, tensor<1x8x4xf16>) outs(%{{.*}} : tensor<1x4x4xf32>) -> tensor<1x4x4xf32>
 func.func @torch.aten.bmm$mixed_si4_f16(%arg0: !torch.vtensor<[1,4,8],si4>, %arg1: !torch.vtensor<[1,8,4],f16>) -> !torch.vtensor<[1,4,4],f16> {
   %0 = torch.aten.bmm %arg0, %arg1 : !torch.vtensor<[1,4,8],si4>, !torch.vtensor<[1,8,4],f16> -> !torch.vtensor<[1,4,4],f16>
+  return %0 : !torch.vtensor<[1,4,4],f16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.bmm$ui8
+// CHECK:      linalg.batch_matmul {cast = #linalg.type_fn<cast_unsigned>} ins(%{{.*}}, %{{.*}} : tensor<2x4x8xi8>, tensor<2x8x16xi8>) outs(%{{.*}} : tensor<2x4x16xi32>)
+func.func @torch.aten.bmm$ui8(%arg0: !torch.vtensor<[2,4,8],ui8>, %arg1: !torch.vtensor<[2,8,16],ui8>) -> !torch.vtensor<[2,4,16],si32> {
+  %0 = torch.aten.bmm %arg0, %arg1 : !torch.vtensor<[2,4,8],ui8>, !torch.vtensor<[2,8,16],ui8> -> !torch.vtensor<[2,4,16],si32>
+  return %0 : !torch.vtensor<[2,4,16],si32>
+}
+
+// -----
+
+// The ui8 operand converts to f16 as unsigned. The contraction then runs on
+// f16 operands and must not take the unsigned path.
+// CHECK-LABEL: func.func @torch.aten.bmm$mixed_ui8_f16(
+// CHECK-SAME:    %[[ARG0:.*]]: !torch.vtensor<[1,4,8],ui8>, %[[ARG1:.*]]: !torch.vtensor<[1,8,4],f16>)
+// CHECK-DAG:  %[[LHS:.*]] = torch_c.to_builtin_tensor %[[ARG0]]
+// CHECK-DAG:  %[[RHS:.*]] = torch_c.to_builtin_tensor %[[ARG1]]
+// CHECK:      %[[LHS_F16:.*]] = linalg.generic
+// CHECK-SAME: ins(%[[LHS]] : tensor<1x4x8xi8>) outs(%{{.*}} : tensor<1x4x8xf16>)
+// CHECK:      ^bb0(%[[IN:.*]]: i8, %{{.*}}: f16):
+// CHECK:        %[[CONV:.*]] = arith.uitofp %[[IN]] : i8 to f16
+// CHECK:        linalg.yield %[[CONV]] : f16
+// CHECK:      linalg.batch_matmul ins(%[[LHS_F16]], %[[RHS]] : tensor<1x4x8xf16>, tensor<1x8x4xf16>) outs(%{{.*}} : tensor<1x4x4xf32>) -> tensor<1x4x4xf32>
+func.func @torch.aten.bmm$mixed_ui8_f16(%arg0: !torch.vtensor<[1,4,8],ui8>, %arg1: !torch.vtensor<[1,8,4],f16>) -> !torch.vtensor<[1,4,4],f16> {
+  %0 = torch.aten.bmm %arg0, %arg1 : !torch.vtensor<[1,4,8],ui8>, !torch.vtensor<[1,8,4],f16> -> !torch.vtensor<[1,4,4],f16>
   return %0 : !torch.vtensor<[1,4,4],f16>
 }
 
@@ -542,6 +703,42 @@ func.func @torch.aten.cat$convert(%arg0: !torch.vtensor<[?,?],f32>, %arg1: !torc
   %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[?,?],f32>, !torch.vtensor<[?,?],si32>) -> !torch.list<vtensor>
   %1 = torch.aten.cat %0, %int0 : !torch.list<vtensor>, !torch.int -> !torch.vtensor<[?,?],f32>
   return %1 : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @torch.aten.cat$convert_unsigned(
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<?xi8>) outs(%{{.*}} : tensor<?xf32>)
+// CHECK:         ^bb0(%[[IN:.*]]: i8, %{{.*}}: f32):
+// CHECK-NEXT:      %[[F:.*]] = arith.uitofp %[[IN]] : i8 to f32
+// CHECK:         tensor.concat dim(0)
+func.func @torch.aten.cat$convert_unsigned(%arg0: !torch.vtensor<[?],f32>, %arg1: !torch.vtensor<[?],ui8>) -> !torch.vtensor<[?],f32> {
+  %int0 = torch.constant.int 0
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[?],f32>, !torch.vtensor<[?],ui8>) -> !torch.list<vtensor>
+  %1 = torch.aten.cat %0, %int0 : !torch.list<vtensor>, !torch.int -> !torch.vtensor<[?],f32>
+  return %1 : !torch.vtensor<[?],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @torch.aten.outer$convert_unsigned_to_int(
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<2xi8>) outs(%{{.*}} : tensor<2xi64>)
+// CHECK:         ^bb0(%[[IN:.*]]: i8, %{{.*}}: i64):
+// CHECK-NEXT:      %{{.*}} = arith.extui %[[IN]] : i8 to i64
+func.func @torch.aten.outer$convert_unsigned_to_int(%arg0: !torch.vtensor<[2],ui8>, %arg1: !torch.vtensor<[3],si64>) -> !torch.vtensor<[2,3],si64> {
+  %0 = torch.aten.outer %arg0, %arg1 : !torch.vtensor<[2],ui8>, !torch.vtensor<[3],si64> -> !torch.vtensor<[2,3],si64>
+  return %0 : !torch.vtensor<[2,3],si64>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @torch.aten.outer$convert_unsigned_to_float(
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<3xi8>) outs(%{{.*}} : tensor<3xf32>)
+// CHECK:         ^bb0(%[[IN:.*]]: i8, %{{.*}}: f32):
+// CHECK-NEXT:      %{{.*}} = arith.uitofp %[[IN]] : i8 to f32
+func.func @torch.aten.outer$convert_unsigned_to_float(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[3],ui8>) -> !torch.vtensor<[2,3],f32> {
+  %0 = torch.aten.outer %arg0, %arg1 : !torch.vtensor<[2],f32>, !torch.vtensor<[3],ui8> -> !torch.vtensor<[2,3],f32>
+  return %0 : !torch.vtensor<[2,3],f32>
 }
 
 // -----
@@ -1058,6 +1255,114 @@ func.func @torch.aten.max$bool(%arg0: !torch.vtensor<[4],i1>) -> !torch.vtensor<
 func.func @torch.aten.min$bool(%arg0: !torch.vtensor<[4],i1>) -> !torch.vtensor<[],i1> {
   %0 = torch.aten.min %arg0 : !torch.vtensor<[4],i1> -> !torch.vtensor<[],i1>
   return %0 : !torch.vtensor<[],i1>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.max$unsigned_i8
+// CHECK:         %[[INIT:.+]] = arith.constant 0 : i8
+// CHECK:         linalg.fill ins(%[[INIT]] : i8)
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i8, %[[OUT:.+]]: i8):
+// CHECK-NEXT:      %[[RES:.+]] = arith.maxui %[[IN]], %[[OUT]] : i8
+func.func @torch.aten.max$unsigned_i8(%arg0: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[],ui8> {
+  %0 = torch.aten.max %arg0 : !torch.vtensor<[4],ui8> -> !torch.vtensor<[],ui8>
+  return %0 : !torch.vtensor<[],ui8>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.min$unsigned_i8
+// CHECK:         %[[INIT:.+]] = arith.constant -1 : i8
+// CHECK:         linalg.fill ins(%[[INIT]] : i8)
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i8, %[[OUT:.+]]: i8):
+// CHECK-NEXT:      %[[RES:.+]] = arith.minui %[[IN]], %[[OUT]] : i8
+func.func @torch.aten.min$unsigned_i8(%arg0: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[],ui8> {
+  %0 = torch.aten.min %arg0 : !torch.vtensor<[4],ui8> -> !torch.vtensor<[],ui8>
+  return %0 : !torch.vtensor<[],ui8>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.max$signed_i8
+// CHECK:         %[[INIT:.+]] = arith.constant -128 : i8
+// CHECK:         linalg.fill ins(%[[INIT]] : i8)
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i8, %[[OUT:.+]]: i8):
+// CHECK-NEXT:      %[[RES:.+]] = arith.maxsi %[[IN]], %[[OUT]] : i8
+func.func @torch.aten.max$signed_i8(%arg0: !torch.vtensor<[4],si8>) -> !torch.vtensor<[],si8> {
+  %0 = torch.aten.max %arg0 : !torch.vtensor<[4],si8> -> !torch.vtensor<[],si8>
+  return %0 : !torch.vtensor<[],si8>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.max$unsigned_i16
+// CHECK:         %[[INIT:.+]] = arith.constant 0 : i16
+// CHECK:         linalg.fill ins(%[[INIT]] : i16)
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i16, %[[OUT:.+]]: i16):
+// CHECK-NEXT:      %[[RES:.+]] = arith.maxui %[[IN]], %[[OUT]] : i16
+func.func @torch.aten.max$unsigned_i16(%arg0: !torch.vtensor<[4],ui16>) -> !torch.vtensor<[],ui16> {
+  %0 = torch.aten.max %arg0 : !torch.vtensor<[4],ui16> -> !torch.vtensor<[],ui16>
+  return %0 : !torch.vtensor<[],ui16>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.min$unsigned_i16
+// CHECK:         %[[INIT:.+]] = arith.constant -1 : i16
+// CHECK:         linalg.fill ins(%[[INIT]] : i16)
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i16, %[[OUT:.+]]: i16):
+// CHECK-NEXT:      %[[RES:.+]] = arith.minui %[[IN]], %[[OUT]] : i16
+func.func @torch.aten.min$unsigned_i16(%arg0: !torch.vtensor<[4],ui16>) -> !torch.vtensor<[],ui16> {
+  %0 = torch.aten.min %arg0 : !torch.vtensor<[4],ui16> -> !torch.vtensor<[],ui16>
+  return %0 : !torch.vtensor<[],ui16>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.sum$unsigned_i8
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i8, %[[OUT:.+]]: i64):
+// CHECK-NEXT:      %[[EXT:.+]] = arith.extui %[[IN]] : i8 to i64
+// CHECK-NEXT:      %[[RES:.+]] = arith.addi %[[EXT]], %[[OUT]] : i64
+func.func @torch.aten.sum$unsigned_i8(%arg0: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[],si64> {
+  %none = torch.constant.none
+  %0 = torch.aten.sum %arg0, %none : !torch.vtensor<[4],ui8>, !torch.none -> !torch.vtensor<[],si64>
+  return %0 : !torch.vtensor<[],si64>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.prod$unsigned_i8
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i8, %[[OUT:.+]]: i64):
+// CHECK-NEXT:      %[[EXT:.+]] = arith.extui %[[IN]] : i8 to i64
+// CHECK-NEXT:      %[[RES:.+]] = arith.muli %[[EXT]], %[[OUT]] : i64
+func.func @torch.aten.prod$unsigned_i8(%arg0: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[],si64> {
+  %none = torch.constant.none
+  %0 = torch.aten.prod %arg0, %none : !torch.vtensor<[4],ui8>, !torch.none -> !torch.vtensor<[],si64>
+  return %0 : !torch.vtensor<[],si64>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.sum$signed_to_unsigned_i8
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i64, %[[OUT:.+]]: i8):
+// CHECK-NEXT:      %[[TRUNC:.+]] = arith.trunci %[[IN]] : i64 to i8
+// CHECK-NEXT:      %[[RES:.+]] = arith.addi %[[TRUNC]], %[[OUT]] : i8
+func.func @torch.aten.sum$signed_to_unsigned_i8(%arg0: !torch.vtensor<[4],si64>) -> !torch.vtensor<[],ui8> {
+  %int0 = torch.constant.int 0
+  %0 = torch.aten.sum %arg0, %int0 : !torch.vtensor<[4],si64>, !torch.int -> !torch.vtensor<[],ui8>
+  return %0 : !torch.vtensor<[],ui8>
+}
+
+// -----
+// CHECK-LABEL: func.func @torch.aten.prod$signed_to_unsigned_i8
+// CHECK:         linalg.generic
+// CHECK:         ^bb0(%[[IN:.+]]: i64, %[[OUT:.+]]: i8):
+// CHECK-NEXT:      %[[TRUNC:.+]] = arith.trunci %[[IN]] : i64 to i8
+// CHECK-NEXT:      %[[RES:.+]] = arith.muli %[[TRUNC]], %[[OUT]] : i8
+func.func @torch.aten.prod$signed_to_unsigned_i8(%arg0: !torch.vtensor<[4],si64>) -> !torch.vtensor<[],ui8> {
+  %int0 = torch.constant.int 0
+  %0 = torch.aten.prod %arg0, %int0 : !torch.vtensor<[4],si64>, !torch.int -> !torch.vtensor<[],ui8>
+  return %0 : !torch.vtensor<[],ui8>
 }
 
 // -----
