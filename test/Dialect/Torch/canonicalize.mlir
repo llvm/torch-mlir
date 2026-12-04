@@ -2669,6 +2669,18 @@ func.func @torch.aten.remainder.Scalar$no_fold_int_zero_divisor() -> !torch.vten
 
 // -----
 
+// 256 wraps to 0 in si8.
+// CHECK-LABEL:   func.func @torch.aten.remainder.Scalar$no_fold_si8_divisor_wraps_to_zero
+// CHECK:             torch.aten.remainder.Scalar
+func.func @torch.aten.remainder.Scalar$no_fold_si8_divisor_wraps_to_zero() -> !torch.vtensor<[2],si8> {
+    %0 = torch.vtensor.literal(dense<[5, -5]> : tensor<2xsi8>) : !torch.vtensor<[2],si8>
+    %int256 = torch.constant.int 256
+    %1 = torch.aten.remainder.Scalar %0, %int256 : !torch.vtensor<[2],si8>, !torch.int -> !torch.vtensor<[2],si8>
+    return %1 : !torch.vtensor<[2],si8>
+}
+
+// -----
+
 // The i64 alpha is truncated to si8, and the difference wraps as in PyTorch.
 // CHECK-LABEL:   func.func @torch.aten.sub.Tensor$fold_si8_wrap
 // CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[-10, 56]> : tensor<2xsi8>)

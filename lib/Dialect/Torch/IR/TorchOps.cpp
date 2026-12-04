@@ -4334,9 +4334,11 @@ OpFoldResult AtenRemainderScalarOp::fold(FoldAdaptor adaptor) {
   auto unsign = false;
   if (isa<mlir::IntegerType>(resultTy.getDtype())) {
     unsign = cast<IntegerType>(resultTy.getDtype()).isUnsigned();
-    // Integer remainder by zero is an error in PyTorch.
+    // Integer remainder by zero is an error in PyTorch. The divisor is checked
+    // at the result width, since the fold truncates it (256 is 0 in si8).
     auto other = dyn_cast_if_present<IntegerAttr>(adaptor.getOther());
-    if (other && other.getValue().isZero())
+    unsigned width = resultTy.getDtype().getIntOrFloatBitWidth();
+    if (other && other.getValue().zextOrTrunc(width).isZero())
       return nullptr;
   }
 
