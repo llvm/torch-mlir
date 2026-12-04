@@ -739,3 +739,33 @@ func.func @elementwise_clamp_tensor_ui8_si16(%arg0: !torch.vtensor<[?],ui8>, %ar
   %0 = torch.aten.clamp.Tensor %arg0, %arg1, %arg2 : !torch.vtensor<[?],ui8>, !torch.vtensor<[1],si16>, !torch.vtensor<[1],si16> -> !torch.vtensor<[?],si16>
   return %0 : !torch.vtensor<[?],si16>
 }
+
+// -----
+
+// CHECK-LABEL:   func.func @elementwise_user_attrs(
+// CHECK:           linalg.generic {{.*}} attrs = {mlir.user = [{domain_lower = -1.000000e+00 : f64}]}
+// CHECK:           tensor.cast
+// CHECK-NOT:         other.attr
+func.func @elementwise_user_attrs(%arg0: !torch.vtensor<[3],f32>) -> !torch.vtensor<[3],f32> {
+  %0 = torch.aten.tanh %arg0 {mlir.user = [{domain_lower = -1.0 : f64}], other.attr = 1 : i64} : !torch.vtensor<[3],f32> -> !torch.vtensor<[3],f32>
+  return %0 : !torch.vtensor<[3],f32>
+}
+
+// -----
+
+// An annotated op whose result only feeds another converted op (here
+// `add -> relu`) must keep its annotation; only the annotated value's
+// producer is tagged, not the downstream relu.
+// CHECK-LABEL:   func.func @intermediate_user_attrs(
+// CHECK:           linalg.generic {{.*}} attrs =  {mlir.user = [{domain_lower = -1.000000e+00 : f64}]}
+// CHECK:             arith.addf
+// CHECK-NOT:       mlir.user
+// CHECK:           arith.cmpf ugt
+// CHECK-NOT:       mlir.user
+// CHECK:           return
+func.func @intermediate_user_attrs(%arg0: !torch.vtensor<[1,4],f32>, %arg1: !torch.vtensor<[1,4],f32>) -> !torch.vtensor<[1,4],f32> {
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.add.Tensor %arg0, %arg1, %int1 {mlir.user = [{domain_lower = -1.0 : f64}]} : !torch.vtensor<[1,4],f32>, !torch.vtensor<[1,4],f32>, !torch.int -> !torch.vtensor<[1,4],f32>
+  %1 = torch.aten.relu %0 : !torch.vtensor<[1,4],f32> -> !torch.vtensor<[1,4],f32>
+  return %1 : !torch.vtensor<[1,4],f32>
+}
