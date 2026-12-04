@@ -332,6 +332,21 @@ static LogicalResult checkNoSequenceLens(OpBinder binder,
   return success();
 }
 
+// Binds the layout attribute of a recurrent op, which defaults to 0. Fails
+// when it is not an integer or is neither 0 nor 1.
+static LogicalResult bindLayout(OpBinder binder,
+                                ConversionPatternRewriter &rewriter,
+                                int64_t &layout) {
+  if (binder.s64IntegerAttr(layout, "layout", 0))
+    return rewriter.notifyMatchFailure(binder.op,
+                                       "Unsupported layout attribute type.");
+  if (layout != 0 && layout != 1)
+    return rewriter.notifyMatchFailure(
+        binder.op, "invalid value of layout attribute, expecting 0 / 1 got " +
+                       std::to_string(layout));
+  return success();
+}
+
 // Checks the static sizes of the per-direction operands against the op's
 // attributes. Absent operands and dynamic dims are skipped.
 //
@@ -481,13 +496,8 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
 
   // Other attributes
   int64_t layout;
-  if (binder.s64IntegerAttr(layout, "layout", 0))
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported layout attribute type.");
-
-  if (layout < 0 || layout > 1)
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported layout attribute value.");
+  if (failed(bindLayout(binder, rewriter, layout)))
+    return failure();
   if (failed(checkPerDirectionShapes(binder, rewriter, num_directions, layout,
                                      /*numGates=*/1, hidden_size)))
     return failure();
@@ -858,13 +868,8 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
                        std::to_string(input_forget));
 
   int64_t layout;
-  if (binder.s64IntegerAttr(layout, "layout", 0))
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported layout attribute type.");
-  if (layout != 0 && layout != 1)
-    return rewriter.notifyMatchFailure(
-        binder.op, "invalid value of layout attribute, expecting 0 / 1 got " +
-                       std::to_string(layout));
+  if (failed(bindLayout(binder, rewriter, layout)))
+    return failure();
   if (failed(checkPerDirectionShapes(binder, rewriter, num_directions, layout,
                                      /*numGates=*/4, hidden_size)))
     return failure();
@@ -1208,12 +1213,8 @@ LogicalResult OnnxGruExpander(OpBinder binder,
 
   // Other attributes
   int64_t layout;
-  if (binder.s64IntegerAttr(layout, "layout", 0))
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported layout attribute type.");
-  if (layout < 0 || layout > 1)
-    return rewriter.notifyMatchFailure(binder.op,
-                                       "Unsupported layout attribute value.");
+  if (failed(bindLayout(binder, rewriter, layout)))
+    return failure();
   if (failed(checkPerDirectionShapes(binder, rewriter, num_directions, layout,
                                      /*numGates=*/3, hidden_size)))
     return failure();
