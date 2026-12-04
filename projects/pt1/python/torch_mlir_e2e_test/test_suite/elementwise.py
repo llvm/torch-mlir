@@ -2699,6 +2699,58 @@ def ElementwiseMulScalarModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+# Folding an int8 add narrows the i64 alpha to int8, and the sum wraps on
+# overflow as in PyTorch: 100 + 100 gives -56.
+class ElementwiseAddTensorInt8OverflowModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.x = torch.tensor([100], dtype=torch.int8)
+
+    @export
+    @annotate_args(
+        [
+            None,
+        ]
+    )
+    def forward(self):
+        return self.x + self.x
+
+
+@register_test_case(module_factory=lambda: ElementwiseAddTensorInt8OverflowModule())
+def ElementwiseAddTensorInt8OverflowModule_basic(module, tu: TestUtils):
+    module.forward()
+
+
+# ==============================================================================
+
+
+# Folding a float multiply by a negative int scalar reads the i64 scalar as
+# signed, so -1 multiplies by -1.0 and not by 2^64 - 1.
+class ElementwiseMulScalarFloatTensorNegIntModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.x = torch.tensor([1.5], dtype=torch.float32)
+
+    @export
+    @annotate_args(
+        [
+            None,
+        ]
+    )
+    def forward(self):
+        return torch.mul(self.x, -1)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseMulScalarFloatTensorNegIntModule()
+)
+def ElementwiseMulScalarFloatTensorNegIntModule_basic(module, tu: TestUtils):
+    module.forward()
+
+
+# ==============================================================================
+
+
 class ElementwiseMulTensorFloatModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
