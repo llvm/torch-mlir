@@ -1444,3 +1444,15 @@ func.func @torch.aten.index_select$dynamic_bounds_check(%arg0: !torch.vtensor<[?
   %0 = torch.aten.index_select %arg0, %int0, %arg1 : !torch.vtensor<[?,3],f32>, !torch.int, !torch.vtensor<[?],si64> -> !torch.vtensor<[?,3],f32>
   return %0 : !torch.vtensor<[?,3],f32>
 }
+
+// -----
+// Lowering matmul to an 8-bit integer result requires threading the Torch
+// dtype through convertScalarToDtype, which is not implemented; the pattern
+// must report a legalization failure instead of crashing (see #4725).
+func.func @torch.aten.matmul$int8(%lhs: !torch.vtensor<[4,4],si8>,
+                                  %rhs: !torch.vtensor<[4,4],si8>) -> !torch.vtensor<[4,4],si8> {
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.matmul'}}
+  %0 = torch.aten.matmul %lhs, %rhs : !torch.vtensor<[4,4],si8>, !torch.vtensor<[4,4],si8> -> !torch.vtensor<[4,4],si8>
+  return %0 : !torch.vtensor<[4,4],si8>
+}
