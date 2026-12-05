@@ -215,6 +215,21 @@ func.func @index_put_negative_index(%arg0: !torch.vtensor<[5,4],f32>, %arg1: !to
 
 // -----
 
+// A zero-extent index must keep its size in the broadcast fold. Folding with
+// max(size, acc) would turn 0 into 1, so the fold selects on size == 1.
+// CHECK-LABEL: @index_put_zero_extent_index
+// CHECK-NOT:     torch.prim.max.int
+// CHECK:         torch.aten.eq.int
+// CHECK:         tm_tensor.scatter
+func.func @index_put_zero_extent_index(%arg0: !torch.vtensor<[5,4],f32>, %arg1: !torch.vtensor<[0],si64>, %arg2: !torch.vtensor<[0,4],f32>) -> !torch.vtensor<[5,4],f32> {
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[0],si64>) -> !torch.list<vtensor>
+  %1 = torch.aten.index_put.hacked_twin %arg0, %0, %arg2, %false : !torch.vtensor<[5,4],f32>, !torch.list<vtensor>, !torch.vtensor<[0,4],f32>, !torch.bool -> !torch.vtensor<[5,4],f32>
+  return %1 : !torch.vtensor<[5,4],f32>
+}
+
+// -----
+
 // CHECK-LABEL: @sort_ui8
 // CHECK:         tm_tensor.sort dimension(0) outs(%{{.*}}, %{{.*}} : tensor<?xi8>, tensor<?xi64>) {
 // CHECK:         ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %{{.*}}: i64, %{{.*}}: i64):
