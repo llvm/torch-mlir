@@ -186,6 +186,9 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     # OnnxQLinearConv_ui8_basic: TOSA mishandles uint8 inputs above 127.
     # Keep the full unsigned range in these tests to expose it.
     "OnnxQLinearConv_ui8_basic",
+    # TOSA cannot lower a transposed convolution or a slice with dynamic
+    # spatial dims.
+    "OnnxConvTranspose2d_f32_dynamicOutputShape",
 }
 
 

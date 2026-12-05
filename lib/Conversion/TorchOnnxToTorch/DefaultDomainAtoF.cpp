@@ -121,6 +121,238 @@ LogicalResult windowFunctionImpl(OpBinder binder,
 
 } // namespace
 
+namespace {
+/// The elements ONNX crops off the begin and end of one spatial axis of the
+/// full transposed convolution. A negative end extends the axis with zeros.
+struct ConvTransposeCrop {
+  int64_t begin;
+  int64_t end;
+};
+
+/// What matchConvTranspose extracts from an ONNX ConvTranspose op.
+struct ConvTransposeInfo {
+  Value input;
+  Value weight;
+  /// Null when there is no bias operand.
+  Value bias;
+  Torch::ValueTensorType resultType;
+  int64_t group;
+  std::string autoPad;
+  /// Dynamic where the weight is dynamic and there is no `kernel_shape`.
+  SmallVector<int64_t> kernelShape;
+  SmallVector<int64_t> dilations;
+  SmallVector<int64_t> strides;
+  SmallVector<int64_t> outputPadding;
+  /// Empty when there is no `output_shape`.
+  SmallVector<int64_t> outputShape;
+  /// The crop of each spatial axis, std::nullopt when it depends on a dynamic
+  /// size.
+  SmallVector<std::optional<ConvTransposeCrop>> crops;
+};
+} // namespace
+
+/// Binds and verifies the operands and attributes of an ONNX ConvTranspose op
+/// and computes the crop of each spatial axis. Matching does not create IR.
+static FailureOr<ConvTransposeInfo>
+matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
+  ConvTransposeInfo info;
+  if (binder.tensorOperandAtIndex(info.input, 0) ||
+      binder.tensorOperandAtIndex(info.weight, 1) ||
+      binder.s64IntegerAttr(info.group, "group", 1) ||
+      binder.customOpNameStringAttr(info.autoPad, "auto_pad", "NOTSET") ||
+      binder.tensorResultType(info.resultType))
+    return failure();
+  // An empty optional bias is imported as a none value, which
+  // aten.convolution takes as no bias.
+  if (binder.getNumOperands() == 3) {
+    info.bias = binder.op->getOperand(2);
+    if (!isa<Torch::NoneType>(info.bias.getType()) &&
+        binder.tensorOperandAtIndex(info.bias, 2))
+      return failure();
+  }
+
+  ArrayRef<int64_t> inputShape =
+      cast<Torch::ValueTensorType>(info.input.getType()).getSizes();
+  ArrayRef<int64_t> weightShape =
+      cast<Torch::ValueTensorType>(info.weight.getType()).getSizes();
+  ArrayRef<int64_t> resultShape = info.resultType.getSizes();
+  if (inputShape.size() < 3 || weightShape.size() != inputShape.size() ||
+      resultShape.size() != inputShape.size())
+    return rewriter.notifyMatchFailure(
+        binder.op, "expected input, weight and result of the same rank with "
+                   "at least one spatial axis");
+  size_t numSpatialDims = inputShape.size() - 2;
+  ArrayRef<int64_t> weightKernelShape = weightShape.drop_front(2);
+  SmallVector<int64_t> ones(numSpatialDims, 1), zeros(numSpatialDims, 0);
+  SmallVector<int64_t> pads;
+  if (binder.s64IntegerArrayAttr(info.kernelShape, "kernel_shape",
+                                 weightKernelShape) ||
+      binder.s64IntegerArrayAttr(info.dilations, "dilations", ones) ||
+      binder.s64IntegerArrayAttr(info.strides, "strides", ones) ||
+      binder.s64IntegerArrayAttr(info.outputPadding, "output_padding", zeros) ||
+      binder.s64IntegerArrayAttr(info.outputShape, "output_shape", {}) ||
+      binder.s64IntegerArrayAttr(pads, "pads", {}))
+    return failure();
+  // `kernel_shape` gives the kernel size where the weight is dynamic.
+  auto matchesWeight = [](auto sizes) {
+    auto [weightSize, kernelSize] = sizes;
+    return weightSize == Torch::kUnknownSize || weightSize == kernelSize;
+  };
+  if (info.kernelShape.size() != numSpatialDims ||
+      info.dilations.size() != numSpatialDims ||
+      info.strides.size() != numSpatialDims ||
+      info.outputPadding.size() != numSpatialDims ||
+      (!info.outputShape.empty() &&
+       info.outputShape.size() != numSpatialDims) ||
+      (!pads.empty() && pads.size() != 2 * numSpatialDims) ||
+      !llvm::all_of(llvm::zip_equal(weightKernelShape, info.kernelShape),
+                    matchesWeight))
+    return rewriter.notifyMatchFailure(
+        binder.op, "attributes do not match the input and weight shapes");
+
+  // Reject the values the spec forbids instead of giving them a meaning.
+  StringRef autoPad = info.autoPad;
+  bool isSameAutoPad = autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER";
+  auto isPositive = [](int64_t value) { return value > 0; };
+  auto isNonNegative = [](int64_t value) { return value >= 0; };
+  auto isBelowStrideOrDilation = [](auto values) {
+    auto [outputPadding, stride, dilation] = values;
+    return outputPadding < std::max(stride, dilation);
+  };
+  if ((!isSameAutoPad && autoPad != "NOTSET" && autoPad != "VALID") ||
+      (!pads.empty() && autoPad != "NOTSET") || info.group <= 0 ||
+      !llvm::all_of(info.strides, isPositive) ||
+      !llvm::all_of(info.dilations, isPositive) ||
+      !llvm::all_of(info.kernelShape,
+                    [](int64_t size) {
+                      return size > 0 || size == Torch::kUnknownSize;
+                    }) ||
+      !llvm::all_of(pads, isNonNegative) ||
+      !llvm::all_of(info.outputPadding, isNonNegative) ||
+      !llvm::all_of(
+          llvm::zip_equal(info.outputPadding, info.strides, info.dilations),
+          isBelowStrideOrDilation) ||
+      !llvm::all_of(info.outputShape, isNonNegative))
+    return rewriter.notifyMatchFailure(
+        binder.op, "attribute values outside the ONNX spec");
+  if (pads.empty())
+    pads.assign(2 * numSpatialDims, 0);
+
+  // Explicit pads give the crop directly. Otherwise it splits a total padding
+  // that follows from `output_shape` or, for SAME_*, from an output of
+  // input * stride, with an odd unit at the end for SAME_UPPER and at the
+  // begin otherwise. A negative total from `output_shape` extends the end with
+  // zeros, as ONNX Runtime does for an extension below the stride. The SAME_*
+  // total is clamped at zero, as in ONNX Runtime and ONNX shape inference.
+  for (size_t i = 0; i < numSpatialDims; ++i) {
+    int64_t inputSize = inputShape[i + 2];
+    bool isKernelStatic = info.kernelShape[i] != Torch::kUnknownSize;
+    int64_t kernelExtent = (info.kernelShape[i] - 1) * info.dilations[i] + 1;
+    std::optional<int64_t> fullSize;
+    if (isKernelStatic && inputSize != Torch::kUnknownSize)
+      fullSize = info.strides[i] * (inputSize - 1) + kernelExtent +
+                 info.outputPadding[i];
+    std::optional<ConvTransposeCrop> crop;
+    if (info.outputShape.empty() && !isSameAutoPad) {
+      crop = ConvTransposeCrop{pads[i], pads[i + numSpatialDims]};
+    } else if (info.outputShape.empty() ? isKernelStatic
+                                        : fullSize.has_value()) {
+      int64_t totalPadding =
+          info.outputShape.empty()
+              ? std::max<int64_t>(
+                    kernelExtent + info.outputPadding[i] - info.strides[i], 0)
+              : *fullSize - info.outputShape[i];
+      int64_t begin = 0;
+      if (totalPadding > 0)
+        begin = autoPad == "SAME_UPPER" ? totalPadding / 2
+                                        : totalPadding - totalPadding / 2;
+      crop = ConvTransposeCrop{begin, totalPadding - begin};
+    }
+
+    // The declared result type comes from ONNX shape inference, which
+    // disagrees with the spec for SAME_* with output_padding. Reject a
+    // mismatch instead of mistyping the convolution.
+    std::optional<int64_t> outputSize;
+    if (!info.outputShape.empty())
+      outputSize = info.outputShape[i];
+    else if (crop && fullSize)
+      outputSize = *fullSize - crop->begin - crop->end;
+    if (outputSize && *outputSize < 0)
+      return rewriter.notifyMatchFailure(binder.op,
+                                         "pads crop more than the full output");
+    if (outputSize && resultShape[i + 2] != Torch::kUnknownSize &&
+        *outputSize != resultShape[i + 2])
+      return rewriter.notifyMatchFailure(
+          binder.op,
+          "result size does not match the input, weight and attributes");
+    info.crops.push_back(crop);
+  }
+  return info;
+}
+
+/// Crops the spatial axis `axis` of the full transposed convolution `full` as
+/// matchConvTranspose does, for an axis whose total padding depends on a
+/// dynamic input or kernel size.
+static Value cropConvTransposeAtRuntime(ConversionPatternRewriter &rewriter,
+                                        Location loc,
+                                        const ConvTransposeInfo &info,
+                                        size_t axis, Value full,
+                                        Type croppedType) {
+  auto getConstant = [&](int64_t value) -> Value {
+    return Torch::ConstantIntOp::create(rewriter, loc, value);
+  };
+  int64_t dim = axis + 2;
+  Value cstDim = getConstant(dim);
+  Value cstZero = getConstant(0);
+  Value fullSize = Torch::AtenSizeIntOp::create(rewriter, loc, full, cstDim);
+  bool hasOutputShape = !info.outputShape.empty();
+  Value totalPadding;
+  if (hasOutputShape) {
+    totalPadding = Torch::AtenSubIntOp::create(
+        rewriter, loc, fullSize, getConstant(info.outputShape[axis]));
+  } else {
+    // The full size is input * stride + kernelExtent + output_padding - stride,
+    // so this is the clamped SAME_* total.
+    Value inputSize =
+        Torch::AtenSizeIntOp::create(rewriter, loc, info.input, cstDim);
+    Value sameSize = Torch::AtenMulIntOp::create(
+        rewriter, loc, inputSize, getConstant(info.strides[axis]));
+    totalPadding = Torch::PrimMaxIntOp::create(
+        rewriter, loc,
+        Torch::AtenSubIntOp::create(rewriter, loc, fullSize, sameSize),
+        cstZero);
+  }
+  Value half = Torch::AtenFloordivIntOp::create(rewriter, loc, totalPadding,
+                                                getConstant(2));
+  Value begin =
+      info.autoPad == "SAME_UPPER"
+          ? half
+          : Torch::AtenSubIntOp::create(rewriter, loc, totalPadding, half);
+  Value outputSize =
+      Torch::AtenSubIntOp::create(rewriter, loc, fullSize, totalPadding);
+  if (hasOutputShape) {
+    // A negative total extends the end with zeros.
+    begin = Torch::PrimMaxIntOp::create(rewriter, loc, begin, cstZero);
+    Value extension = Torch::PrimMaxIntOp::create(
+        rewriter, loc, Torch::AtenNegIntOp::create(rewriter, loc, totalPadding),
+        cstZero);
+    // constant_pad_nd lists the pads innermost axis first.
+    SmallVector<Value> pads(2 * (info.resultType.getSizes().size() - dim),
+                            cstZero);
+    pads.back() = extension;
+    Value padList = Torch::PrimListConstructOp::create(
+        rewriter, loc,
+        Torch::ListType::get(Torch::IntType::get(rewriter.getContext())), pads);
+    Value cstZeroFloat = Torch::ConstantFloatOp::create(
+        rewriter, loc, rewriter.getF64FloatAttr(0.0));
+    full = Torch::AtenConstantPadNdOp::create(rewriter, loc, full.getType(),
+                                              full, padList, cstZeroFloat);
+  }
+  Value end = Torch::AtenAddIntOp::create(rewriter, loc, begin, outputSize);
+  return Torch::AtenSliceTensorOp::create(rewriter, loc, croppedType, full,
+                                          cstDim, begin, end, getConstant(1));
+}
+
 // Simple rewrites for the default domain.
 // See: https://onnx.ai/onnx/operators/
 // For operators that are effectively version invariant, we register with
@@ -2086,285 +2318,113 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
   patterns.onOp(
       "ConvTranspose", 11,
       [](OpBinder binder, ConversionPatternRewriter &rewriter) {
-        std::string autoPad;
-        if (binder.customOpNameStringAttr(autoPad, "auto_pad", "NOTSET"))
+        FailureOr<ConvTransposeInfo> info =
+            matchConvTranspose(binder, rewriter);
+        if (failed(info))
           return failure();
-        Torch::ValueTensorType resultType;
-        Value input, weight;
-        int64_t group;
-        if (binder.tensorOperandAtIndex(input, 0) ||
-            binder.tensorOperandAtIndex(weight, 1) ||
-            binder.s64IntegerAttr(group, "group", 1) ||
-            binder.tensorResultType(resultType))
-          return failure();
+        Location loc = binder.getLoc();
+        Torch::ValueTensorType resultType = info->resultType;
+        ArrayRef<int64_t> resultSizes = resultType.getSizes();
 
-        auto weightTensorType = cast<Torch::ValueTensorType>(weight.getType());
-        if (!weightTensorType || !weightTensorType.hasSizes()) {
-          return rewriter.notifyMatchFailure(
-              binder.op, "Expected weight type having sizes");
-        }
-        ArrayRef<int64_t> weightShape = weightTensorType.getSizes();
-        SmallVector<int64_t> kernelShape;
-        if (binder.s64IntegerArrayAttr(kernelShape, "kernel_shape", {}))
-          return failure();
-        if (kernelShape.size()) {
-          if (kernelShape.size() != weightShape.size() - 2) {
-            return rewriter.notifyMatchFailure(
-                binder.op,
-                "unsupported conversion: kernel_shape list size should have "
-                "number of values equal to weight_rank - 2");
-          } else {
-            for (unsigned i = 0; i < kernelShape.size(); i++) {
-              if (weightShape[i + 2] != kernelShape[i]) {
-                return rewriter.notifyMatchFailure(
-                    binder.op, "unsupported conversion: kernel_shape value "
-                               "should be equal to the weight tensor shape");
-              }
-            }
-          }
-        } else {
-          for (unsigned i = 0; i < weightShape.size() - 2; i++) {
-            kernelShape.push_back(weightShape[i + 2]);
-          }
+        // Torch crops `padding` from both ends and extends the end by
+        // `output_padding`. So pass the ONNX begin crop as `padding`, fold the
+        // difference of the ends into `output_padding`, and slice off the end
+        // when that difference is negative. An axis whose crop depends on a
+        // dynamic size gets the full convolution and is cropped afterwards.
+        SmallVector<int64_t> padding, torchOutputPadding, endCrop;
+        SmallVector<int64_t> uncroppedSizes(resultSizes);
+        for (auto [i, crop] : llvm::enumerate(info->crops)) {
+          int64_t extraEnd = info->outputPadding[i];
+          if (crop)
+            extraEnd += crop->begin - crop->end;
+          else
+            uncroppedSizes[i + 2] = Torch::kUnknownSize;
+          padding.push_back(crop ? crop->begin : 0);
+          torchOutputPadding.push_back(std::max<int64_t>(extraEnd, 0));
+          endCrop.push_back(std::max<int64_t>(-extraEnd, 0));
+          if (uncroppedSizes[i + 2] != Torch::kUnknownSize)
+            uncroppedSizes[i + 2] += endCrop.back();
         }
 
-        // Determine the rank of input tensor.
-        std::optional<unsigned> maybeRank = Torch::getTensorRank(input);
-        if (!maybeRank)
-          return rewriter.notifyMatchFailure(binder.op,
-                                             "Unimplemented: unranked tensor");
-        unsigned rank = *maybeRank;
+        Value paddingList = createConstantIntList(binder, rewriter, padding);
+        Value dilationsList =
+            createConstantIntList(binder, rewriter, info->dilations);
+        Value stridesList =
+            createConstantIntList(binder, rewriter, info->strides);
+        Value outputPaddingList =
+            createConstantIntList(binder, rewriter, torchOutputPadding);
+        Value transposed = Torch::ConstantBoolOp::create(rewriter, loc, true);
+        // ONNX adds the bias to the zeros an `output_shape` extends the end
+        // with too. A runtime crop extends after the convolution, so the bias
+        // is then added after the crops.
+        bool hasBiasTensor =
+            info->bias && !isa<Torch::NoneType>(info->bias.getType());
+        bool isBiasAddedAfterCrop =
+            hasBiasTensor && !info->outputShape.empty() &&
+            llvm::is_contained(info->crops, std::nullopt);
+        Value bias = info->bias;
+        if (!bias || isBiasAddedAfterCrop)
+          bias = Torch::ConstantNoneOp::create(rewriter, loc);
+        Value cstGroup =
+            Torch::ConstantIntOp::create(rewriter, loc, info->group);
+        // The convolution lowerings need a static kernel size to apply
+        // `padding`, so a dynamic weight gets the size from `kernel_shape`.
+        Value weight = info->weight;
+        auto weightType = cast<Torch::ValueTensorType>(weight.getType());
+        SmallVector<int64_t> weightSizes(weightType.getSizes());
+        llvm::copy(info->kernelShape, std::next(weightSizes.begin(), 2));
+        if (!llvm::equal(weightSizes, weightType.getSizes()))
+          weight = Torch::TensorStaticInfoCastOp::create(
+              rewriter, loc,
+              weightType.getWithSizesAndDtype(weightSizes,
+                                              weightType.getOptionalDtype()),
+              weight);
 
-        SmallVector<int64_t> padding, strides, dilations, outputPadding,
-            outputShape;
-        SmallVector<int64_t> defaultPadding, defaultStrides, defaultDilations,
-            defaultOutputPadding;
-        for (unsigned i = 0; i < rank - 2; i++) {
-          defaultPadding.push_back(0);
-          defaultStrides.push_back(1);
-          defaultDilations.push_back(1);
-          defaultOutputPadding.push_back(0);
-        }
-        // Padding for the beginning and ending along each spatial axis, it can
-        // take any value greater than or equal to 0. The value represent the
-        // number of pixels added to the beginning and end part of the
-        // corresponding axis. pads format should be as follow [x1_begin,
-        // x2_begin…x1_end, x2_end,…], where xi_begin the number of pixels added
-        // at the beginning of axis i and xi_end, the number of pixels added at
-        // the end of axis i.
-        if (binder.s64IntegerArrayAttr(dilations, "dilations",
-                                       defaultDilations)) {
-          return failure();
-        }
-        if (dilations.size() != rank - 2) {
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "dilations list size does not match the number of axes");
-        }
-        if (binder.s64IntegerArrayAttr(strides, "strides", defaultStrides)) {
-          return failure();
-        }
-        if (strides.size() != rank - 2) {
-          return rewriter.notifyMatchFailure(
-              binder.op, "strides list size does not match the number of axes");
-        }
-        if (binder.s64IntegerArrayAttr(outputPadding, "output_padding",
-                                       defaultOutputPadding)) {
-          return failure();
-        }
-        if (outputPadding.size() != rank - 2) {
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "output_padding list size does not match the number of axes");
-        }
-        auto inputTensorType = cast<Torch::ValueTensorType>(input.getType());
-        if (!inputTensorType || !inputTensorType.hasSizes()) {
-          return rewriter.notifyMatchFailure(
-              binder.op, "Expected input type having sizes");
-        }
-        ArrayRef<int64_t> inputShape = inputTensorType.getSizes();
-        if (binder.s64IntegerArrayAttr(outputShape, "output_shape", {}))
-          return failure();
-        if (!outputShape.empty() && outputShape.size() != rank - 2) {
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "output_shape list size does not match the number of axes");
-        }
-
-        auto inferOutputPaddingFromOutputShape =
-            [&]() -> FailureOr<SmallVector<int64_t>> {
-          if (padding.size() != rank - 2 && padding.size() != 2 * (rank - 2)) {
-            return rewriter.notifyMatchFailure(
-                binder.op,
-                "padding list size does not match the number of axes");
+        Value result = Torch::AtenConvolutionOp::create(
+            rewriter, loc,
+            resultType.getWithSizesAndDtype(uncroppedSizes,
+                                            resultType.getOptionalDtype()),
+            info->input, weight, bias, stridesList, paddingList, dilationsList,
+            transposed, outputPaddingList, cstGroup);
+        SmallVector<int64_t> croppedSizes(uncroppedSizes);
+        for (auto [i, crop] : llvm::enumerate(info->crops)) {
+          if (crop && !endCrop[i])
+            continue;
+          int64_t dim = i + 2;
+          croppedSizes[dim] = resultSizes[dim];
+          Type croppedType = resultType.getWithSizesAndDtype(
+              croppedSizes, resultType.getOptionalDtype());
+          if (!crop) {
+            result = cropConvTransposeAtRuntime(rewriter, loc, *info, i, result,
+                                                croppedType);
+            continue;
           }
-          bool isPerAxisPadded = padding.size() == rank - 2;
-          SmallVector<int64_t> inferredOutputPadding;
-          inferredOutputPadding.reserve(rank - 2);
-          for (unsigned i = 0; i < rank - 2; i++) {
-            // ONNX pads are laid out as [x1_begin, ..., xN_begin, x1_end,
-            // ..., xN_end] when fully specified, or as a per-axis symmetric
-            // value when half-sized.
-            int64_t totalPadding = isPerAxisPadded
-                                       ? 2 * padding[i]
-                                       : padding[i] + padding[i + rank - 2];
-            int64_t inferredDim = strides[i] * (inputShape[2 + i] - 1) -
-                                  totalPadding +
-                                  ((kernelShape[i] - 1) * dilations[i] + 1);
-            int64_t inferredOutputPaddingValue = outputShape[i] - inferredDim;
-            if (inferredOutputPaddingValue < 0) {
-              return rewriter.notifyMatchFailure(
-                  binder.op,
-                  "output_shape would require a negative output_padding");
-            }
-            if (inferredOutputPaddingValue >= strides[i]) {
-              return rewriter.notifyMatchFailure(
-                  binder.op,
-                  "output_shape would require output_padding >= stride, "
-                  "which violates the ONNX ConvTranspose specification");
-            }
-            inferredOutputPadding.push_back(inferredOutputPaddingValue);
-          }
-          return inferredOutputPadding;
-        };
-
-        auto applyOutputPaddingFromOutputShape = [&]() -> LogicalResult {
-          FailureOr<SmallVector<int64_t>> inferredOutputPadding =
-              inferOutputPaddingFromOutputShape();
-          if (failed(inferredOutputPadding))
-            return failure();
-          if (outputPadding != defaultOutputPadding &&
-              outputPadding != *inferredOutputPadding) {
-            return rewriter.notifyMatchFailure(
-                binder.op, "output_shape and output_padding imply different "
-                           "output_padding values");
-          }
-          outputPadding = *inferredOutputPadding;
-          return success();
-        };
-
-        if (autoPad == "VALID") {
-          // Zero padding.
-          padding = defaultPadding;
-          if (!outputShape.empty()) {
-            if (failed(applyOutputPaddingFromOutputShape()))
-              return failure();
-          }
-        } else if (autoPad == "NOTSET") {
-          // Explicit padding; read pads with defaults.
-          if (binder.s64IntegerArrayAttr(padding, "pads", defaultPadding))
-            return failure();
-          if (!outputShape.empty()) {
-            if (failed(applyOutputPaddingFromOutputShape()))
-              return failure();
-          }
-        } else { // autopad == SAME_UPPER or SAME_LOWER
-          // Auto-padding. When output_shape is not specified, default it to
-          // input_shape * strides.
-          if (outputShape.empty()) {
-            for (unsigned i = 0; i < rank - 2; i++) {
-              outputShape.push_back(inputShape[2 + i] * strides[i]);
-            }
-          }
-          SmallVector<int64_t> paddingEnd;
-          for (unsigned i = 0; i < rank - 2; i++) {
-            int64_t totalPadding =
-                strides[i] * (inputShape[2 + i] - 1) + outputPadding[i] +
-                ((kernelShape[i] - 1) * dilations[i] + 1) - outputShape[i];
-            if (totalPadding % 2) {
-              // TODO: Add support for different padding values for the
-              // beginning and ending along each spatial axis.
-              return rewriter.notifyMatchFailure(
-                  binder.op,
-                  "unsupported conversion: the combination of stride, "
-                  "input_shape, kernel_shape, dilation, output_padding and "
-                  "output_shape caused auto-padding to produce asymmetric "
-                  "padding which isn't currently supported.");
-            }
-            int64_t half = totalPadding / 2;
-            int64_t remainder = totalPadding - half;
-            if (autoPad == "SAME_UPPER") {
-              padding.push_back(half);
-              paddingEnd.push_back(remainder);
-            } else {
-              padding.push_back(remainder);
-              paddingEnd.push_back(half);
-            }
-          }
-          padding.insert(padding.end(), paddingEnd.begin(), paddingEnd.end());
+          Value cstDim = Torch::ConstantIntOp::create(rewriter, loc, dim);
+          Value cstStart = Torch::ConstantIntOp::create(rewriter, loc, 0);
+          Value cstEnd =
+              Torch::ConstantIntOp::create(rewriter, loc, -endCrop[i]);
+          Value cstStep = Torch::ConstantIntOp::create(rewriter, loc, 1);
+          result = Torch::AtenSliceTensorOp::create(rewriter, loc, croppedType,
+                                                    result, cstDim, cstStart,
+                                                    cstEnd, cstStep);
         }
-        if (padding.size() != rank - 2 && padding.size() != 2 * (rank - 2)) {
-          return rewriter.notifyMatchFailure(
-              binder.op, "padding list size does not match the number of axes");
+        if (isBiasAddedAfterCrop) {
+          // View the bias as [1, M, 1, ...] to broadcast it over the batch
+          // and the spatial axes.
+          SmallVector<int64_t> biasSizes(resultSizes.size(), 1);
+          biasSizes[1] = resultSizes[1];
+          SmallVector<int64_t> viewSizes(biasSizes);
+          viewSizes[1] = -1;
+          Value biasView = Torch::AtenViewOp::create(
+              rewriter, loc,
+              resultType.getWithSizesAndDtype(biasSizes,
+                                              resultType.getOptionalDtype()),
+              info->bias, createConstantIntList(binder, rewriter, viewSizes));
+          Value cstOne = Torch::ConstantIntOp::create(rewriter, loc, 1);
+          result = Torch::AtenAddTensorOp::create(rewriter, loc, resultType,
+                                                  result, biasView, cstOne);
         }
-        SmallVector<Value> cstPadding, cstStrides, cstDilations,
-            cstOutputPadding;
-        if (padding.size() != 2 * (rank - 2)) {
-          for (int64_t i : padding) {
-            cstPadding.push_back(Torch::ConstantIntOp::create(
-                rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(i)));
-          }
-        } else {
-          for (unsigned i = 0; i < padding.size() / 2; i++) {
-            if (padding[i] != padding[i + (padding.size() / 2)]) {
-              // TODO: Add support for different padding values for the
-              // beginning and ending along each spatial axis
-              return rewriter.notifyMatchFailure(
-                  binder.op,
-                  "unsupported conversion: padding values for the beginning "
-                  "and ending along each spatial axis must be equal");
-            }
-            cstPadding.push_back(Torch::ConstantIntOp::create(
-                rewriter, binder.getLoc(),
-                rewriter.getI64IntegerAttr(padding[i])));
-          }
-        }
-        for (int64_t i : dilations) {
-          cstDilations.push_back(Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(i)));
-        }
-        for (int64_t i : strides) {
-          cstStrides.push_back(Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(i)));
-        }
-        for (int64_t i : outputPadding) {
-          cstOutputPadding.push_back(Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(i)));
-        }
-
-        Value paddingList = Torch::PrimListConstructOp::create(
-            rewriter, binder.getLoc(),
-            Torch::ListType::get(Torch::IntType::get(binder.op->getContext())),
-            cstPadding);
-        Value dilationsList = Torch::PrimListConstructOp::create(
-            rewriter, binder.getLoc(),
-            Torch::ListType::get(Torch::IntType::get(binder.op->getContext())),
-            cstDilations);
-        Value stridesList = Torch::PrimListConstructOp::create(
-            rewriter, binder.getLoc(),
-            Torch::ListType::get(Torch::IntType::get(binder.op->getContext())),
-            cstStrides);
-        Value outputPaddingList = Torch::PrimListConstructOp::create(
-            rewriter, binder.getLoc(),
-            Torch::ListType::get(Torch::IntType::get(binder.op->getContext())),
-            cstOutputPadding);
-        Value transposed =
-            Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), true);
-        Value bias;
-        if (binder.op->getNumOperands() == 3) {
-          if (binder.tensorOperandAtIndex(bias, 2)) {
-            return failure();
-          }
-        } else {
-          bias = Torch::ConstantNoneOp::create(rewriter, binder.getLoc());
-        }
-        Value cstGroup = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(group));
-
-        rewriter.replaceOpWithNewOp<Torch::AtenConvolutionOp>(
-            binder.op, resultType, input, weight, bias, stridesList,
-            paddingList, dilationsList, transposed, outputPaddingList,
-            cstGroup);
+        rewriter.replaceOp(binder.op, result);
         return success();
       });
   patterns.onOp("Cos", 7,
