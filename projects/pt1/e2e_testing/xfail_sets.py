@@ -3755,6 +3755,7 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "NormScalarComplexModule_basic",
     "NormScalarModule_basic",
     "NormScalarOptDimKeepDimComplexModule_basic",
+    "NormalFloatFloatModule_basic",
     "NormalFunctionalModule_basic",
     "NumelModule_basic",
     "NumelZeroRankModule_basic",

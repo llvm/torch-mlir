@@ -1732,6 +1732,9 @@ def aten〇randn〇generator〡shape(size: List[int], generator: Any, dtype: Opt
 def aten〇normal_functional〡shape(self: List[int], mean: float = 0., std: float = 1., generator: Any = None) -> List[int]:
     return self
 
+def aten〇normal〇float_float〡shape(mean: float, std: float, size: List[int], generator: Any = None, dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None) -> List[int]:
+    return size
+
 def aten〇arange〇start_step〡shape(start: float, end: float, step: float = 1, dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None) -> List[int]:
     return upstream_shape_functions.arange_start_step(start, end, step, dtype, layout, device, pin_memory)
 
@@ -6107,6 +6110,15 @@ def aten〇randint〇low〡dtype(low: int, high: int, size: List[int], dtype: Op
                        ErrorInvocation(size=[1], dtype=torch.int32),
                        Invocation(size=[1], dtype=torch.complex64)])
 def aten〇randn〡dtype(size: List[int], dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None) -> int:
+    if dtype is None:
+        return torch.float32
+    assert not is_integer_dtype(dtype)
+    return dtype
+
+@check_dtype_function([Invocation(mean=0.0, std=1.0, size=[1]),
+                       Invocation(mean=0.0, std=1.0, size=[1], dtype=torch.float32),
+                       ErrorInvocation(mean=0.0, std=1.0, size=[1], dtype=torch.int32)])
+def aten〇normal〇float_float〡dtype(mean: float, std: float, size: List[int], generator: Any = None, dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None) -> int:
     if dtype is None:
         return torch.float32
     assert not is_integer_dtype(dtype)

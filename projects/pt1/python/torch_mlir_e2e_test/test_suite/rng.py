@@ -792,3 +792,26 @@ class NormalFunctionalModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: NormalFunctionalModule())
 def NormalFunctionalModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(2048, 4096).double())
+
+
+class NormalFloatFloatModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float64, True),
+        ]
+    )
+    def forward(self, x):
+        a = torch.ops.aten.normal(-5.0, 2.0, x.shape)
+        mean = torch.mean(a)
+        std = torch.std(a)
+        return mean, std
+
+
+@register_test_case(module_factory=lambda: NormalFloatFloatModule())
+def NormalFloatFloatModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2048, 4096).double())

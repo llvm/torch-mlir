@@ -7824,6 +7824,36 @@ def Torch_AtenNormalFunctionalOp : Torch_Op<"aten.normal_functional", [
   }];
 }
 
+def Torch_AtenNormalFloatFloatOp : Torch_Op<"aten.normal.float_float", [
+    AllowsTypeRefinement,
+    HasValueSemantics,
+    ReadOnly
+  ]> {
+  let summary = "Generated op for `aten::normal.float_float : (float, float, int[], Generator?, int?, int?, Device?, bool?) -> (Tensor)`";
+  let arguments = (ins
+    Torch_FloatType:$mean,
+    Torch_FloatType:$std,
+    AnyTorchListOfTorchIntType:$size,
+    AnyTorchOptionalGeneratorType:$generator,
+    AnyTorchOptionalIntType:$dtype,
+    AnyTorchOptionalIntType:$layout,
+    AnyTorchOptionalDeviceType:$device,
+    AnyTorchOptionalBoolType:$pin_memory
+  );
+  let results = (outs
+    AnyTorchOptionalTensorType:$result
+  );
+  let hasCustomAssemblyFormat = 1;
+  let extraClassDefinition = [{
+    ParseResult AtenNormalFloatFloatOp::parse(OpAsmParser &parser, OperationState &result) {
+      return parseDefaultTorchOp(parser, result, 8, 1);
+    }
+    void AtenNormalFloatFloatOp::print(OpAsmPrinter &printer) {
+      printDefaultTorchOp(printer, *this, 8, 1);
+    }
+  }];
+}
+
 def Torch_AtenNativeLayerNormOp : Torch_Op<"aten.native_layer_norm", [
     AllowsTypeRefinement,
     HasValueSemantics,

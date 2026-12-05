@@ -8095,6 +8095,34 @@ public:
   }
 };
 
+// aten.normal.float_float(mean, std, size) = randn(size) * std + mean.
+class DecomposeAtenNormalFloatFloatOp
+    : public OpRewritePattern<AtenNormalFloatFloatOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(AtenNormalFloatFloatOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!isa<Torch::NoneType>(op.getGenerator().getType()))
+      return rewriter.notifyMatchFailure(
+          op, "The generator has to be None because only global default "
+              "generator is supported");
+
+    Location loc = op.getLoc();
+    Type resultType = op.getType();
+
+    Value randN = AtenRandnOp::create(rewriter, loc, resultType, op.getSize(),
+                                      op.getDtype(), op.getLayout(),
+                                      op.getDevice(), op.getPinMemory());
+    Value one =
+        ConstantFloatOp::create(rewriter, loc, rewriter.getF64FloatAttr(1.0));
+    Value stdRandN =
+        AtenMulScalarOp::create(rewriter, loc, resultType, randN, op.getStd());
+    rewriter.replaceOpWithNewOp<AtenAddScalarOp>(op, resultType, stdRandN,
+                                                 op.getMean(), /*alpha=*/one);
+    return success();
+  }
+};
+
 template <typename OpTy, typename T1T2Op>
 class DecomposeAtenAddCLikeOp : public OpRewritePattern<OpTy> {
   using OpRewritePattern<OpTy>::OpRewritePattern;
@@ -14386,6 +14414,7 @@ public:
     addPatternIfTargetOpIsIllegal<DecomposeAtenRandnGeneratorOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenRandnLikeOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenNormalFunctionalOp>(patterns);
+    addPatternIfTargetOpIsIllegal<DecomposeAtenNormalFloatFloatOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenVarMeanOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenEluOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenFakeQuantizePerTensorAffineOp>(
