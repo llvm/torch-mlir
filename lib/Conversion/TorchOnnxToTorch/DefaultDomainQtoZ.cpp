@@ -62,7 +62,10 @@ LogicalResult reduceOpImpl(OpBinder binder, ConversionPatternRewriter &rewriter,
       // if the shapes are equal, none of the dims is reduced
       if (llvm::equal(inputShape, resultShape)) {
         // simply fill in the op and return
-        rewriter.replaceOp(binder.op, data);
+        if (!isIntermediateOp)
+          rewriter.replaceOp(binder.op, data);
+        else
+          storeResult = data;
         return success();
       }
       if (areAllElementsDistinct(inputShape)) {
