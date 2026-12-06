@@ -1577,6 +1577,23 @@ public:
       }
     }
 
+    // TOSA equal op doesn't support i1 inputs. Use logical ops for bool
+    // tensors. Inequality is XOR. Equality is the negation of inequality.
+    if constexpr (std::is_same_v<TosaOpT, tosa::EqualOp>) {
+      if (tosa::isI1Type(lhs.getType()) &&
+          tosa::isI1Type(rhsTensor.getType())) {
+        auto different = tosa::LogicalXorOp::create(rewriter, op.getLoc(),
+                                                    resultTy, lhs, rhsTensor);
+        if constexpr (std::is_same_v<AtenOpT, AtenNeTensorOp>) {
+          rewriter.replaceOp(op, different.getResult());
+        } else {
+          rewriter.replaceOpWithNewOp<tosa::LogicalNotOp>(
+              op, resultTy, different.getResult());
+        }
+        return success();
+      }
+    }
+
     auto resultOp = TosaOpT::create(rewriter, op.getLoc(), resultTy,
                                     (swapLhsRhs ? rhsTensor : lhs),
                                     (swapLhsRhs ? lhs : rhsTensor));
