@@ -2741,23 +2741,29 @@ func.func @test_mwm(%arg0: !torch.vtensor<[],si64>, %arg1: !torch.vtensor<[],si6
 
 // -----
 
+// A first prompt over an empty past cache attends to the new keys and values,
+// which are also the present caches.
 // CHECK-LABEL: func.func @test_group_query_attention
+// CHECK:      %[[NONE:.+]] = torch.constant.none
+// CHECK:      %[[FALSE:.+]] = torch.constant.bool false
+// CHECK:      %[[Q_HEADS:.+]] = torch.aten.unflatten.int %arg0, {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
+// CHECK:      %[[Q:.+]] = torch.aten.transpose.int %[[Q_HEADS]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
+// CHECK:      %[[K_HEADS:.+]] = torch.aten.unflatten.int %arg1,
+// CHECK:      %[[K:.+]] = torch.aten.transpose.int %[[K_HEADS]],
+// CHECK:      %[[V_HEADS:.+]] = torch.aten.unflatten.int %arg2,
+// CHECK:      %[[V:.+]] = torch.aten.transpose.int %[[V_HEADS]],
+// CHECK-NOT:  torch.aten.scatter.src
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor
+// CHECK:      %[[DROPOUT:.+]] = torch.constant.float 0.000000e+00
+// CHECK:      %[[ATTENTION:.+]] = torch.aten.scaled_dot_product_attention %[[Q]], %[[K]], %[[V]], %[[VALID]], %[[DROPOUT]], %[[FALSE]], %[[NONE]], %{{.+}} :
+// CHECK-DAG:  %[[DIM1:.+]] = torch.constant.int 1{{$}}
+// CHECK-DAG:  %[[DIM2:.+]] = torch.constant.int 2{{$}}
+// CHECK:      %[[OUT_HEADS:.+]] = torch.aten.transpose.int %[[ATTENTION]], %[[DIM1]], %[[DIM2]] : {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
+// CHECK-DAG:  %[[FLAT_START:.+]] = torch.constant.int 2{{$}}
+// CHECK-DAG:  %[[FLAT_END:.+]] = torch.constant.int 3{{$}}
+// CHECK:      %[[OUTPUT:.+]] = torch.aten.flatten.using_ints %[[OUT_HEADS]], %[[FLAT_START]], %[[FLAT_END]] : {{.*}} -> !torch.vtensor<[1,1,16],f32>
+// CHECK:      return %[[OUTPUT]], %[[K]], %[[V]] :
 func.func @test_group_query_attention(%arg0: !torch.vtensor<[1,1,16],f32>, %arg1: !torch.vtensor<[1,1,16],f32>, %arg2: !torch.vtensor<[1,1,16],f32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[Q_RESHAPE:.+]] = torch.aten.unflatten.int %arg0, {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int %[[Q_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_RESHAPE:.+]] = torch.aten.unflatten.int %arg1, {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int %[[K_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_RESHAPE:.+]] = torch.aten.unflatten.int %arg2, {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int %[[V_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[MASK:.+]] = torch.aten.le.Tensor {{.*}} -> !torch.vtensor<[1,1,1],i1>
-  // CHECK: %[[MASK_RESHAPE:.+]] = torch.aten.unsqueeze %[[MASK]], {{.*}} -> !torch.vtensor<[1,1,1,1],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[K_SCATTER]], %[[V_SCATTER]], %[[MASK_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[OUT_TRANSPOSE:.+]] = torch.aten.transpose.int %[[OUTPUT]], {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[OUT_RESHAPE:.+]] = torch.aten.flatten.using_ints %[[OUT_TRANSPOSE]], {{.*}} -> !torch.vtensor<[1,1,16],f32>
   %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
   %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
   %2 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
@@ -2768,26 +2774,36 @@ func.func @test_group_query_attention(%arg0: !torch.vtensor<[1,1,16],f32>, %arg1
 
 // -----
 
-// Test GQA with dynamic sequence length
+// scaled_dot_product_attention keeps the f16 query dtype and leaves the
+// accumulation type to the attention lowering.
+// CHECK-LABEL: func.func @test_group_query_attention_f16
+// CHECK-NOT:   f32
+// CHECK:       torch.aten.scaled_dot_product_attention {{.*}} : !torch.vtensor<[1,2,1,8],f16>, !torch.vtensor<[1,2,1,8],f16>, !torch.vtensor<[1,2,1,8],f16>, {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
+// CHECK-NOT:   f32
+// CHECK:       return
+func.func @test_group_query_attention_f16(%arg0: !torch.vtensor<[1,1,16],f16>, %arg1: !torch.vtensor<[1,1,16],f16>, %arg2: !torch.vtensor<[1,1,16],f16>) -> (!torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,1,8],f16>, !torch.vtensor<[1,2,1,8],f16>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf16>} : () -> !torch.vtensor<[1,2,0,8],f16>
+  %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf16>} : () -> !torch.vtensor<[1,2,0,8],f16>
+  %2 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %3 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %4:3 = torch.operator "onnx.GroupQueryAttention"(%arg0, %arg1, %arg2, %0, %1, %2, %3) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,0,8],f16>, !torch.vtensor<[1,2,0,8],f16>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,1,8],f16>, !torch.vtensor<[1,2,1,8],f16>)
+  return %4#0, %4#1, %4#2 : !torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,1,8],f16>, !torch.vtensor<[1,2,1,8],f16>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @test_group_query_attention_dynamic_seq
+// CHECK:      %[[TOTAL_SEQ_LEN_1D:.+]] = torch.vtensor.literal(dense<1> : tensor<1xsi32>)
+// CHECK:      %[[SEQ_LEN:.+]] = torch.aten.size.int %arg0, %{{.+}} : !torch.vtensor<[1,?,16],f32>
+// CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %[[TOTAL_SEQ_LEN_1D]], {{.*}} -> !torch.vtensor<[],si32>
+// CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar
+// CHECK:      torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN]] :
+// CHECK:      torch.aten.sub.Scalar %[[TOTAL]], %[[SEQ_LEN]], %{{.+}} :
+// CHECK:      %[[QUERY_ROWS:.+]] = torch.aten.arange %[[SEQ_LEN]],
+// CHECK:      torch.aten.view %[[QUERY_ROWS]], {{.*}} -> !torch.vtensor<[1,1,?,1],si64>
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[1,1,?,?],i1>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %[[VALID]], {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
 func.func @test_group_query_attention_dynamic_seq(%arg0: !torch.vtensor<[1,?,16],f32>, %arg1: !torch.vtensor<[1,?,16],f32>, %arg2: !torch.vtensor<[1,?,16],f32>) -> (!torch.vtensor<[1,?,16],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,?,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[PAST_KEY:.+]] = torch.vtensor.literal(dense<> : tensor<1x2x0x8xf32>) : !torch.vtensor<[1,2,0,8],f32>
-  // CHECK: %[[PAST_VALUE:.+]] = torch.vtensor.literal(dense<> : tensor<1x2x0x8xf32>) : !torch.vtensor<[1,2,0,8],f32>
-  // CHECK: %[[SEQ_LEN:.+]] = torch.aten.size.int %arg0, {{.*}} : !torch.vtensor<[1,?,16],f32>, !torch.int -> !torch.int
-  // CHECK: %[[Q_RESHAPE:.+]] = torch.aten.unflatten.int %arg0, {{.*}} -> !torch.vtensor<[1,?,2,8],f32>
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int %[[Q_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
-  // CHECK: %[[K_RESHAPE:.+]] = torch.aten.unflatten.int %arg1, {{.*}} -> !torch.vtensor<[1,?,2,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int %[[K_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
-  // CHECK: %[[V_RESHAPE:.+]] = torch.aten.unflatten.int %arg2, {{.*}} -> !torch.vtensor<[1,?,2,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int %[[V_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
-  // CHECK: %[[PAD_KEY:.+]] = torch.aten.constant_pad_nd %[[PAST_KEY]], {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
-  // CHECK: %[[PAD_VALUE:.+]] = torch.aten.constant_pad_nd %[[PAST_VALUE]], {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
-  // CHECK: %[[PRESENT_KEY:.+]] = torch.aten.scatter.src %[[PAD_KEY]], {{.*}}, %[[K_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
-  // CHECK: %[[PRESENT_VALUE:.+]] = torch.aten.scatter.src %[[PAD_VALUE]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
-  // CHECK: %[[MASK:.+]] = torch.aten.unsqueeze {{.*}} -> !torch.vtensor<[1,1,?,?],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[PRESENT_KEY]], %[[PRESENT_VALUE]], %[[MASK]], {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
-  // CHECK: %[[OUT_TRANSPOSE:.+]] = torch.aten.transpose.int %[[OUTPUT]], {{.*}} -> !torch.vtensor<[1,?,2,8],f32>
-  // CHECK: %[[OUT_RESHAPE:.+]] = torch.aten.flatten.using_ints %[[OUT_TRANSPOSE]], {{.*}} -> !torch.vtensor<[1,?,16],f32>
   %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
   %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
   %2 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
@@ -2798,134 +2814,276 @@ func.func @test_group_query_attention_dynamic_seq(%arg0: !torch.vtensor<[1,?,16]
 
 // -----
 
-// Test GQA with dynamic batch and sequence dimensions
 // CHECK-LABEL: func.func @test_group_query_attention_dynamic_batch_seq
+// CHECK:      %[[FALSE:.+]] = torch.constant.bool false
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: %[[BATCH_DIM:.+]] = torch.constant.int 0{{$}}
+// CHECK-NEXT: %[[BATCH:.+]] = torch.aten.size.int %arg0, %[[BATCH_DIM]] :
+// CHECK:      %[[KEY_LEN:.+]] = torch.aten.size.int %arg1,
+// CHECK:      %[[WRITE_ROWS:.+]] = torch.aten.add.Tensor %{{.+}}, %{{.+}}, %[[ONE]] : {{.*}} -> !torch.vtensor<[?,1,?,1],si64>
+// CHECK:      %[[INDEX_SHAPE:.+]] = torch.prim.ListConstruct %[[BATCH]], %{{.+}}, %[[KEY_LEN]], %{{.+}} :
+// CHECK:      %[[INDEX:.+]] = torch.aten.expand %[[WRITE_ROWS]], %[[INDEX_SHAPE]], %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],si64>
+// CHECK:      torch.aten.scatter.src %{{.+}}, %{{.+}}, %[[INDEX]], %{{.+}} : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[?,1,?,?],i1>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %[[VALID]], {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
 func.func @test_group_query_attention_dynamic_batch_seq(%arg0: !torch.vtensor<[?,?,16],f32>, %arg1: !torch.vtensor<[?,?,16],f32>, %arg2: !torch.vtensor<[?,?,16],f32>, %past_key: !torch.vtensor<[?,2,0,8],f32>, %past_value: !torch.vtensor<[?,2,0,8],f32>, %seqlens_k: !torch.vtensor<[?],si32>, %total_seq_length: !torch.vtensor<[?],si32>) -> (!torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[BATCH:.+]] = torch.aten.size.int %arg0, {{.*}} : !torch.vtensor<[?,?,16],f32>, !torch.int -> !torch.int
-  // CHECK: %[[SEQ_LEN:.+]] = torch.aten.size.int %arg0, {{.*}} : !torch.vtensor<[?,?,16],f32>, !torch.int -> !torch.int
-  // CHECK: %[[Q_RESHAPE:.+]] = torch.aten.unflatten.int %arg0, {{.*}} -> !torch.vtensor<[?,?,2,8],f32>
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int %[[Q_RESHAPE]], {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-  // CHECK: %[[K_RESHAPE:.+]] = torch.aten.unflatten.int %arg1, {{.*}} -> !torch.vtensor<[?,?,2,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int %[[K_RESHAPE]], {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-  // CHECK: %[[V_RESHAPE:.+]] = torch.aten.unflatten.int %arg2, {{.*}} -> !torch.vtensor<[?,?,2,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int %[[V_RESHAPE]], {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-  // CHECK: %[[PAD_KEY:.+]] = torch.aten.constant_pad_nd %arg3, {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-  // CHECK: %[[PAD_VALUE:.+]] = torch.aten.constant_pad_nd %arg4, {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-  // CHECK: %[[PRESENT_KEY:.+]] = torch.aten.scatter.src %[[PAD_KEY]], {{.*}}, %[[K_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-  // CHECK: %[[PRESENT_VALUE:.+]] = torch.aten.scatter.src %[[PAD_VALUE]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-  // CHECK: %[[MASK:.+]] = torch.aten.unsqueeze {{.*}} -> !torch.vtensor<[?,1,?,?],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[PRESENT_KEY]], %[[PRESENT_VALUE]], %[[MASK]], {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-  // CHECK: %[[OUT_TRANSPOSE:.+]] = torch.aten.transpose.int %[[OUTPUT]], {{.*}} -> !torch.vtensor<[?,?,2,8],f32>
-  // CHECK: %[[OUT_RESHAPE:.+]] = torch.aten.flatten.using_ints %[[OUT_TRANSPOSE]], {{.*}} -> !torch.vtensor<[?,?,16],f32>
   %4:3 = torch.operator "onnx.GroupQueryAttention"(%arg0, %arg1, %arg2, %past_key, %past_value, %seqlens_k, %total_seq_length) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,2,0,8],f32>, !torch.vtensor<[?,2,0,8],f32>, !torch.vtensor<[?],si32>, !torch.vtensor<[?],si32>) -> (!torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>)
   return %4#0, %4#1, %4#2 : !torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>
 }
 
 // -----
 
+// Without a static present length, the present cache holds
+// max(total_sequence_length, past length) rows. A key of dynamic length may
+// be empty at runtime, which keeps all tokens of the past cache.
+// CHECK-LABEL: func.func @test_group_query_attention_dynamic
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %arg6, %[[ZERO]], %[[ZERO]] :
+// CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar
+// CHECK:      %[[PAST_TOKENS:.+]] = torch.aten.where.ScalarSelf
+// CHECK:      %[[PAST_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[PAST_LEN:.+]] = torch.aten.size.int %arg3, %[[PAST_DIM]] :
+// CHECK:      %[[KEY_DIM:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: %[[KEY_LEN:.+]] = torch.aten.size.int %arg1, %[[KEY_DIM]] :
+// CHECK:      %[[KEY_ROWS:.+]] = torch.prim.NumToTensor.Scalar %[[KEY_LEN]] :
+// CHECK:      %[[IS_SHARED_KV:.+]] = torch.aten.eq.Scalar %[[KEY_ROWS]], %[[ZERO]] :
+// CHECK:      %[[KEPT:.+]] = torch.aten.where.self %[[IS_SHARED_KV]], %[[TOTAL]], %[[PAST_TOKENS]] :
+// CHECK:      %[[TOTAL_SEQ_LEN_INT:.+]] = torch.aten.item %[[TOTAL_SEQ_LEN]] :
+// CHECK:      %[[PRESENT_LEN:.+]] = torch.prim.max.int %[[TOTAL_SEQ_LEN_INT]], %[[PAST_LEN]] :
+// CHECK:      %[[PAD_ROWS:.+]] = torch.aten.sub.int %[[PRESENT_LEN]], %[[PAST_LEN]] :
+// CHECK:      %[[KEPT_4D:.+]] = torch.aten.view %[[KEPT]],
+// CHECK:      torch.aten.lt.Tensor %{{.+}}, %[[KEPT_4D]] :
+// CHECK:      %[[PAD:.+]] = torch.prim.ListConstruct %[[ZERO]], %[[ZERO]], %[[ZERO]], %[[PAD_ROWS]] :
+// CHECK:      torch.aten.constant_pad_nd %arg3, %[[PAD]], %{{.+}} : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
+func.func @test_group_query_attention_dynamic(%query: !torch.vtensor<[?,?,32],f32>, %key: !torch.vtensor<[?,?,16],f32>, %value: !torch.vtensor<[?,?,16],f32>, %past_key: !torch.vtensor<[?,2,?,8],f32>, %past_value: !torch.vtensor<[?,2,?,8],f32>, %seqlens_k: !torch.vtensor<[?],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[?,?,32],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[?,?,32],f32>, !torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[?,?,32],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[?,?,32],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>
+}
+
+// -----
+
+// onnxruntime zeroes the present rows that it neither copies from the past
+// nor writes.
+// CHECK-LABEL: func.func @test_group_query_attention_kv_cache
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[PAST_LEN:.+]] = torch.aten.where.ScalarSelf
+// CHECK:      %[[FILL:.+]] = torch.constant.float 0.000000e+00
+// CHECK:      %[[PRESENT_LEN:.+]] = torch.constant.int 5{{$}}
+// CHECK-NEXT: %[[PAD_ROWS:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[ROWS:.+]] = torch.aten.arange %[[PRESENT_LEN]],
+// CHECK:      %[[ROWS_4D:.+]] = torch.aten.view %[[ROWS]], {{.*}} -> !torch.vtensor<[1,1,5,1],si64>
+// CHECK:      %[[KEPT_ROWS:.+]] = torch.aten.view %[[PAST_LEN]],
+// CHECK:      %[[IS_KEPT:.+]] = torch.aten.lt.Tensor %[[ROWS_4D]], %[[KEPT_ROWS]] :
+// CHECK:      %[[INDEX:.+]] = torch.aten.expand {{.*}} -> !torch.vtensor<[1,2,1,8],si64>
+// CHECK:      %[[PAD:.+]] = torch.prim.ListConstruct %[[ZERO]], %[[ZERO]], %[[ZERO]], %[[PAD_ROWS]] :
+// CHECK:      %[[K_PADDED:.+]] = torch.aten.constant_pad_nd %arg3, %[[PAD]], %[[FILL]] : {{.*}} -> !torch.vtensor<[1,2,5,8],f32>
+// CHECK:      %[[K_KEPT:.+]] = torch.aten.where.ScalarOther %[[IS_KEPT]], %[[K_PADDED]], %[[FILL]] :
+// CHECK:      %[[ROW_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK:      torch.aten.scatter.src %[[K_KEPT]], %[[ROW_DIM]], %[[INDEX]], %{{.+}} :
+// CHECK:      torch.aten.constant_pad_nd %arg4, %{{.+}}, %[[FILL]] :
+func.func @test_group_query_attention_kv_cache(%query: !torch.vtensor<[1,1,16],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %past_key: !torch.vtensor<[1,2,4,8],f32>, %past_value: !torch.vtensor<[1,2,4,8],f32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %seqlens_k = torch.operator "onnx.Constant"() {torch.onnx.value = dense<4> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<5> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>
+}
+
+// -----
+
+// seqlens_k holds the total length - 1 of each batch entry, so each entry
+// writes its new rows at its own past length. A first prompt
+// (total_sequence_length == sequence length) follows no cached tokens.
+// CHECK-LABEL: func.func @test_group_query_attention_variable_seqlens_k
+// CHECK:      %[[TOTAL_SEQ_LEN_1D:.+]] = torch.vtensor.literal(dense<5> : tensor<1xsi32>)
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %[[TOTAL_SEQ_LEN_1D]], %[[ZERO]], %[[ZERO]] : {{.*}} -> !torch.vtensor<[],si32>
+// CHECK:      %[[SEQLENS:.+]] = torch.aten.to.dtype %arg5, {{.*}} -> !torch.vtensor<[2],si64>
+// CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar %[[SEQLENS]], %[[ONE]], %[[ONE]] :
+// CHECK:      %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN:[^ ,]+]] :
+// CHECK:      %[[PAST:.+]] = torch.aten.sub.Scalar %[[TOTAL]], %[[SEQ_LEN]], %[[ONE]] :
+// CHECK:      %[[CLAMPED:.+]] = torch.aten.clamp_min %[[PAST]], %[[ZERO]] :
+// CHECK:      %[[PAST_LEN:.+]] = torch.aten.where.ScalarSelf %[[IS_FIRST_PROMPT]], %[[ZERO]], %[[CLAMPED]] : {{.*}} -> !torch.vtensor<[2],si64>
+// CHECK:      torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[2,1,5,1],i1>
+// CHECK-DAG:  %[[WRITE_START:.+]] = torch.aten.view %[[PAST_LEN]], {{.*}} -> !torch.vtensor<[2,1,1,1],si64>
+// CHECK-DAG:  %[[NEW_ROWS:.+]] = torch.aten.arange %[[SEQ_LEN]],
+// CHECK-DAG:  %[[NEW_ROWS_4D:.+]] = torch.aten.view %[[NEW_ROWS]], {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
+// CHECK:      %[[WRITE_ROWS:.+]] = torch.aten.add.Tensor %[[WRITE_START]], %[[NEW_ROWS_4D]], %[[ONE]] :
+// CHECK:      %[[INDEX:.+]] = torch.aten.expand %[[WRITE_ROWS]], {{.*}} -> !torch.vtensor<[2,2,1,8],si64>
+// CHECK:      torch.aten.scatter.src %{{.+}}, %{{.+}}, %[[INDEX]], %{{.+}} :
+// CHECK:      torch.aten.scatter.src %{{.+}}, %{{.+}}, %[[INDEX]], %{{.+}} :
+func.func @test_group_query_attention_variable_seqlens_k(%query: !torch.vtensor<[2,1,16],f32>, %key: !torch.vtensor<[2,1,16],f32>, %value: !torch.vtensor<[2,1,16],f32>, %past_key: !torch.vtensor<[2,2,4,8],f32>, %past_value: !torch.vtensor<[2,2,4,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>) -> (!torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,5,8],f32>, !torch.vtensor<[2,2,5,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<5> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,4,8],f32>, !torch.vtensor<[2,2,4,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,5,8],f32>, !torch.vtensor<[2,2,5,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,5,8],f32>, !torch.vtensor<[2,2,5,8],f32>
+}
+
+// -----
+
+// seqlens_k of shape [batch, 1], which older model builders emit.
+// CHECK-LABEL: func.func @test_group_query_attention_seqlens_k_unit_dims
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[FLAT:.+]] = torch.constant.int -1{{$}}
+// CHECK:      %[[SHAPE:.+]] = torch.prim.ListConstruct %[[FLAT]] :
+// CHECK:      %[[SEQLENS:.+]] = torch.aten.view %arg5, %[[SHAPE]] : {{.*}} -> !torch.vtensor<[1],si32>
+// CHECK:      %[[SI64:.+]] = torch.constant.int 4{{$}}
+// CHECK:      %[[SEQLENS_SI64:.+]] = torch.aten.to.dtype %[[SEQLENS]], %[[SI64]], {{.*}} -> !torch.vtensor<[1],si64>
+// CHECK:      torch.aten.add.Scalar %[[SEQLENS_SI64]], %[[ONE]], %[[ONE]] :
+func.func @test_group_query_attention_seqlens_k_unit_dims(%query: !torch.vtensor<[1,1,32],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %past_key: !torch.vtensor<[1,2,3,8],f32>, %past_value: !torch.vtensor<[1,2,3,8],f32>, %seqlens_k: !torch.vtensor<[1,1],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1,1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>
+}
+
+// -----
+
+// Query i reads the rows before past length + i + 1.
+// CHECK-LABEL: func.func @test_group_query_attention_prefill_mask_shape
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[SEQ_LEN:.+]] = torch.constant.int 2{{$}}
+// CHECK:      %[[PAST_LEN:.+]] = torch.aten.where.ScalarSelf
+// CHECK:      %[[COLUMNS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,1,1,5],si64>
+// CHECK-DAG:  %[[QUERY_ROWS:.+]] = torch.aten.arange %[[SEQ_LEN]],
+// CHECK-DAG:  %[[QUERY_ROWS_4D:.+]] = torch.aten.view %[[QUERY_ROWS]], {{.*}} -> !torch.vtensor<[1,1,2,1],si64>
+// CHECK-DAG:  %[[PAST_4D:.+]] = torch.aten.view %[[PAST_LEN]], {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
+// CHECK-DAG:  %[[QUERY_ENDS:.+]] = torch.aten.add.Scalar %[[QUERY_ROWS_4D]], %[[ONE]], %[[ONE]] :
+// CHECK:      %[[CAUSAL_END:.+]] = torch.aten.add.Tensor %[[PAST_4D]], %[[QUERY_ENDS]], %[[ONE]] :
+// CHECK:      %[[END:.+]] = torch.aten.minimum %[[CAUSAL_END]], %{{.+}} :
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor %[[COLUMNS]], %[[END]] : {{.*}} -> !torch.vtensor<[1,1,2,5],i1>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %[[VALID]],
+func.func @test_group_query_attention_prefill_mask_shape(%query: !torch.vtensor<[1,2,16],f32>, %key: !torch.vtensor<[1,2,16],f32>, %value: !torch.vtensor<[1,2,16],f32>, %past_key: !torch.vtensor<[1,2,3,8],f32>, %past_value: !torch.vtensor<[1,2,3,8],f32>) -> (!torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %seqlens_k = torch.operator "onnx.Constant"() {torch.onnx.value = dense<4> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<5> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>
+}
+
+// -----
+
+// The buffer rows from seqlens_k + 1 on hold no token and are masked.
+// CHECK-LABEL: func.func @test_group_query_attention_seqlens_k_mask
+// CHECK:      %[[SEQLENS_K:.+]] = torch.vtensor.literal(dense<6> : tensor<1xsi32>)
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[SEQLENS:.+]] = torch.aten.to.dtype %[[SEQLENS_K]],
+// CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar %[[SEQLENS]], %[[ONE]], %[[ONE]] :
+// CHECK:      %[[PRESENT_LEN:.+]] = torch.constant.int 7{{$}}
+// CHECK:      %[[ROWS:.+]] = torch.aten.arange %[[PRESENT_LEN]],
+// CHECK:      %[[COLUMNS:.+]] = torch.aten.view %[[ROWS]], {{.*}} -> !torch.vtensor<[1,1,1,7],si64>
+// CHECK:      %[[TOTAL_END:.+]] = torch.aten.view %[[TOTAL]], {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
+// CHECK:      %[[END:.+]] = torch.aten.minimum %{{.+}}, %[[TOTAL_END]] : {{.*}} -> !torch.vtensor<[1,1,4,1],si64>
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor %[[COLUMNS]], %[[END]] : {{.*}} -> !torch.vtensor<[1,1,4,7],i1>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %[[VALID]],
+func.func @test_group_query_attention_seqlens_k_mask(%query: !torch.vtensor<[1,4,16],f32>, %key: !torch.vtensor<[1,4,16],f32>, %value: !torch.vtensor<[1,4,16],f32>, %past_key: !torch.vtensor<[1,2,3,8],f32>, %past_value: !torch.vtensor<[1,2,3,8],f32>) -> (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %seqlens_k = torch.operator "onnx.Constant"() {torch.onnx.value = dense<6> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<7> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>
+}
+
+// -----
+
+// Without position_ids, the positions count up from the past length of each
+// batch entry.
 // CHECK-LABEL: func.func @test_group_query_attention_with_rotary_embedding
-func.func @test_group_query_attention_with_rotary_embedding(%query: !torch.vtensor<[1,1,16],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %cos_cache: !torch.vtensor<[2,4],f32>, %sin_cache: !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q_TRANSPOSE]], {{.*}} %arg3, %arg4, {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_ROTARY:.+]] = torch.onnx.rotary_embedding %[[K_TRANSPOSE]], {{.*}} %arg3, %arg4, {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_ROTARY]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[MASK:.+]] = torch.aten.le.Tensor {{.*}} -> !torch.vtensor<[1,1,1],i1>
-  // CHECK: %[[MASK_RESHAPE:.+]] = torch.aten.unsqueeze %[[MASK]], {{.*}} -> !torch.vtensor<[1,1,1,1],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_ROTARY]], %[[K_SCATTER]], %[[V_SCATTER]], %[[MASK_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[OUT_TRANSPOSE:.+]] = torch.aten.transpose.int %[[OUTPUT]], {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[OUT_RESHAPE:.+]] = torch.aten.flatten.using_ints %[[OUT_TRANSPOSE]], {{.*}} -> !torch.vtensor<[1,1,16],f32>
-  %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
-  %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[Q:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,16],f32>
+// CHECK:      %[[K:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,16],f32>
+// CHECK:      %[[V:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,16],f32>
+// CHECK:      torch.aten.eq.Scalar %{{.+}}, %[[SEQ_LEN:[^ ,]+]] :
+// CHECK:      %[[PAST_LEN:.+]] = torch.aten.where.ScalarSelf
+// CHECK-DAG:  %[[STEPS:.+]] = torch.aten.arange %[[SEQ_LEN]],
+// CHECK-DAG:  %[[STEPS_2D:.+]] = torch.aten.view %[[STEPS]], {{.*}} -> !torch.vtensor<[1,1],si64>
+// CHECK-DAG:  %[[PAST_2D:.+]] = torch.aten.view %[[PAST_LEN]], {{.*}} -> !torch.vtensor<[1,1],si64>
+// CHECK:      %[[POSITIONS:.+]] = torch.aten.add.Tensor %[[PAST_2D]], %[[STEPS_2D]], %[[ONE]] :
+// CHECK:      %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q]], %[[POSITIONS]], %arg3, %arg4,
+// CHECK:      %[[K_ROTARY:.+]] = torch.onnx.rotary_embedding %[[K]], %[[POSITIONS]], %arg3, %arg4,
+// CHECK:      torch.aten.scaled_dot_product_attention %[[Q_ROTARY]], %[[K_ROTARY]], %[[V]],
+func.func @test_group_query_attention_with_rotary_embedding(%query: !torch.vtensor<[1,1,32],f32>, %key: !torch.vtensor<[1,1,32],f32>, %value: !torch.vtensor<[1,1,32],f32>, %cos_cache: !torch.vtensor<[2,8],f32>, %sin_cache: !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x16xf32>} : () -> !torch.vtensor<[1,2,0,16],f32>
+  %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x16xf32>} : () -> !torch.vtensor<[1,2,0,16],f32>
   %2 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
   %3 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
   %none = torch.constant.none
-  %4:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %0, %1, %2, %3, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
-  return %4#0, %4#1, %4#2 : !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+  %4:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %0, %1, %2, %3, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,8],f32>, !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>)
+  return %4#0, %4#1, %4#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>
 }
 
 // -----
 
-// Test GroupQueryAttention with packed QKV input and rotary embedding
-// packed_qkv shape: [batch, seq, num_heads*head_size + 2*kv_num_heads*head_size]
-// num_heads=4, kv_num_heads=2 so Q slice [1,1,32] differs from K/V slices [1,1,16]
-// CHECK-LABEL: func.func @test_group_query_attention_packed_qkv_rotary
-func.func @test_group_query_attention_packed_qkv_rotary(%packed_qkv: !torch.vtensor<[1,1,64],f32>, %past_key: !torch.vtensor<[1,2,0,8],f32>, %past_value: !torch.vtensor<[1,2,0,8],f32>, %cos_cache: !torch.vtensor<[2,4],f32>, %sin_cache: !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // Q slice is [1,1,32] (num_heads*head_size=4*8), K/V are [1,1,16] (kv_num_heads*head_size=2*8)
-  // CHECK: %[[Q_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,32],f32>
-  // CHECK: %[[K_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,16],f32>
-  // CHECK: %[[V_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,16],f32>
-  // CHECK: %[[Q_RESHAPE:.+]] = torch.aten.unflatten.int %[[Q_SLICE]], {{.*}} -> !torch.vtensor<[1,1,4,8],f32>
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int %[[Q_RESHAPE]], {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
-  // CHECK: %[[K_RESHAPE:.+]] = torch.aten.unflatten.int %[[K_SLICE]], {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int %[[K_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_RESHAPE:.+]] = torch.aten.unflatten.int %[[V_SLICE]], {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int %[[V_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q_TRANSPOSE]], {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
-  // CHECK: %[[K_ROTARY:.+]] = torch.onnx.rotary_embedding %[[K_TRANSPOSE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd %arg1, {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd %arg2, {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_ROTARY]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_ROTARY]], %[[K_SCATTER]], %[[V_SCATTER]], {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
-  %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %none = torch.constant.none
-  %2:3 = torch.operator "onnx.GroupQueryAttention"(%packed_qkv, %none, %none, %past_key, %past_value, %0, %1, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
-  return %2#0, %2#1, %2#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+// cos_cache [2, 8] rotates only the first 16 of the 32 values of each head.
+// The 4 query heads share the 2 KV heads.
+// CHECK-LABEL: func.func @test_group_query_attention_gqa_rotary
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[Q:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,4,1,32],f32>
+// CHECK:      %[[K:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,32],f32>
+// CHECK:      %[[INTERLEAVED:.+]] = torch.constant.int 0{{$}}
+// CHECK-NEXT: %[[ROTARY_DIM:.+]] = torch.constant.int 16{{$}}
+// CHECK-NEXT: %[[SCALE:.+]] = torch.constant.float 1.000000e+00
+// CHECK-NEXT: %[[HEADS:.+]] = torch.constant.int 4{{$}}
+// CHECK-NEXT: %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q]], %{{.+}}, %arg3, %arg4, %[[INTERLEAVED]], %[[ZERO]], %[[HEADS]], %[[ROTARY_DIM]], %[[SCALE]] :
+// CHECK-NEXT: %[[KV_HEADS:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: torch.onnx.rotary_embedding %[[K]], %{{.+}}, %arg3, %arg4, %[[INTERLEAVED]], %[[ZERO]], %[[KV_HEADS]], %[[ROTARY_DIM]], %[[SCALE]] :
+// CHECK:      %[[ENABLE_GQA:.+]] = torch.constant.bool true
+// CHECK:      torch.aten.scaled_dot_product_attention %[[Q_ROTARY]], {{.*}}, %[[ENABLE_GQA]] : !torch.vtensor<[1,4,1,32],f32>, !torch.vtensor<[1,2,1,32],f32>, !torch.vtensor<[1,2,1,32],f32>,
+func.func @test_group_query_attention_gqa_rotary(%query: !torch.vtensor<[1,1,128],f32>, %key: !torch.vtensor<[1,1,64],f32>, %value: !torch.vtensor<[1,1,64],f32>, %cos_cache: !torch.vtensor<[2,8],f32>, %sin_cache: !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,128],f32>, !torch.vtensor<[1,2,1,32],f32>, !torch.vtensor<[1,2,1,32],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x32xf32>} : () -> !torch.vtensor<[1,2,0,32],f32>
+  %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x32xf32>} : () -> !torch.vtensor<[1,2,0,32],f32>
+  %2 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %3 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %4:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %0, %1, %2, %3, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,128],f32>, !torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,0,32],f32>, !torch.vtensor<[1,2,0,32],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,8],f32>, !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,128],f32>, !torch.vtensor<[1,2,1,32],f32>, !torch.vtensor<[1,2,1,32],f32>)
+  return %4#0, %4#1, %4#2 : !torch.vtensor<[1,1,128],f32>, !torch.vtensor<[1,2,1,32],f32>, !torch.vtensor<[1,2,1,32],f32>
 }
 
 // -----
 
-// Test GroupQueryAttention with packed QKV and dynamic dimensions
-// CHECK-LABEL: func.func @test_group_query_attention_packed_qkv_dynamic
-func.func @test_group_query_attention_packed_qkv_dynamic(%packed_qkv: !torch.vtensor<[?,?,6144],f32>, %past_key: !torch.vtensor<[?,8,?,128],f32>, %past_value: !torch.vtensor<[?,8,?,128],f32>, %seqlens_k: !torch.vtensor<[?],si32>, %total_seq_len: !torch.vtensor<[],si32>, %cos_cache: !torch.vtensor<[131072,64],f32>, %sin_cache: !torch.vtensor<[131072,64],f32>) -> (!torch.vtensor<[?,?,4096],f32>, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?,8,?,128],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[Q_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,4096],f32>
-  // CHECK: %[[K_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,1024],f32>
-  // CHECK: %[[V_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,1024],f32>
-  // CHECK: %[[Q_RESHAPE:.+]] = torch.aten.unflatten.int %[[Q_SLICE]], {{.*}} -> !torch.vtensor<[?,?,32,128],f32>
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int %[[Q_RESHAPE]], {{.*}} -> !torch.vtensor<[?,32,?,128],f32>
-  // CHECK: %[[K_RESHAPE:.+]] = torch.aten.unflatten.int %[[K_SLICE]], {{.*}} -> !torch.vtensor<[?,?,8,128],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int %[[K_RESHAPE]], {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
-  // CHECK: %[[V_RESHAPE:.+]] = torch.aten.unflatten.int %[[V_SLICE]], {{.*}} -> !torch.vtensor<[?,?,8,128],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int %[[V_RESHAPE]], {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
-  // CHECK: %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q_TRANSPOSE]], {{.*}} -> !torch.vtensor<[?,32,?,128],f32>
-  // CHECK: %[[K_ROTARY:.+]] = torch.onnx.rotary_embedding %[[K_TRANSPOSE]], {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd %arg1, {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd %arg2, {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_ROTARY]] : {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_ROTARY]], %[[K_SCATTER]], %[[V_SCATTER]], {{.*}} -> !torch.vtensor<[?,32,?,128],f32>
-  %none = torch.constant.none
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%packed_qkv, %none, %none, %past_key, %past_value, %seqlens_k, %total_seq_len, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 8 : si64, torch.onnx.num_heads = 32 : si64, torch.onnx.do_rotary = 1 : si64, torch.onnx.smooth_softmax = -1 : si64, torch.onnx.scale = 8.838835e-02 : f32} : (!torch.vtensor<[?,?,6144],f32>, !torch.none, !torch.none, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?],si32>, !torch.vtensor<[],si32>, !torch.vtensor<[131072,64],f32>, !torch.vtensor<[131072,64],f32>) -> (!torch.vtensor<[?,?,4096],f32>, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?,8,?,128],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[?,?,4096],f32>, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?,8,?,128],f32>
+// onnxruntime reads the first batch * sequence_length position_ids in order,
+// also from a wider tensor, and on a first prompt (sequence length ==
+// total_sequence_length) only position_ids[0, 0], counting up from it.
+// CHECK-LABEL: func.func @test_group_query_attention_position_ids
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[BATCH:.+]] = torch.constant.int 3{{$}}
+// CHECK:      %[[SEQ_LEN:.+]] = torch.constant.int 2{{$}}
+// CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %arg6, %[[ZERO]], %[[ZERO]] : {{.*}} -> !torch.vtensor<[],si32>
+// CHECK:      %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN]] :
+// CHECK:      %[[STEPS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,2],si64>
+// CHECK-DAG:  %[[ROW_DIM:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[ROW:.+]] = torch.aten.slice.Tensor %arg9, %[[ROW_DIM]], %[[ZERO]], %[[ONE]], %{{.+}} : {{.*}} -> !torch.vtensor<[1,3],si64>
+// CHECK:      %[[FIRST:.+]] = torch.aten.slice.Tensor %[[ROW]], %{{.+}}, %[[ZERO]], %[[ONE]], %{{.+}} : {{.*}} -> !torch.vtensor<[1,1],si64>
+// CHECK:      %[[FIRST_PROMPT:.+]] = torch.aten.add.Tensor %[[FIRST]], %[[STEPS]], %[[ONE]] : {{.*}} -> !torch.vtensor<[1,2],si64>
+// CHECK:      %[[FLAT:.+]] = torch.aten.flatten.using_ints %arg9, %[[ZERO]], %[[ONE]] :
+// CHECK:      %[[COUNT:.+]] = torch.constant.int 6{{$}}
+// CHECK:      %[[LEADING:.+]] = torch.aten.slice.Tensor %[[FLAT]], %{{.+}}, %[[ZERO]], %[[COUNT]], %{{.+}} :
+// CHECK:      %[[SHAPE:.+]] = torch.prim.ListConstruct %[[BATCH]], %[[SEQ_LEN]] :
+// CHECK:      %[[LATER:.+]] = torch.aten.view %[[LEADING]], %[[SHAPE]] : {{.*}} -> !torch.vtensor<[3,2],si64>
+// CHECK:      %[[POSITIONS:.+]] = torch.aten.where.self %[[IS_FIRST_PROMPT]], %[[FIRST_PROMPT]], %[[LATER]] :
+// CHECK:      torch.onnx.rotary_embedding %{{.+}}, %[[POSITIONS]], %arg7, %arg8,
+func.func @test_group_query_attention_position_ids(%query: !torch.vtensor<[3,2,128],f32>, %key: !torch.vtensor<[3,2,64],f32>, %value: !torch.vtensor<[3,2,64],f32>, %past_key: !torch.vtensor<[3,2,3,32],f32>, %past_value: !torch.vtensor<[3,2,3,32],f32>, %seqlens_k: !torch.vtensor<[3],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %cos_cache: !torch.vtensor<[8,16],f32>, %sin_cache: !torch.vtensor<[8,16],f32>, %position_ids: !torch.vtensor<[3,3],si64>) -> (!torch.vtensor<[3,2,128],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3,2,3,32],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %cos_cache, %sin_cache, %position_ids) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[3,2,128],f32>, !torch.vtensor<[3,2,64],f32>, !torch.vtensor<[3,2,64],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[8,16],f32>, !torch.vtensor<[8,16],f32>, !torch.vtensor<[3,3],si64>) -> (!torch.vtensor<[3,2,128],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3,2,3,32],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[3,2,128],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3,2,3,32],f32>
 }
 
 // -----
 
-// Test GroupQueryAttention with packed QKV but without rotary embedding
-// num_heads=4, kv_num_heads=2 so Q slice [1,1,32] differs from K/V slices [1,1,16]
+// Without key and value, the query holds Q, K and V along the last dim:
+// 4 * 8 query values, then 2 * 8 key and 2 * 8 value values.
 // CHECK-LABEL: func.func @test_group_query_attention_packed_qkv_no_rotary
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[Q_END:.+]] = torch.constant.int 32{{$}}
+// CHECK-NEXT: %[[K_END:.+]] = torch.constant.int 48{{$}}
+// CHECK-NEXT: %[[V_END:.+]] = torch.constant.int 64{{$}}
+// CHECK-NEXT: %[[Q_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[Q_STEP:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: torch.aten.slice.Tensor %arg0, %[[Q_DIM]], %[[ZERO]], %[[Q_END]], %[[Q_STEP]] : {{.*}} -> !torch.vtensor<[1,1,32],f32>
+// CHECK-NEXT: %[[K_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[K_STEP:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: torch.aten.slice.Tensor %arg0, %[[K_DIM]], %[[Q_END]], %[[K_END]], %[[K_STEP]] : {{.*}} -> !torch.vtensor<[1,1,16],f32>
+// CHECK-NEXT: %[[V_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[V_STEP:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: torch.aten.slice.Tensor %arg0, %[[V_DIM]], %[[K_END]], %[[V_END]], %[[V_STEP]] : {{.*}} -> !torch.vtensor<[1,1,16],f32>
+// CHECK-NOT:  torch.onnx.rotary_embedding
+// CHECK:      return
 func.func @test_group_query_attention_packed_qkv_no_rotary(%packed_qkv: !torch.vtensor<[1,1,64],f32>, %past_key: !torch.vtensor<[1,2,0,8],f32>, %past_value: !torch.vtensor<[1,2,0,8],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[Q_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,32],f32>
-  // CHECK: %[[K_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,16],f32>
-  // CHECK: %[[V_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,16],f32>
-  // CHECK: %[[Q_RESHAPE:.+]] = torch.aten.unflatten.int %[[Q_SLICE]], {{.*}} -> !torch.vtensor<[1,1,4,8],f32>
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int %[[Q_RESHAPE]], {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
-  // CHECK: %[[K_RESHAPE:.+]] = torch.aten.unflatten.int %[[K_SLICE]], {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int %[[K_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_RESHAPE:.+]] = torch.aten.unflatten.int %[[V_SLICE]], {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int %[[V_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK-NOT: torch.onnx.rotary_embedding
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd %arg1, {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd %arg2, {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[K_SCATTER]], %[[V_SCATTER]], {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
   %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
   %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
   %none = torch.constant.none
@@ -2935,36 +3093,139 @@ func.func @test_group_query_attention_packed_qkv_no_rotary(%packed_qkv: !torch.v
 
 // -----
 
-// Test GroupQueryAttention with packed QKV, rotary embedding and absent
-// trailing optional inputs (e.g. position_ids, attention_bias), which are
-// imported as torch.constant.none and must be ignored.
-// CHECK-LABEL: func.func @test_group_query_attention_packed_qkv_trailing_none
-func.func @test_group_query_attention_packed_qkv_trailing_none(%packed_qkv: !torch.vtensor<[1,1,64],f32>, %past_key: !torch.vtensor<[1,2,0,8],f32>, %past_value: !torch.vtensor<[1,2,0,8],f32>, %cos_cache: !torch.vtensor<[2,4],f32>, %sin_cache: !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,32],f32>
-  // CHECK: torch.onnx.rotary_embedding
-  // CHECK: torch.aten.scaled_dot_product_attention
-  // CHECK-NOT: onnx.GroupQueryAttention
+// RoPE rotates the query and key parts of the packed input, not the value
+// part.
+// CHECK-LABEL: func.func @test_group_query_attention_packed_qkv_rotary
+// CHECK:      %[[Q_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,64],f32>
+// CHECK:      %[[K_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,32],f32>
+// CHECK:      %[[V_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,32],f32>
+// CHECK:      %[[Q_HEADS:.+]] = torch.aten.unflatten.int %[[Q_SLICE]],
+// CHECK:      %[[Q:.+]] = torch.aten.transpose.int %[[Q_HEADS]],
+// CHECK:      %[[K_HEADS:.+]] = torch.aten.unflatten.int %[[K_SLICE]],
+// CHECK:      %[[K:.+]] = torch.aten.transpose.int %[[K_HEADS]],
+// CHECK:      %[[V_HEADS:.+]] = torch.aten.unflatten.int %[[V_SLICE]],
+// CHECK:      %[[V:.+]] = torch.aten.transpose.int %[[V_HEADS]],
+// CHECK:      %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q]], %{{.+}}, %arg3, %arg4,
+// CHECK:      %[[K_ROTARY:.+]] = torch.onnx.rotary_embedding %[[K]], %{{.+}}, %arg3, %arg4,
+// CHECK:      torch.aten.scaled_dot_product_attention %[[Q_ROTARY]], %[[K_ROTARY]], %[[V]],
+func.func @test_group_query_attention_packed_qkv_rotary(%packed_qkv: !torch.vtensor<[1,1,128],f32>, %past_key: !torch.vtensor<[1,2,0,16],f32>, %past_value: !torch.vtensor<[1,2,0,16],f32>, %cos_cache: !torch.vtensor<[2,8],f32>, %sin_cache: !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
   %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
   %none = torch.constant.none
-  %2:3 = torch.operator "onnx.GroupQueryAttention"(%packed_qkv, %none, %none, %past_key, %past_value, %0, %1, %cos_cache, %sin_cache, %none, %none) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>, !torch.none, !torch.none) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
-  return %2#0, %2#1, %2#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+  %2:3 = torch.operator "onnx.GroupQueryAttention"(%packed_qkv, %none, %none, %past_key, %past_value, %0, %1, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,128],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,8],f32>, !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>)
+  return %2#0, %2#1, %2#2 : !torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>
 }
 
 // -----
 
-// Test GroupQueryAttention with the 12-input layout emitted by the
-// onnxruntime-genai model builder: packed QKV, rotary embedding and empty
-// key, value, position_ids, attention_bias and head_sink inputs.
-// CHECK-LABEL: func.func @test_group_query_attention_genai_layout
-func.func @test_group_query_attention_genai_layout(%packed_qkv: !torch.vtensor<[1,1,64],f32>, %past_key: !torch.vtensor<[1,2,0,8],f32>, %past_value: !torch.vtensor<[1,2,0,8],f32>, %seqlens_k: !torch.vtensor<[1],si32>, %total: !torch.vtensor<[1],si32>, %cos_cache: !torch.vtensor<[2,4],f32>, %sin_cache: !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,32],f32>
-  // CHECK: torch.onnx.rotary_embedding
-  // CHECK: torch.aten.scaled_dot_product_attention
-  // CHECK-NOT: onnx.GroupQueryAttention
+// The packed key always has the query length, so the past cache keeps its
+// first past length rows.
+// CHECK-LABEL: func.func @test_group_query_attention_packed_qkv_dynamic
+// CHECK:      %[[Q_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,4096],f32>
+// CHECK:      torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,1024],f32>
+// CHECK:      torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,1024],f32>
+// CHECK-DAG:  %[[SPLIT_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-DAG:  %[[HEADS:.+]] = torch.constant.int 32{{$}}
+// CHECK-DAG:  %[[HEAD_SIZE:.+]] = torch.constant.int 128{{$}}
+// CHECK-DAG:  %[[SPLIT:.+]] = torch.prim.ListConstruct %[[HEADS]], %[[HEAD_SIZE]] :
+// CHECK:      %[[Q_HEADS:.+]] = torch.aten.unflatten.int %[[Q_SLICE]], %[[SPLIT_DIM]], %[[SPLIT]] : {{.*}} -> !torch.vtensor<[?,?,32,128],f32>
+// CHECK-DAG:  %[[SEQ_DIM:.+]] = torch.constant.int 1{{$}}
+// CHECK-DAG:  %[[HEAD_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK:      torch.aten.transpose.int %[[Q_HEADS]], %[[SEQ_DIM]], %[[HEAD_DIM]] : {{.*}} -> !torch.vtensor<[?,32,?,128],f32>
+// CHECK:      torch.aten.eq.Scalar %arg4, %{{.+}} : !torch.vtensor<[],si32>
+// CHECK:      %[[PAST_LEN:.+]] = torch.aten.where.ScalarSelf
+// CHECK:      %[[KEPT:.+]] = torch.aten.view %[[PAST_LEN]], {{.*}} -> !torch.vtensor<[?,1,1,1],si64>
+// CHECK:      torch.aten.lt.Tensor %{{.+}}, %[[KEPT]] :
+// CHECK:      %[[SCALE:.+]] = torch.constant.float 0.088388353586196899
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %[[SCALE]], %{{.+}} :
+func.func @test_group_query_attention_packed_qkv_dynamic(%packed_qkv: !torch.vtensor<[?,?,6144],f32>, %past_key: !torch.vtensor<[?,8,?,128],f32>, %past_value: !torch.vtensor<[?,8,?,128],f32>, %seqlens_k: !torch.vtensor<[?],si32>, %total_seq_len: !torch.vtensor<[],si32>, %cos_cache: !torch.vtensor<[131072,64],f32>, %sin_cache: !torch.vtensor<[131072,64],f32>) -> (!torch.vtensor<[?,?,4096],f32>, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?,8,?,128],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
   %none = torch.constant.none
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%packed_qkv, %none, %none, %past_key, %past_value, %seqlens_k, %total, %cos_cache, %sin_cache, %none, %none, %none) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64, torch.onnx.rotary_interleaved = 0 : si64, torch.onnx.scale = 0.353553385 : f32, torch.onnx.softcap = 0.000000e+00 : f32, torch.onnx.local_window_size = -1 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>, !torch.none, !torch.none, !torch.none) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%packed_qkv, %none, %none, %past_key, %past_value, %seqlens_k, %total_seq_len, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 8 : si64, torch.onnx.num_heads = 32 : si64, torch.onnx.do_rotary = 1 : si64, torch.onnx.smooth_softmax = -1 : si64, torch.onnx.scale = 8.838835e-02 : f32} : (!torch.vtensor<[?,?,6144],f32>, !torch.none, !torch.none, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?],si32>, !torch.vtensor<[],si32>, !torch.vtensor<[131072,64],f32>, !torch.vtensor<[131072,64],f32>) -> (!torch.vtensor<[?,?,4096],f32>, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?,8,?,128],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[?,?,4096],f32>, !torch.vtensor<[?,8,?,128],f32>, !torch.vtensor<[?,8,?,128],f32>
+}
+
+// -----
+
+// attention_bias covers total_sequence_length = 4 rows of the 8-row cache. It
+// is padded to the cache and masked into a float attention mask.
+// CHECK-LABEL: func.func @test_group_query_attention_attention_bias
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[1,1,1,8],i1>
+// CHECK:      torch.constant.int 4{{$}}
+// CHECK-DAG:  %[[PAD_COLUMNS:.+]] = torch.constant.int 4{{$}}
+// CHECK-DAG:  %[[PAD:.+]] = torch.prim.ListConstruct %[[ZERO]], %[[PAD_COLUMNS]] :
+// CHECK-DAG:  %[[BIAS_FILL:.+]] = torch.constant.float 0.000000e+00
+// CHECK:      %[[BIAS:.+]] = torch.aten.constant_pad_nd %arg7, %[[PAD]], %[[BIAS_FILL]] : {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
+// CHECK:      %[[NEG_INF:.+]] = torch.constant.float 0xFFF0000000000000
+// CHECK:      %[[MASK:.+]] = torch.aten.where.ScalarOther %[[VALID]], %[[BIAS]], %[[NEG_INF]] :
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %[[MASK]],
+func.func @test_group_query_attention_attention_bias(%query: !torch.vtensor<[1,1,32],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %past_key: !torch.vtensor<[1,2,8,8],f32>, %past_value: !torch.vtensor<[1,2,8,8],f32>, %seqlens_k: !torch.vtensor<[1],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %attention_bias: !torch.vtensor<[1,4,1,4],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,8,8],f32>, !torch.vtensor<[1,2,8,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %none = torch.constant.none
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %none, %none, %none, %attention_bias) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,8,8],f32>, !torch.vtensor<[1,2,8,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1,4,1,4],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,8,8],f32>, !torch.vtensor<[1,2,8,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,8,8],f32>, !torch.vtensor<[1,2,8,8],f32>
+}
+
+// -----
+
+// qk_output 2 reports the probabilities over the first
+// total_sequence_length = 4 rows of the 8-row cache. In f16, the scores, their
+// softmax and the weighted sum run in f32 and are rounded once to f16.
+// CHECK-LABEL: func.func @test_group_query_attention_qk_output_after_softmax
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[Q:.+]] = torch.aten.to.dtype {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
+// CHECK:      %[[K_F32:.+]] = torch.aten.to.dtype %[[K_CACHE:[^ ,]+]], {{.*}} -> !torch.vtensor<[1,2,8,8],f32>
+// CHECK:      %[[V_F32:.+]] = torch.aten.to.dtype %[[V_CACHE:[^ ,]+]], {{.*}} -> !torch.vtensor<[1,2,8,8],f32>
+// CHECK:      %[[KEYS_T:.+]] = torch.aten.transpose.int %[[K_F32]], {{.*}} -> !torch.vtensor<[1,2,8,8],f32>
+// CHECK:      %[[Q_SPLIT:.+]] = torch.aten.unflatten.int %[[Q]], {{.*}} -> !torch.vtensor<[1,2,2,1,8],f32>
+// CHECK:      %[[Q_GROUPED:.+]] = torch.aten.flatten.using_ints %[[Q_SPLIT]], {{.*}} -> !torch.vtensor<[1,2,2,8],f32>
+// CHECK:      torch.aten.matmul %[[Q_GROUPED]], %[[KEYS_T]] : {{.*}} -> !torch.vtensor<[1,2,2,8],f32>
+// CHECK:      %[[PROBABILITIES:.+]] = torch.aten.softmax.int {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
+// CHECK:      %[[P_SPLIT:.+]] = torch.aten.unflatten.int %[[PROBABILITIES]], {{.*}} -> !torch.vtensor<[1,2,2,1,8],f32>
+// CHECK:      %[[P_GROUPED:.+]] = torch.aten.flatten.using_ints %[[P_SPLIT]], {{.*}} -> !torch.vtensor<[1,2,2,8],f32>
+// CHECK:      %[[GROUPED_ATTENTION:.+]] = torch.aten.matmul %[[P_GROUPED]], %[[V_F32]] : {{.*}} -> !torch.vtensor<[1,2,2,8],f32>
+// CHECK:      %[[ATTENTION_SPLIT:.+]] = torch.aten.unflatten.int %[[GROUPED_ATTENTION]], {{.*}} -> !torch.vtensor<[1,2,2,1,8],f32>
+// CHECK:      %[[ATTENTION:.+]] = torch.aten.flatten.using_ints %[[ATTENTION_SPLIT]], {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
+// CHECK:      torch.aten.to.dtype %[[ATTENTION]], {{.*}} -> !torch.vtensor<[1,4,1,8],f16>
+// CHECK:      %[[QK_F16:.+]] = torch.aten.to.dtype %[[PROBABILITIES]], {{.*}} -> !torch.vtensor<[1,4,1,8],f16>
+// CHECK:      %[[QK_LEN:.+]] = torch.constant.int 4{{$}}
+// CHECK-DAG:  %[[QK_DIM:.+]] = torch.constant.int 3{{$}}
+// CHECK-DAG:  %[[QK_STEP:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[QK:.+]] = torch.aten.slice.Tensor %[[QK_F16]], %[[QK_DIM]], %[[ZERO]], %[[QK_LEN]], %[[QK_STEP]] :
+// CHECK:      return %{{.+}}, %[[K_CACHE]], %[[V_CACHE]], %[[QK]] :
+func.func @test_group_query_attention_qk_output_after_softmax(%query: !torch.vtensor<[1,1,32],f16>, %key: !torch.vtensor<[1,1,16],f16>, %value: !torch.vtensor<[1,1,16],f16>, %past_key: !torch.vtensor<[1,2,8,8],f16>, %past_value: !torch.vtensor<[1,2,8,8],f16>, %seqlens_k: !torch.vtensor<[1],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,4,1,4],f16>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:4 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.qk_output = 2 : si64} : (!torch.vtensor<[1,1,32],f16>, !torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,4,1,4],f16>)
+  return %0#0, %0#1, %0#2, %0#3 : !torch.vtensor<[1,1,32],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,4,1,4],f16>
+}
+
+// -----
+
+// smooth_softmax adds a zero sink to the softmax denominator: exp(0 - shift)
+// with the shift max(row max, 0).
+// CHECK-LABEL: func.func @test_group_query_attention_smooth_softmax
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[1,1,1,4],i1>
+// CHECK-NEXT: %[[NONE:.+]] = torch.constant.none
+// CHECK-NEXT: %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[SCALE:.+]] = torch.constant.float 0.35355338454246521
+// CHECK:      %[[SCALED:.+]] = torch.aten.mul.Scalar %{{.+}}, %[[SCALE]] :
+// CHECK:      %[[NEG_INF:.+]] = torch.constant.float 0xFFF0000000000000
+// CHECK:      %[[SCORES:.+]] = torch.aten.where.ScalarOther %[[VALID]], %[[SCALED]], %[[NEG_INF]] :
+// CHECK-NEXT: %[[LAST_DIM:.+]] = torch.constant.int 3{{$}}
+// CHECK-NEXT: %[[LAST_DIMS:.+]] = torch.prim.ListConstruct %[[LAST_DIM]] :
+// CHECK-NEXT: %[[KEEP_DIM:.+]] = torch.constant.bool true
+// CHECK-NEXT: %[[ROW_MAX:.+]] = torch.aten.amax %[[SCORES]], %[[LAST_DIMS]], %[[KEEP_DIM]] : {{.*}} -> !torch.vtensor<[1,4,1,1],f32>
+// CHECK-NEXT: %[[ZERO_SINK:.+]] = torch.constant.float 0.000000e+00
+// CHECK-NEXT: %[[SHIFT:.+]] = torch.aten.clamp_min %[[ROW_MAX]], %[[ZERO_SINK]] :
+// CHECK-NEXT: %[[SHIFTED:.+]] = torch.aten.sub.Tensor %[[SCORES]], %[[SHIFT]], %[[ONE]] :
+// CHECK-NEXT: %[[EXPS:.+]] = torch.aten.exp %[[SHIFTED]] :
+// CHECK-NEXT: %[[SUM:.+]] = torch.aten.sum.dim_IntList %[[EXPS]], %[[LAST_DIMS]], %[[KEEP_DIM]], %[[NONE]] : {{.*}} -> !torch.vtensor<[1,4,1,1],f32>
+// CHECK-NEXT: %[[SHIFTED_SINK:.+]] = torch.aten.neg %[[SHIFT]] :
+// CHECK-NEXT: %[[SINK_EXP:.+]] = torch.aten.exp %[[SHIFTED_SINK]] :
+// CHECK-NEXT: %[[DENOMINATOR:.+]] = torch.aten.add.Tensor %[[SUM]], %[[SINK_EXP]], %[[ONE]] :
+// CHECK-NEXT: %[[PROBABILITIES:.+]] = torch.aten.div.Tensor %[[EXPS]], %[[DENOMINATOR]] : {{.*}} -> !torch.vtensor<[1,4,1,4],f32>
+// CHECK:      torch.aten.unflatten.int %[[PROBABILITIES]],
+func.func @test_group_query_attention_smooth_softmax(%query: !torch.vtensor<[1,1,32],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %past_key: !torch.vtensor<[1,2,3,8],f32>, %past_value: !torch.vtensor<[1,2,3,8],f32>, %seqlens_k: !torch.vtensor<[1],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.smooth_softmax = 1 : si64} : (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>
 }
 
 // -----
@@ -3002,7 +3263,7 @@ func.func @test_group_query_attention_trailing_none(%query: !torch.vtensor<[1,1,
 // Test GroupQueryAttention with separate Q, K, V, rotary embedding, and an
 // absent trailing optional input (imported as torch.constant.none).
 // CHECK-LABEL: func.func @test_group_query_attention_rotary_trailing_none
-func.func @test_group_query_attention_rotary_trailing_none(%query: !torch.vtensor<[1,1,16],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %past_key: !torch.vtensor<[1,2,0,8],f32>, %past_value: !torch.vtensor<[1,2,0,8],f32>, %cos_cache: !torch.vtensor<[2,4],f32>, %sin_cache: !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+func.func @test_group_query_attention_rotary_trailing_none(%query: !torch.vtensor<[1,1,32],f32>, %key: !torch.vtensor<[1,1,32],f32>, %value: !torch.vtensor<[1,1,32],f32>, %past_key: !torch.vtensor<[1,2,0,16],f32>, %past_value: !torch.vtensor<[1,2,0,16],f32>, %cos_cache: !torch.vtensor<[2,8],f32>, %sin_cache: !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
   // CHECK: torch.onnx.rotary_embedding {{.*}} %arg5, %arg6
   // CHECK: torch.onnx.rotary_embedding {{.*}} %arg5, %arg6
   // CHECK: torch.aten.scaled_dot_product_attention
@@ -3010,186 +3271,395 @@ func.func @test_group_query_attention_rotary_trailing_none(%query: !torch.vtenso
   %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
   %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
   %none = torch.constant.none
-  %2:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %0, %1, %cos_cache, %sin_cache, %none) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>, !torch.none) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
-  return %2#0, %2#1, %2#2 : !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+  %2:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %0, %1, %cos_cache, %sin_cache, %none) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,8],f32>, !torch.vtensor<[2,8],f32>, !torch.none) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>)
+  return %2#0, %2#1, %2#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>
 }
 
 // -----
 
-// Test GQA with num_heads != kv_num_heads and rotary embedding
-// CHECK-LABEL: func.func @test_group_query_attention_gqa_rotary
-func.func @test_group_query_attention_gqa_rotary(%query: !torch.vtensor<[1,1,32],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %cos_cache: !torch.vtensor<[2,3],f32>, %sin_cache: !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // cos/sin [2,3] rotate only the first 6 of the 8 values of each head.
-  // CHECK: %[[NUM_HEADS:.+]] = torch.constant.int 4
-  // CHECK: %[[KV_NUM_HEADS:.+]] = torch.constant.int 2
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[ROT_DIM:.+]] = torch.constant.int 6
-  // CHECK: %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q_TRANSPOSE]], %{{.*}}, %arg3, %arg4, %{{.*}}, %{{.*}}, %[[NUM_HEADS]], %[[ROT_DIM]], %{{.*}} : {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
-  // CHECK: %[[K_ROTARY:.+]] = torch.onnx.rotary_embedding %[[K_TRANSPOSE]], %{{.*}}, %arg3, %arg4, %{{.*}}, %{{.*}}, %[[KV_NUM_HEADS]], %[[ROT_DIM]], %{{.*}} : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_ROTARY]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_ROTARY]], %[[K_SCATTER]], %[[V_SCATTER]], {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
-  // CHECK: %[[OUT_TRANSPOSE:.+]] = torch.aten.transpose.int %[[OUTPUT]], {{.*}} -> !torch.vtensor<[1,1,4,8],f32>
-  // CHECK: %[[OUT_RESHAPE:.+]] = torch.aten.flatten.using_ints %[[OUT_TRANSPOSE]], {{.*}} -> !torch.vtensor<[1,1,32],f32>
-  %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
-  %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
-  %2 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %3 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %4:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %0, %1, %2, %3, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
-  return %4#0, %4#1, %4#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+// Test GroupQueryAttention with packed QKV, rotary embedding and absent
+// trailing optional inputs (e.g. position_ids, attention_bias), which are
+// imported as torch.constant.none and must be ignored.
+// CHECK-LABEL: func.func @test_group_query_attention_packed_qkv_trailing_none
+func.func @test_group_query_attention_packed_qkv_trailing_none(%packed_qkv: !torch.vtensor<[1,1,128],f32>, %past_key: !torch.vtensor<[1,2,0,16],f32>, %past_value: !torch.vtensor<[1,2,0,16],f32>, %cos_cache: !torch.vtensor<[2,8],f32>, %sin_cache: !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  // CHECK: torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,64],f32>
+  // CHECK: torch.onnx.rotary_embedding
+  // CHECK: torch.aten.scaled_dot_product_attention
+  // CHECK-NOT: onnx.GroupQueryAttention
+  %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
+  %none = torch.constant.none
+  %2:3 = torch.operator "onnx.GroupQueryAttention"(%packed_qkv, %none, %none, %past_key, %past_value, %0, %1, %cos_cache, %sin_cache, %none, %none) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,128],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,8],f32>, !torch.vtensor<[2,8],f32>, !torch.none, !torch.none) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>)
+  return %2#0, %2#1, %2#2 : !torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>
 }
 
 // -----
 
-// Test GQA with non-zero past KV cache
-// CHECK-LABEL: func.func @test_group_query_attention_kv_cache
-func.func @test_group_query_attention_kv_cache(%query: !torch.vtensor<[1,1,16],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %past_key: !torch.vtensor<[1,2,4,8],f32>, %past_value: !torch.vtensor<[1,2,4,8],f32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[SEQLENS_K:.+]] = torch.aten.to.dtype {{.*}} -> !torch.vtensor<[1],si64>
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd %arg3, {{.*}} -> !torch.vtensor<[1,2,5,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd %arg4, {{.*}} -> !torch.vtensor<[1,2,5,8],f32>
-  // CHECK: %[[Q_RANGE:.+]] = torch.aten.arange {{.*}} -> !torch.vtensor<[1],si64>
-  // CHECK: %[[PAST_VIEW:.+]] = torch.aten.unsqueeze {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
-  // CHECK: %[[Q_RANGE_4D:.+]] = torch.aten.unsqueeze {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
-  // CHECK: %[[IDX_BASE:.+]] = torch.aten.add.Tensor %[[PAST_VIEW]], %[[Q_RANGE_4D]], {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
-  // CHECK: %[[SCATTER_IDX:.+]] = torch.aten.expand %[[IDX_BASE]], {{.*}} -> !torch.vtensor<[1,2,1,8],si64>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]],
-  // CHECK-SAME: %[[SCATTER_IDX]], %[[K_TRANSPOSE]] :
-  // CHECK-SAME: -> !torch.vtensor<[1,2,5,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]],
-  // CHECK-SAME: %[[SCATTER_IDX]], %[[V_TRANSPOSE]] :
-  // CHECK-SAME: -> !torch.vtensor<[1,2,5,8],f32>
-  // CHECK: %[[MASK:.+]] = torch.aten.le.Tensor {{.*}} -> !torch.vtensor<[1,1,5],i1>
-  // CHECK: %[[MASK_RESHAPE:.+]] = torch.aten.unsqueeze %[[MASK]], {{.*}} -> !torch.vtensor<[1,1,1,5],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[K_SCATTER]], %[[V_SCATTER]], %[[MASK_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
-  // CHECK: %[[OUT_RESHAPE:.+]] = torch.aten.flatten.using_ints {{.*}} -> !torch.vtensor<[1,1,16],f32>
-  %seqlens_k = torch.operator "onnx.Constant"() {torch.onnx.value = dense<4> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<5> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>
+// Test GroupQueryAttention with the 12-input layout emitted by the
+// onnxruntime-genai model builder: packed QKV, rotary embedding and empty
+// key, value, position_ids, attention_bias and head_sink inputs.
+// CHECK-LABEL: func.func @test_group_query_attention_genai_layout
+func.func @test_group_query_attention_genai_layout(%packed_qkv: !torch.vtensor<[1,1,128],f32>, %past_key: !torch.vtensor<[1,2,0,16],f32>, %past_value: !torch.vtensor<[1,2,0,16],f32>, %seqlens_k: !torch.vtensor<[1],si32>, %total: !torch.vtensor<[1],si32>, %cos_cache: !torch.vtensor<[2,8],f32>, %sin_cache: !torch.vtensor<[2,8],f32>) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  // CHECK: torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[1,1,64],f32>
+  // CHECK: torch.onnx.rotary_embedding
+  // CHECK: torch.aten.scaled_dot_product_attention
+  // CHECK-NOT: onnx.GroupQueryAttention
+  %none = torch.constant.none
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%packed_qkv, %none, %none, %past_key, %past_value, %seqlens_k, %total, %cos_cache, %sin_cache, %none, %none, %none) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64, torch.onnx.rotary_interleaved = 0 : si64, torch.onnx.scale = 2.500000e-01 : f32, torch.onnx.softcap = 0.000000e+00 : f32, torch.onnx.local_window_size = -1 : si64} : (!torch.vtensor<[1,1,128],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,8],f32>, !torch.vtensor<[2,8],f32>, !torch.none, !torch.none, !torch.none) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>
 }
 
 // -----
 
-// Test GQA causal mask shape with multi-token sequence
-// CHECK-LABEL: func.func @test_group_query_attention_seqlens_k_mask
-func.func @test_group_query_attention_seqlens_k_mask(%query: !torch.vtensor<[1,4,16],f32>, %key: !torch.vtensor<[1,4,16],f32>, %value: !torch.vtensor<[1,4,16],f32>, %past_key: !torch.vtensor<[1,2,3,8],f32>, %past_value: !torch.vtensor<[1,2,3,8],f32>) -> (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd %arg3, {{.*}} -> !torch.vtensor<[1,2,7,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd %arg4, {{.*}} -> !torch.vtensor<[1,2,7,8],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,7,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,7,8],f32>
-  // CHECK: %[[MASK:.+]] = torch.aten.le.Tensor {{.*}} -> !torch.vtensor<[1,4,7],i1>
-  // CHECK: %[[MASK_RESHAPE:.+]] = torch.aten.unsqueeze %[[MASK]], {{.*}} -> !torch.vtensor<[1,1,4,7],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[K_SCATTER]], %[[V_SCATTER]], %[[MASK_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  %seqlens_k = torch.operator "onnx.Constant"() {torch.onnx.value = dense<6> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<7> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>
+// The present keeps the past capacity of 11 rows and drops whole blocks of
+// 11 - 5 + 1 = 7 rows. Attention reads a 14-row buffer: the resident rows,
+// then the 3 new ones.
+// CHECK-LABEL: func.func @test_group_query_attention_sliding_window_cache
+// CHECK:      %[[ZERO:.+]] = torch.constant.float 0.000000e+00
+// CHECK:      %[[BLOCK:.+]] = torch.constant.int 7{{$}}
+// CHECK:      torch.aten.floor_divide.Scalar %{{.+}}, %[[BLOCK]] :
+// CHECK:      %[[PRESENT_ROWS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,1,11,1],si64>
+// CHECK:      %[[SOURCE_ROWS:.+]] = torch.aten.add.Tensor %[[PRESENT_ROWS]], %{{.+}} -> !torch.vtensor<[2,1,11,1],si64>
+// CHECK:      %[[LAST_ROW:.+]] = torch.constant.int 13{{$}}
+// CHECK:      %[[CLAMPED:.+]] = torch.aten.clamp %[[SOURCE_ROWS]], %none, %[[LAST_ROW]] :
+// CHECK:      %[[COMPACT:.+]] = torch.aten.expand %[[CLAMPED]], {{.*}} -> !torch.vtensor<[2,2,11,8],si64>
+// CHECK:      %[[IS_RESIDENT:.+]] = torch.aten.lt.Tensor %[[PRESENT_ROWS]], {{.*}} -> !torch.vtensor<[2,1,11,1],i1>
+// CHECK:      %[[K_BUFFER:.+]] = torch.aten.scatter.src {{.*}} -> !torch.vtensor<[2,2,14,8],f32>
+// CHECK:      %[[V_BUFFER:.+]] = torch.aten.scatter.src {{.*}} -> !torch.vtensor<[2,2,14,8],f32>
+// CHECK:      %[[ROW_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK:      %[[K_ROWS:.+]] = torch.aten.gather %[[K_BUFFER]], %[[ROW_DIM]], %[[COMPACT]], {{.*}} -> !torch.vtensor<[2,2,11,8],f32>
+// CHECK:      torch.aten.where.ScalarOther %[[IS_RESIDENT]], %[[K_ROWS]], %[[ZERO]] : {{.*}} -> !torch.vtensor<[2,2,11,8],f32>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[K_BUFFER]], %[[V_BUFFER]],
+func.func @test_group_query_attention_sliding_window_cache(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,11,8],f32>, %past_value: !torch.vtensor<[2,2,11,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,11,8],f32>, !torch.vtensor<[2,2,11,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.local_window_size = 5 : si64, torch.onnx.sliding_window_cache = 1 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,11,8],f32>, !torch.vtensor<[2,2,11,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,11,8],f32>, !torch.vtensor<[2,2,11,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,11,8],f32>, !torch.vtensor<[2,2,11,8],f32>
 }
 
 // -----
 
-// Test GQA with multi-token prefill (seqLen=2)
-// CHECK-LABEL: func.func @test_group_query_attention_prefill_mask_shape
-func.func @test_group_query_attention_prefill_mask_shape(%query: !torch.vtensor<[1,2,16],f32>, %key: !torch.vtensor<[1,2,16],f32>, %value: !torch.vtensor<[1,2,16],f32>, %past_key: !torch.vtensor<[1,2,3,8],f32>, %past_value: !torch.vtensor<[1,2,3,8],f32>) -> (!torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,2,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,2,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,2,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd %arg3, {{.*}} -> !torch.vtensor<[1,2,5,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd %arg4, {{.*}} -> !torch.vtensor<[1,2,5,8],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,5,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,5,8],f32>
-  // CHECK: %[[MASK:.+]] = torch.aten.le.Tensor {{.*}} -> !torch.vtensor<[1,2,5],i1>
-  // CHECK: %[[MASK_RESHAPE:.+]] = torch.aten.unsqueeze %[[MASK]], {{.*}} -> !torch.vtensor<[1,1,2,5],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[K_SCATTER]], %[[V_SCATTER]], %[[MASK_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,2,8],f32>
-  // CHECK: %[[OUT_RESHAPE:.+]] = torch.aten.flatten.using_ints {{.*}} -> !torch.vtensor<[1,2,16],f32>
-  %seqlens_k = torch.operator "onnx.Constant"() {torch.onnx.value = dense<4> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<5> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,2,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>
+// CHECK-LABEL: func.func @test_group_query_attention_int8_per_tensor
+// CHECK:      %[[K_SCALE:.+]] = torch.aten.view %arg7, {{.*}} -> !torch.vtensor<[1,1,1,1],f32>
+// CHECK:      %[[ZERO:.+]] = torch.constant.float 0.000000e+00
+// CHECK:      %[[IS_NONZERO:.+]] = torch.aten.ne.Scalar %[[K_SCALE]], %[[ZERO]] :
+// CHECK:      %[[ONE:.+]] = torch.constant.float 1.000000e+00
+// CHECK:      %[[SAFE_SCALE:.+]] = torch.aten.where.ScalarOther %[[IS_NONZERO]], %[[K_SCALE]], %[[ONE]] :
+// CHECK:      %[[INV_SCALE:.+]] = torch.aten.reciprocal %[[SAFE_SCALE]] :
+// CHECK:      %[[SCALED:.+]] = torch.aten.mul.Tensor %{{.+}}, %[[INV_SCALE]] : !torch.vtensor<[2,2,3,8],f32>
+// CHECK:      %[[ROUNDED:.+]] = torch.aten.round %[[SCALED]] :
+// CHECK:      %[[MIN:.+]] = torch.constant.float -1.280000e+02
+// CHECK:      %[[MAX:.+]] = torch.constant.float 1.270000e+02
+// CHECK:      %[[CLAMPED:.+]] = torch.aten.clamp %[[ROUNDED]], %[[MIN]], %[[MAX]] :
+// CHECK:      %[[K_NEW:.+]] = torch.aten.to.dtype %[[CLAMPED]], {{.*}} -> !torch.vtensor<[2,2,3,8],si8>
+// CHECK:      torch.aten.scatter.src {{.*}}, %[[K_NEW]] : {{.*}} -> !torch.vtensor<[2,2,9,8],si8>
+// CHECK:      %[[KEYS:.+]] = torch.aten.mul.Tensor %{{.+}}, %[[K_SCALE]] : !torch.vtensor<[2,2,9,8],f32>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[KEYS]],
+func.func @test_group_query_attention_int8_per_tensor(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,6,8],si8>, %past_value: !torch.vtensor<[2,2,6,8],si8>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %k_scale: !torch.vtensor<[1],f32>, %v_scale: !torch.vtensor<[1],f32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],si8>, !torch.vtensor<[2,2,9,8],si8>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %none = torch.constant.none
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %none, %none, %none, %none, %none, %k_scale, %v_scale) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.k_quant_type = "PER_TENSOR", torch.onnx.v_quant_type = "PER_TENSOR", torch.onnx.kv_cache_bit_width = 8 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,6,8],si8>, !torch.vtensor<[2,2,6,8],si8>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1],f32>, !torch.vtensor<[1],f32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],si8>, !torch.vtensor<[2,2,9,8],si8>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],si8>, !torch.vtensor<[2,2,9,8],si8>
 }
 
 // -----
 
-// Test GQA position ID calculation with rotary embeddings
-// CHECK-LABEL: func.func @test_group_query_attention_position_ids
-func.func @test_group_query_attention_position_ids(%query: !torch.vtensor<[1,4,16],f32>, %key: !torch.vtensor<[1,4,16],f32>, %value: !torch.vtensor<[1,4,16],f32>, %past_key: !torch.vtensor<[1,2,3,8],f32>, %past_value: !torch.vtensor<[1,2,3,8],f32>, %cos_cache: !torch.vtensor<[2,4],f32>, %sin_cache: !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[POS_IDS:.+]] = torch.aten.add.Tensor {{.*}} -> !torch.vtensor<[1,4],si64>
-  // CHECK: %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q_TRANSPOSE]], %[[POS_IDS]], {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[K_ROTARY:.+]] = torch.onnx.rotary_embedding %[[K_TRANSPOSE]], %[[POS_IDS]], {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd %arg3, {{.*}} -> !torch.vtensor<[1,2,7,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd %arg4, {{.*}} -> !torch.vtensor<[1,2,7,8],f32>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_ROTARY]] : {{.*}} -> !torch.vtensor<[1,2,7,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,7,8],f32>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_ROTARY]], %[[K_SCATTER]], %[[V_SCATTER]], {{.*}} -> !torch.vtensor<[1,2,4,8],f32>
-  // CHECK: %[[OUT_RESHAPE:.+]] = torch.aten.flatten.using_ints {{.*}} -> !torch.vtensor<[1,4,16],f32>
-  %seqlens_k = torch.operator "onnx.Constant"() {torch.onnx.value = dense<6> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<7> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %cos_cache, %sin_cache) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,4],f32>, !torch.vtensor<[2,4],f32>) -> (!torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,4,16],f32>, !torch.vtensor<[1,2,7,8],f32>, !torch.vtensor<[1,2,7,8],f32>
+// CHECK-LABEL: func.func @test_group_query_attention_int4_per_channel
+// CHECK:      %[[K_SCALE:.+]] = torch.aten.view %arg7, {{.*}} -> !torch.vtensor<[1,2,1,8],f32>
+// CHECK:      %[[MIN:.+]] = torch.constant.float -8.000000e+00
+// CHECK:      %[[MAX:.+]] = torch.constant.float 7.000000e+00
+// CHECK:      %[[CLAMPED:.+]] = torch.aten.clamp %{{.+}}, %[[MIN]], %[[MAX]] :
+// CHECK:      %[[BIAS:.+]] = torch.constant.float 8.000000e+00
+// CHECK:      %[[BIASED:.+]] = torch.aten.add.Scalar %[[CLAMPED]], %[[BIAS]],
+// CHECK:      %[[K_NEW:.+]] = torch.aten.to.dtype %[[BIASED]], {{.*}} -> !torch.vtensor<[2,2,3,8],ui8>
+// CHECK:      torch.aten.flatten.using_ints {{.*}} -> !torch.vtensor<[2,2,6,8],ui8>
+// CHECK:      %[[K_CACHE:.+]] = torch.aten.scatter.src {{.*}}, %[[K_NEW]] : {{.*}} -> !torch.vtensor<[2,2,9,8],ui8>
+// CHECK:      %[[PAIRS:.+]] = torch.aten.unflatten.int %[[K_CACHE]], {{.*}} -> !torch.vtensor<[2,2,9,4,2],ui8>
+// CHECK:      %[[SHIFTS:.+]] = torch.vtensor.literal(dense<[0, 4]> : tensor<2xui8>)
+// CHECK:      torch.aten.bitwise_left_shift.Tensor %[[PAIRS]], %[[SHIFTS]] :
+// CHECK:      torch.aten.bitwise_or.Tensor {{.*}} -> !torch.vtensor<[2,2,9,4],ui8>
+// CHECK:      %[[UNBIAS:.+]] = torch.constant.float 8.000000e+00
+// CHECK:      %[[K_VALUES:.+]] = torch.aten.sub.Scalar %{{.+}}, %[[UNBIAS]], {{.*}} -> !torch.vtensor<[2,2,9,8],f32>
+// CHECK:      torch.aten.mul.Tensor %[[K_VALUES]], %[[K_SCALE]] :
+func.func @test_group_query_attention_int4_per_channel(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,6,4],ui8>, %past_value: !torch.vtensor<[2,2,6,4],ui8>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %k_scale: !torch.vtensor<[16],f32>, %v_scale: !torch.vtensor<[16],f32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,4],ui8>, !torch.vtensor<[2,2,9,4],ui8>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %none = torch.constant.none
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %none, %none, %none, %none, %none, %k_scale, %v_scale) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.k_quant_type = "PER_CHANNEL", torch.onnx.v_quant_type = "PER_CHANNEL", torch.onnx.kv_cache_bit_width = 4 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,6,4],ui8>, !torch.vtensor<[2,2,6,4],ui8>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[16],f32>, !torch.vtensor<[16],f32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,4],ui8>, !torch.vtensor<[2,2,9,4],ui8>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,4],ui8>, !torch.vtensor<[2,2,9,4],ui8>
 }
 
 // -----
 
-// Test GQA with f16 inputs
-// CHECK-LABEL: func.func @test_group_query_attention_f16
-func.func @test_group_query_attention_f16(%arg0: !torch.vtensor<[1,1,16],f16>, %arg1: !torch.vtensor<[1,1,16],f16>, %arg2: !torch.vtensor<[1,1,16],f16>) -> (!torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,1,8],f16>, !torch.vtensor<[1,2,1,8],f16>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]], {{.*}}, %[[K_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]], {{.*}}, %[[V_TRANSPOSE]] : {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
-  // CHECK: %[[MASK:.+]] = torch.aten.le.Tensor {{.*}} -> !torch.vtensor<[1,1,1],i1>
-  // CHECK: %[[MASK_RESHAPE:.+]] = torch.aten.unsqueeze %[[MASK]], {{.*}} -> !torch.vtensor<[1,1,1,1],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[K_SCATTER]], %[[V_SCATTER]], %[[MASK_RESHAPE]], {{.*}} -> !torch.vtensor<[1,2,1,8],f16>
-  %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf16>} : () -> !torch.vtensor<[1,2,0,8],f16>
-  %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf16>} : () -> !torch.vtensor<[1,2,0,8],f16>
-  %2 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %3 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<1> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %4:3 = torch.operator "onnx.GroupQueryAttention"(%arg0, %arg1, %arg2, %0, %1, %2, %3) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,0,8],f16>, !torch.vtensor<[1,2,0,8],f16>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,1,8],f16>, !torch.vtensor<[1,2,1,8],f16>)
-  return %4#0, %4#1, %4#2 : !torch.vtensor<[1,1,16],f16>, !torch.vtensor<[1,2,1,8],f16>, !torch.vtensor<[1,2,1,8],f16>
+// With k_quant_type NONE, onnxruntime keeps a float cache and ignores
+// v_quant_type, k_scale and v_scale.
+// CHECK-LABEL: func.func @test_group_query_attention_unquantized_with_scales
+// CHECK:      torch.constant.none
+// CHECK-NOT:  {{%arg7|%arg8|torch.aten.round}}
+// CHECK:      %[[K_CACHE:.+]] = torch.aten.scatter.src {{.*}} -> !torch.vtensor<[2,2,9,8],f32>
+// CHECK-NOT:  {{%arg7|%arg8|torch.aten.round}}
+// CHECK:      %[[V_CACHE:.+]] = torch.aten.scatter.src {{.*}} -> !torch.vtensor<[2,2,9,8],f32>
+// CHECK-NOT:  {{%arg7|%arg8|torch.aten.round}}
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[K_CACHE]], %[[V_CACHE]],
+// CHECK-NOT:  {{%arg7|%arg8|torch.aten.round}}
+// CHECK:      return %{{.+}}, %[[K_CACHE]], %[[V_CACHE]] :
+func.func @test_group_query_attention_unquantized_with_scales(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,6,8],f32>, %past_value: !torch.vtensor<[2,2,6,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %k_scale: !torch.vtensor<[1],f32>, %v_scale: !torch.vtensor<[1],f32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %none = torch.constant.none
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %none, %none, %none, %none, %none, %k_scale, %v_scale) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.k_quant_type = "NONE", torch.onnx.v_quant_type = "PER_TENSOR"} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1],f32>, !torch.vtensor<[1],f32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>
 }
 
 // -----
 
-// Test GQA with variable seqlens_k across batch (batch=2)
-// CHECK-LABEL: func.func @test_group_query_attention_variable_seqlens_k
-func.func @test_group_query_attention_variable_seqlens_k(%query: !torch.vtensor<[2,1,16],f32>, %key: !torch.vtensor<[2,1,16],f32>, %value: !torch.vtensor<[2,1,16],f32>, %past_key: !torch.vtensor<[2,2,4,8],f32>, %past_value: !torch.vtensor<[2,2,4,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>) -> (!torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,5,8],f32>, !torch.vtensor<[2,2,5,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[SEQLENS_K:.+]] = torch.aten.to.dtype %arg5, {{.*}} -> !torch.vtensor<[2],si64>
-  // CHECK: %[[Q_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[2,2,1,8],f32>
-  // CHECK: %[[K_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[2,2,1,8],f32>
-  // CHECK: %[[V_TRANSPOSE:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[2,2,1,8],f32>
-  // CHECK: %[[K_PAD:.+]] = torch.aten.constant_pad_nd %arg3, {{.*}} -> !torch.vtensor<[2,2,5,8],f32>
-  // CHECK: %[[V_PAD:.+]] = torch.aten.constant_pad_nd %arg4, {{.*}} -> !torch.vtensor<[2,2,5,8],f32>
-  // CHECK: %[[Q_RANGE:.+]] = torch.aten.arange {{.*}} -> !torch.vtensor<[1],si64>
-  // CHECK: %[[PAST_VIEW:.+]] = torch.aten.unsqueeze {{.*}} -> !torch.vtensor<[2,1,1,1],si64>
-  // CHECK: %[[Q_RANGE_4D:.+]] = torch.aten.unsqueeze {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
-  // CHECK: %[[IDX_BASE:.+]] = torch.aten.add.Tensor %[[PAST_VIEW]], %[[Q_RANGE_4D]], {{.*}} -> !torch.vtensor<[2,1,1,1],si64>
-  // CHECK: %[[SCATTER_IDX:.+]] = torch.aten.expand %[[IDX_BASE]], {{.*}} -> !torch.vtensor<[2,2,1,8],si64>
-  // CHECK: %[[K_SCATTER:.+]] = torch.aten.scatter.src %[[K_PAD]],
-  // CHECK-SAME: %[[SCATTER_IDX]], %[[K_TRANSPOSE]] :
-  // CHECK-SAME: -> !torch.vtensor<[2,2,5,8],f32>
-  // CHECK: %[[V_SCATTER:.+]] = torch.aten.scatter.src %[[V_PAD]],
-  // CHECK-SAME: %[[SCATTER_IDX]], %[[V_TRANSPOSE]] :
-  // CHECK-SAME: -> !torch.vtensor<[2,2,5,8],f32>
-  // CHECK: %[[MASK:.+]] = torch.aten.le.Tensor {{.*}} -> !torch.vtensor<[2,1,5],i1>
-  // CHECK: %[[MASK_RESHAPE:.+]] = torch.aten.unsqueeze %[[MASK]], {{.*}} -> !torch.vtensor<[2,1,1,5],i1>
-  // CHECK: %[[OUTPUT:.+]] = torch.aten.scaled_dot_product_attention %[[Q_TRANSPOSE]], %[[K_SCATTER]], %[[V_SCATTER]], %[[MASK_RESHAPE]], {{.*}} -> !torch.vtensor<[2,2,1,8],f32>
-  %total_seq_len = torch.operator "onnx.Constant"() {torch.onnx.value = dense<5> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 2 : si64} : (!torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,4,8],f32>, !torch.vtensor<[2,2,4,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,5,8],f32>, !torch.vtensor<[2,2,5,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,5,8],f32>, !torch.vtensor<[2,2,5,8],f32>
+// softcap applies before the mask, so masked scores stay -inf. The 8 query
+// heads share 2 KV heads, so the matmuls read the 4 query heads of each KV
+// head as one sequence of 4 * 3 rows.
+// CHECK-LABEL: func.func @test_group_query_attention_softcap
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[2,1,3,9],i1>
+// CHECK:      %[[ROW_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[CHANNEL_DIM:.+]] = torch.constant.int 3{{$}}
+// CHECK-NEXT: %[[KEYS_T:.+]] = torch.aten.transpose.int %[[K_CACHE:[^ ,]+]], %[[ROW_DIM]], %[[CHANNEL_DIM]] : {{.*}} -> !torch.vtensor<[2,2,8,9],f32>
+// CHECK-NEXT: %[[HEAD_DIM:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: %[[KV_HEADS:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[GROUPS:.+]] = torch.constant.int 4{{$}}
+// CHECK-NEXT: %[[HEAD_SIZES:.+]] = torch.prim.ListConstruct %[[KV_HEADS]], %[[GROUPS]] :
+// CHECK-NEXT: %[[Q_SPLIT:.+]] = torch.aten.unflatten.int %{{.+}}, %[[HEAD_DIM]], %[[HEAD_SIZES]] : !torch.vtensor<[2,8,3,8],f32>, {{.*}} -> !torch.vtensor<[2,2,4,3,8],f32>
+// CHECK-NEXT: %[[GROUP_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[SEQUENCE_DIM:.+]] = torch.constant.int 3{{$}}
+// CHECK-NEXT: %[[Q_GROUPED:.+]] = torch.aten.flatten.using_ints %[[Q_SPLIT]], %[[GROUP_DIM]], %[[SEQUENCE_DIM]] : {{.*}} -> !torch.vtensor<[2,2,12,8],f32>
+// CHECK-NEXT: %[[GROUPED_QK:.+]] = torch.aten.matmul %[[Q_GROUPED]], %[[KEYS_T]] : {{.*}} -> !torch.vtensor<[2,2,12,9],f32>
+// CHECK-NEXT: %[[GROUPED_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[ROW_GROUPS:.+]] = torch.constant.int 4{{$}}
+// CHECK-NEXT: %[[ROW_SEQUENCE:.+]] = torch.constant.int 3{{$}}
+// CHECK-NEXT: %[[ROW_SIZES:.+]] = torch.prim.ListConstruct %[[ROW_GROUPS]], %[[ROW_SEQUENCE]] :
+// CHECK-NEXT: %[[QK_SPLIT:.+]] = torch.aten.unflatten.int %[[GROUPED_QK]], %[[GROUPED_DIM]], %[[ROW_SIZES]] : {{.*}} -> !torch.vtensor<[2,2,4,3,9],f32>
+// CHECK-NEXT: %[[KV_HEAD_DIM:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: %[[SPLIT_GROUP_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[QK:.+]] = torch.aten.flatten.using_ints %[[QK_SPLIT]], %[[KV_HEAD_DIM]], %[[SPLIT_GROUP_DIM]] : {{.*}} -> !torch.vtensor<[2,8,3,9],f32>
+// CHECK:      %[[SCALE:.+]] = torch.constant.float 0.35355338454246521
+// CHECK:      %[[SCORES:.+]] = torch.aten.mul.Scalar %[[QK]], %[[SCALE]] :
+// CHECK:      %[[SOFTCAP:.+]] = torch.constant.float 2.500000e+00
+// CHECK:      %[[CAPPED:.+]] = torch.aten.div.Scalar %[[SCORES]], %[[SOFTCAP]] :
+// CHECK:      %[[TANH:.+]] = torch.aten.tanh %[[CAPPED]] :
+// CHECK:      %[[SOFTCAPPED:.+]] = torch.aten.mul.Scalar %[[TANH]], %[[SOFTCAP]] :
+// CHECK:      %[[NEG_INF:.+]] = torch.constant.float 0xFFF0000000000000
+// CHECK:      %[[MASKED:.+]] = torch.aten.where.ScalarOther %[[VALID]], %[[SOFTCAPPED]], %[[NEG_INF]] :
+// CHECK:      %[[PROBABILITIES:.+]] = torch.aten.softmax.int %[[MASKED]],
+// CHECK:      %[[P_SPLIT:.+]] = torch.aten.unflatten.int %[[PROBABILITIES]], {{.*}} -> !torch.vtensor<[2,2,4,3,9],f32>
+// CHECK:      %[[P_GROUPED:.+]] = torch.aten.flatten.using_ints %[[P_SPLIT]], {{.*}} -> !torch.vtensor<[2,2,12,9],f32>
+// CHECK:      %[[GROUPED_ATTENTION:.+]] = torch.aten.matmul %[[P_GROUPED]], %[[V_CACHE:[^ ,]+]] : {{.*}} -> !torch.vtensor<[2,2,12,8],f32>
+// CHECK:      %[[ATTENTION_SPLIT:.+]] = torch.aten.unflatten.int %[[GROUPED_ATTENTION]], {{.*}} -> !torch.vtensor<[2,2,4,3,8],f32>
+// CHECK:      torch.aten.flatten.using_ints %[[ATTENTION_SPLIT]], {{.*}} -> !torch.vtensor<[2,8,3,8],f32>
+// CHECK-NOT:  torch.aten.scaled_dot_product_attention
+// CHECK:      return %{{.+}}, %[[K_CACHE]], %[[V_CACHE]] :
+func.func @test_group_query_attention_softcap(%query: !torch.vtensor<[2,3,64],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,6,8],f32>, %past_value: !torch.vtensor<[2,2,6,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,64],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 8 : si64, torch.onnx.softcap = 2.500000e+00 : f32} : (!torch.vtensor<[2,3,64],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,64],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,64],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>
+}
+
+// -----
+
+// head_sink adds exp(sink) to the softmax denominator. The shift
+// max(row max, sink) keeps the exponentials finite.
+// CHECK-LABEL: func.func @test_group_query_attention_head_sink
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[2,1,3,9],i1>
+// CHECK-NEXT: %[[NONE:.+]] = torch.constant.none
+// CHECK-NEXT: %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[MASKED:.+]] = torch.aten.where.ScalarOther %[[VALID]], {{.*}} -> !torch.vtensor<[2,4,3,9],f32>
+// CHECK-NEXT: %[[LAST_DIM:.+]] = torch.constant.int 3{{$}}
+// CHECK-NEXT: %[[LAST_DIMS:.+]] = torch.prim.ListConstruct %[[LAST_DIM]] :
+// CHECK-NEXT: %[[KEEP_DIM:.+]] = torch.constant.bool true
+// CHECK-NEXT: %[[ROW_MAX:.+]] = torch.aten.amax %[[MASKED]], %[[LAST_DIMS]], %[[KEEP_DIM]] : {{.*}} -> !torch.vtensor<[2,4,3,1],f32>
+// CHECK:      %[[SINK:.+]] = torch.aten.view %arg7, {{.*}} -> !torch.vtensor<[1,4,1,1],f32>
+// CHECK-NEXT: %[[SHIFT:.+]] = torch.aten.maximum %[[ROW_MAX]], %[[SINK]] : {{.*}} -> !torch.vtensor<[2,4,3,1],f32>
+// CHECK-NEXT: %[[SHIFTED:.+]] = torch.aten.sub.Tensor %[[MASKED]], %[[SHIFT]], %[[ONE]] :
+// CHECK-NEXT: %[[EXPS:.+]] = torch.aten.exp %[[SHIFTED]] :
+// CHECK-NEXT: %[[SUM:.+]] = torch.aten.sum.dim_IntList %[[EXPS]], %[[LAST_DIMS]], %[[KEEP_DIM]], %[[NONE]] : {{.*}} -> !torch.vtensor<[2,4,3,1],f32>
+// CHECK-NEXT: %[[SHIFTED_SINK:.+]] = torch.aten.sub.Tensor %[[SINK]], %[[SHIFT]], %[[ONE]] :
+// CHECK-NEXT: %[[SINK_EXP:.+]] = torch.aten.exp %[[SHIFTED_SINK]] :
+// CHECK-NEXT: %[[DENOMINATOR:.+]] = torch.aten.add.Tensor %[[SUM]], %[[SINK_EXP]], %[[ONE]] :
+// CHECK-NEXT: %[[PROBABILITIES:.+]] = torch.aten.div.Tensor %[[EXPS]], %[[DENOMINATOR]] : {{.*}} -> !torch.vtensor<[2,4,3,9],f32>
+// CHECK:      torch.aten.unflatten.int %[[PROBABILITIES]],
+func.func @test_group_query_attention_head_sink(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,6,8],f32>, %past_value: !torch.vtensor<[2,2,6,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %head_sink: !torch.vtensor<[4],f32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %none = torch.constant.none
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %none, %none, %none, %none, %head_sink) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[4],f32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @test_group_query_attention_local_window_size
+// CHECK:      %[[COLUMNS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,1,1,9],si64>
+// CHECK:      %[[VISIBLE_END:.+]] = torch.aten.minimum
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor %[[COLUMNS]], %[[VISIBLE_END]] :
+// CHECK:      %[[WINDOW:.+]] = torch.constant.int 5{{$}}
+// CHECK:      %[[WINDOW_START:.+]] = torch.aten.sub.Scalar %[[VISIBLE_END]], %[[WINDOW]],
+// CHECK:      %[[IN_WINDOW:.+]] = torch.aten.ge.Tensor %[[COLUMNS]], %[[WINDOW_START]] :
+// CHECK:      %[[MASK:.+]] = torch.aten.logical_and %[[VALID]], %[[IN_WINDOW]] : {{.*}} -> !torch.vtensor<[2,1,3,9],i1>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %[[MASK]],
+func.func @test_group_query_attention_local_window_size(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,6,8],f32>, %past_value: !torch.vtensor<[2,2,6,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.local_window_size = 5 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>
+}
+
+// -----
+
+// Without causal, every query reads the first total length rows, so the mask
+// has one query row.
+// CHECK-LABEL: func.func @test_group_query_attention_non_causal
+// CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar {{.*}} -> !torch.vtensor<[2],si64>
+// CHECK:      %[[COLUMNS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,1,1,9],si64>
+// CHECK:      %[[VISIBLE_END:.+]] = torch.aten.view %[[TOTAL]], {{.*}} -> !torch.vtensor<[2,1,1,1],si64>
+// CHECK-NOT:  torch.aten.minimum
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor %[[COLUMNS]], %[[VISIBLE_END]] : {{.*}} -> !torch.vtensor<[2,1,1,9],i1>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %[[VALID]],
+func.func @test_group_query_attention_non_causal(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,6,8],f32>, %past_value: !torch.vtensor<[2,2,6,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.causal = 0 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>
+}
+
+// -----
+
+// Empty key and value add no rows: the past already holds all total length
+// rows.
+// CHECK-LABEL: func.func @test_group_query_attention_shared_kv
+// CHECK-NOT:  torch.aten.unflatten.int %arg1,
+// CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar {{.*}} -> !torch.vtensor<[2],si64>
+// CHECK:      %[[ZERO:.+]] = torch.constant.float 0.000000e+00
+// CHECK:      %[[ROWS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,1,6,1],si64>
+// CHECK:      %[[KEPT_ROWS:.+]] = torch.aten.view %[[TOTAL]], {{.*}} -> !torch.vtensor<[2,1,1,1],si64>
+// CHECK:      %[[IS_KEPT:.+]] = torch.aten.lt.Tensor %[[ROWS]], %[[KEPT_ROWS]] :
+// CHECK:      %[[K_CACHE:.+]] = torch.aten.where.ScalarOther %[[IS_KEPT]], %arg3, %[[ZERO]] : {{.*}} -> !torch.vtensor<[2,2,6,8],f32>
+// CHECK:      %[[V_CACHE:.+]] = torch.aten.where.ScalarOther %[[IS_KEPT]], %arg4, %[[ZERO]] :
+// CHECK-NOT:  torch.aten.scatter.src
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[K_CACHE]], %[[V_CACHE]],
+// CHECK:      return %{{.+}}, %[[K_CACHE]], %[[V_CACHE]] :
+func.func @test_group_query_attention_shared_kv(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,0,16],f32>, %value: !torch.vtensor<[2,0,16],f32>, %past_key: !torch.vtensor<[2,2,6,8],f32>, %past_value: !torch.vtensor<[2,2,6,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,0,16],f32>, !torch.vtensor<[2,0,16],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @test_group_query_attention_no_past
+// CHECK:      %[[K_HEADS:.+]] = torch.aten.unflatten.int %arg1,
+// CHECK:      %[[K:.+]] = torch.aten.transpose.int %[[K_HEADS]], {{.*}} -> !torch.vtensor<[2,2,3,8],f32>
+// CHECK:      %[[V_HEADS:.+]] = torch.aten.unflatten.int %arg2,
+// CHECK:      %[[V:.+]] = torch.aten.transpose.int %[[V_HEADS]], {{.*}} -> !torch.vtensor<[2,2,3,8],f32>
+// CHECK-NOT:  torch.aten.scatter.src
+// CHECK:      %[[COLUMNS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,1,1,3],si64>
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor %[[COLUMNS]], {{.*}} -> !torch.vtensor<[2,1,3,3],i1>
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[K]], %[[V]], %[[VALID]],
+// CHECK:      return %{{.+}}, %[[K]], %[[V]] :
+func.func @test_group_query_attention_no_past(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,3,8],f32>, !torch.vtensor<[2,2,3,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %none = torch.constant.none
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %none, %none, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.none, !torch.none, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,3,8],f32>, !torch.vtensor<[2,2,3,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,3,8],f32>, !torch.vtensor<[2,2,3,8],f32>
+}
+
+// -----
+
+// qk_output 1 reports the scaled scores, with masked ones as 0, over the
+// first total_sequence_length = 7 rows of the 9-row cache.
+// CHECK-LABEL: func.func @test_group_query_attention_qk_output_before_softmax
+// CHECK:      %[[START:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[2,1,3,9],i1>
+// CHECK:      %[[SCORES:.+]] = torch.aten.mul.Scalar {{.*}} -> !torch.vtensor<[2,4,3,9],f32>
+// CHECK:      %[[ZERO:.+]] = torch.constant.float 0.000000e+00
+// CHECK:      %[[QK_ALL:.+]] = torch.aten.where.ScalarOther %[[VALID]], %[[SCORES]], %[[ZERO]] :
+// CHECK:      %[[NEG_INF:.+]] = torch.constant.float 0xFFF0000000000000
+// CHECK:      %[[MASKED:.+]] = torch.aten.where.ScalarOther %[[VALID]], %[[SCORES]], %[[NEG_INF]] :
+// CHECK:      torch.aten.softmax.int %[[MASKED]],
+// CHECK:      %[[QK_LEN:.+]] = torch.constant.int 7{{$}}
+// CHECK:      %[[LAST_DIM:.+]] = torch.constant.int 3{{$}}
+// CHECK:      %[[QK:.+]] = torch.aten.slice.Tensor %[[QK_ALL]], %[[LAST_DIM]], %[[START]], %[[QK_LEN]], {{.*}} -> !torch.vtensor<[2,4,3,7],f32>
+// CHECK:      return %{{.+}}, %{{.+}}, %{{.+}}, %[[QK]] :
+func.func @test_group_query_attention_qk_output_before_softmax(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,9,8],f32>, %past_value: !torch.vtensor<[2,2,9,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,4,3,7],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:4 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.qk_output = 1 : si64} : (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,3,16],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,4,3,7],f32>)
+  return %0#0, %0#1, %0#2, %0#3 : !torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,4,3,7],f32>
+}
+
+// -----
+
+// The windowed cache drops capacity - local_window_size + 1 rows at a time, so
+// a dynamic capacity is checked against local_window_size at runtime.
+// CHECK-LABEL: func.func @test_group_query_attention_sliding_window_cache_dynamic
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[SEQ_DIM:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: %[[SEQ:.+]] = torch.aten.size.int %arg0, %[[SEQ_DIM]] :
+// CHECK:      %[[PAST:.+]] = torch.aten.clamp_min
+// CHECK:      %[[ROW_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[CAPACITY:.+]] = torch.aten.size.int %arg3, %[[ROW_DIM]] :
+// CHECK:      %[[WINDOW:.+]] = torch.constant.int 5{{$}}
+// CHECK-NEXT: %[[FITS_WINDOW:.+]] = torch.aten.ge.int %[[CAPACITY]], %[[WINDOW]] :
+// CHECK-NEXT: torch.runtime.assert %[[FITS_WINDOW]], "expected a past capacity of at least local_window_size with sliding_window_cache"
+// CHECK-NEXT: %[[BLOCK_MINUS_ONE:.+]] = torch.aten.sub.int %[[CAPACITY]], %[[WINDOW]] :
+// CHECK-NEXT: %[[BLOCK:.+]] = torch.aten.add.int %[[BLOCK_MINUS_ONE]], %[[ONE]] :
+// CHECK:      torch.aten.sub.Scalar %[[PAST]], %[[CAPACITY]],
+// CHECK:      %[[ROUNDED:.+]] = torch.aten.add.Scalar %{{.+}}, %[[BLOCK_MINUS_ONE]],
+// CHECK-NEXT: %[[BLOCKS:.+]] = torch.aten.floor_divide.Scalar %[[ROUNDED]], %[[BLOCK]] :
+// CHECK-NEXT: %[[DROPPED:.+]] = torch.aten.mul.Scalar %[[BLOCKS]], %[[BLOCK]] :
+// CHECK-NEXT: torch.aten.sub.Tensor %[[PAST]], %[[DROPPED]],
+// CHECK:      torch.aten.add.int %[[CAPACITY]], %[[SEQ]] :
+// CHECK:      %[[PAD:.+]] = torch.prim.ListConstruct %{{.+}}, %{{.+}}, %{{.+}}, %[[SEQ]] :
+// CHECK:      torch.aten.constant_pad_nd %arg3, %[[PAD]], {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
+func.func @test_group_query_attention_sliding_window_cache_dynamic(%query: !torch.vtensor<[?,?,32],f32>, %key: !torch.vtensor<[?,?,16],f32>, %value: !torch.vtensor<[?,?,16],f32>, %past_key: !torch.vtensor<[?,2,?,8],f32>, %past_value: !torch.vtensor<[?,2,?,8],f32>, %seqlens_k: !torch.vtensor<[?],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[?,?,32],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.local_window_size = 5 : si64, torch.onnx.sliding_window_cache = 1 : si64} : (!torch.vtensor<[?,?,32],f32>, !torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,?,16],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[?,?,32],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[?,?,32],f32>, !torch.vtensor<[?,2,?,8],f32>, !torch.vtensor<[?,2,?,8],f32>
+}
+
+// -----
+
+// A windowed cache counts its tokens from seqlens_k alone, also on the first
+// prompt (total_sequence_length == sequence_length), but its rotary positions
+// follow the first-prompt rule as in onnxruntime.
+// CHECK-LABEL: func.func @test_group_query_attention_sliding_window_cache_rotary
+// CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
+// CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:      %[[SEQ_LEN:.+]] = torch.constant.int 2{{$}}
+// CHECK:      %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %{{.+}}, %[[SEQ_LEN]] :
+// CHECK-NEXT: %[[TOKENS_BEFORE:.+]] = torch.aten.sub.Scalar %{{.+}}, %[[SEQ_LEN]], %[[ONE]] :
+// CHECK-NEXT: %[[CACHED:.+]] = torch.aten.clamp_min %[[TOKENS_BEFORE]], %[[ZERO]] :
+// CHECK-NEXT: %[[PAST:.+]] = torch.aten.where.ScalarSelf %[[IS_FIRST_PROMPT]], %[[ZERO]], %[[CACHED]] :
+// CHECK:      %[[PAST_2D:.+]] = torch.aten.view %[[PAST]], {{.*}} -> !torch.vtensor<[1,1],si64>
+// CHECK:      %[[POSITIONS:.+]] = torch.aten.add.Tensor %[[PAST_2D]], %{{.+}}, %[[ONE]] : {{.*}} -> !torch.vtensor<[1,2],si64>
+// CHECK:      torch.onnx.rotary_embedding %{{.+}}, %[[POSITIONS]],
+// CHECK:      torch.onnx.rotary_embedding %{{.+}}, %[[POSITIONS]],
+// CHECK:      %[[CAPACITY:.+]] = torch.constant.int 4{{$}}
+// CHECK:      torch.aten.sub.Scalar %[[CACHED]], %[[CAPACITY]],
+func.func @test_group_query_attention_sliding_window_cache_rotary(%query: !torch.vtensor<[1,2,64],f32>, %key: !torch.vtensor<[1,2,32],f32>, %value: !torch.vtensor<[1,2,32],f32>, %past_key: !torch.vtensor<[1,2,4,16],f32>, %past_value: !torch.vtensor<[1,2,4,16],f32>, %seqlens_k: !torch.vtensor<[1],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %cos_cache: !torch.vtensor<[8,8],f32>, %sin_cache: !torch.vtensor<[8,8],f32>) -> (!torch.vtensor<[1,2,64],f32>, !torch.vtensor<[1,2,4,16],f32>, !torch.vtensor<[1,2,4,16],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %cos_cache, %sin_cache) {torch.onnx.do_rotary = 1 : si64, torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.local_window_size = 4 : si64, torch.onnx.sliding_window_cache = 1 : si64} : (!torch.vtensor<[1,2,64],f32>, !torch.vtensor<[1,2,32],f32>, !torch.vtensor<[1,2,32],f32>, !torch.vtensor<[1,2,4,16],f32>, !torch.vtensor<[1,2,4,16],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[8,8],f32>, !torch.vtensor<[8,8],f32>) -> (!torch.vtensor<[1,2,64],f32>, !torch.vtensor<[1,2,4,16],f32>, !torch.vtensor<[1,2,4,16],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,2,64],f32>, !torch.vtensor<[1,2,4,16],f32>, !torch.vtensor<[1,2,4,16],f32>
+}
+
+// -----
+
+// With a dynamic sequence length, the grouped rows of the explicit scores
+// unflatten into [groups, -1], whose sequence size unflatten infers.
+// CHECK-LABEL: func.func @test_group_query_attention_softcap_dynamic_seq
+// CHECK:      %[[GROUPED_QK:.+]] = torch.aten.matmul {{.*}} -> !torch.vtensor<[1,2,?,?],f32>
+// CHECK-NEXT: %[[ROWS_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[GROUPS:.+]] = torch.constant.int 4{{$}}
+// CHECK-NEXT: %[[INFERRED:.+]] = torch.constant.int -1{{$}}
+// CHECK-NEXT: %[[ROW_SIZES:.+]] = torch.prim.ListConstruct %[[GROUPS]], %[[INFERRED]] :
+// CHECK-NEXT: %[[QK_SPLIT:.+]] = torch.aten.unflatten.int %[[GROUPED_QK]], %[[ROWS_DIM]], %[[ROW_SIZES]] : {{.*}} -> !torch.vtensor<[1,2,4,?,?],f32>
+// CHECK:      torch.aten.flatten.using_ints %[[QK_SPLIT]], {{.*}} -> !torch.vtensor<[1,8,?,?],f32>
+func.func @test_group_query_attention_softcap_dynamic_seq(%query: !torch.vtensor<[1,?,64],f32>, %key: !torch.vtensor<[1,?,16],f32>, %value: !torch.vtensor<[1,?,16],f32>, %past_key: !torch.vtensor<[1,2,?,8],f32>, %past_value: !torch.vtensor<[1,2,?,8],f32>, %seqlens_k: !torch.vtensor<[1],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,?,64],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,?,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 8 : si64, torch.onnx.softcap = 2.500000e+00 : f32} : (!torch.vtensor<[1,?,64],f32>, !torch.vtensor<[1,?,16],f32>, !torch.vtensor<[1,?,16],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,?,64],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,?,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,?,64],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,?,8],f32>
+}
+
+// -----
+
+// Dynamic batch and head dims of attention_bias hold 1 or the full size at
+// runtime. The elementwise lowerings broadcast only static unit dims, so both
+// are expanded before the mask.
+// CHECK-LABEL: func.func @test_group_query_attention_attention_bias_dynamic_dims
+// CHECK:      %[[BATCH:.+]] = torch.constant.int 2{{$}}
+// CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[2,1,1,8],i1>
+// CHECK-NEXT: %[[KEEP:.+]] = torch.constant.int -1{{$}}
+// CHECK-NEXT: %[[HEADS:.+]] = torch.constant.int 4{{$}}
+// CHECK-NEXT: %[[SIZES:.+]] = torch.prim.ListConstruct %[[BATCH]], %[[HEADS]], %[[KEEP]], %[[KEEP]] :
+// CHECK-NEXT: %[[BIAS:.+]] = torch.aten.expand %arg7, %[[SIZES]], %{{.+}} : !torch.vtensor<[?,?,1,8],f32>, !torch.list<int>, !torch.bool -> !torch.vtensor<[2,4,1,8],f32>
+// CHECK:      %[[MASK:.+]] = torch.aten.where.ScalarOther %[[VALID]], %[[BIAS]], %float-Inf
+// CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %{{.+}}, %{{.+}}, %[[MASK]],
+func.func @test_group_query_attention_attention_bias_dynamic_dims(%query: !torch.vtensor<[2,1,32],f32>, %key: !torch.vtensor<[2,1,16],f32>, %value: !torch.vtensor<[2,1,16],f32>, %past_key: !torch.vtensor<[2,2,8,8],f32>, %past_value: !torch.vtensor<[2,2,8,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %attention_bias: !torch.vtensor<[?,?,1,8],f32>) -> (!torch.vtensor<[2,1,32],f32>, !torch.vtensor<[2,2,8,8],f32>, !torch.vtensor<[2,2,8,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %none = torch.constant.none
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %none, %none, %none, %attention_bias) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[2,1,32],f32>, !torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,1,16],f32>, !torch.vtensor<[2,2,8,8],f32>, !torch.vtensor<[2,2,8,8],f32>, !torch.vtensor<[2],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.vtensor<[?,?,1,8],f32>) -> (!torch.vtensor<[2,1,32],f32>, !torch.vtensor<[2,2,8,8],f32>, !torch.vtensor<[2,2,8,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2,1,32],f32>, !torch.vtensor<[2,2,8,8],f32>, !torch.vtensor<[2,2,8,8],f32>
 }
