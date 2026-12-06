@@ -1949,26 +1949,17 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         auto loc = binder.getLoc();
 
-        Value scale = Torch::ConstantFloatOp::create(
-            rewriter, loc, rewriter.getType<Torch::FloatType>(),
-            rewriter.getF64FloatAttr(1.0));
-        if (binder.tensorOperandAtIndex(inputZp, 2)) {
-          inputZp = Torch::ConstantIntOp::create(rewriter, loc,
-                                                 rewriter.getI64IntegerAttr(0));
-        } else {
-          inputZp = Torch::AtenItemOp::create(
-              rewriter, loc, rewriter.getType<Torch::IntType>(), inputZp);
-        }
+        // An omitted zero point is null, which dequantizes with zero point 0.
+        if (binder.tensorOperandAtIndex(inputZp, 2))
+          inputZp = Value();
 
         // Determine whether weight zero-point is per-tensor or per-channel.
         // w_zero_point in ONNX is optional and, when present, can
         // be a scalar (per-tensor) or a 1-D tensor whose size equals the
         // number of output channels (per-channel).
-        bool isPerChannelWeight = false;
+        std::optional<int64_t> weightAxis;
         if (binder.tensorOperandAtIndex(weightZp, 3)) {
-          // w_zero_point not provided: default to scalar 0.
-          weightZp = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(0));
+          weightZp = Value();
         } else if (auto zpTy =
                        dyn_cast<Torch::ValueTensorType>(weightZp.getType())) {
           if (!zpTy.hasSizes())
@@ -1979,12 +1970,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             return rewriter.notifyMatchFailure(
                 binder.op, "w_zero_point must be a scalar or 1-D tensor");
           bool isScalar = zpSizes.empty() || zpSizes[0] == 1;
-          if (isScalar) {
-            // Scalar or single-element 1-D tensor: extract as a single int
-            // for per-tensor dequantization.
-            weightZp = Torch::AtenItemOp::create(
-                rewriter, loc, rewriter.getType<Torch::IntType>(), weightZp);
-          } else {
+          if (!isScalar) {
             // 1-D tensor with size > 1: per-channel zero-point.
             if (zpSizes[0] == Torch::kUnknownSize ||
                 weightShape[0] == Torch::kUnknownSize)
@@ -1995,7 +1981,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
               return rewriter.notifyMatchFailure(
                   binder.op, "w_zero_point length must match the number of "
                              "output channels");
-            isPerChannelWeight = true;
+            weightAxis = 0;
           }
         }
 
@@ -2042,34 +2028,19 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         // Dequantize input (always per-tensor).
         Value dequantizedInput;
-        if (failed(createDequantizeTensor(rewriter, loc, input, scale, inputZp,
-                                          dequantizedInput, computeTy)))
+        if (failed(createUnitScaleDequantizeTensor(
+                rewriter, loc, input, inputZp, /*axis=*/std::nullopt,
+                dequantizedInput, computeTy)))
           return rewriter.notifyMatchFailure(
               binder.op, "failed to dequantize input tensor");
 
         // Dequantize weight (per-tensor or per-channel).
         Value dequantizedWeight;
-        if (isPerChannelWeight) {
-          int64_t numChannels = weightShape[0];
-          auto onesAttr = DenseElementsAttr::get(
-              RankedTensorType::get({numChannels}, rewriter.getF32Type()),
-              1.0f);
-          auto scalesTensorTy = rewriter.getType<Torch::ValueTensorType>(
-              ArrayRef<int64_t>{numChannels}, rewriter.getF32Type());
-          Value weightScales = Torch::ValueTensorLiteralOp::create(
-              rewriter, loc, scalesTensorTy, onesAttr);
-          if (failed(createDequantizePerChannelTensor(
-                  rewriter, loc, weight, weightScales, weightZp,
-                  /*axis=*/0, dequantizedWeight, computeTy)))
-            return rewriter.notifyMatchFailure(
-                binder.op, "failed to dequantize weight tensor (per-channel)");
-        } else {
-          if (failed(createDequantizeTensor(rewriter, loc, weight, scale,
-                                            weightZp, dequantizedWeight,
-                                            computeTy)))
-            return rewriter.notifyMatchFailure(
-                binder.op, "failed to dequantize weight tensor");
-        }
+        if (failed(createUnitScaleDequantizeTensor(
+                rewriter, loc, weight, weightZp, weightAxis, dequantizedWeight,
+                computeTy)))
+          return rewriter.notifyMatchFailure(
+              binder.op, "failed to dequantize weight tensor");
 
         auto floatResultTy = rewriter.getType<Torch::ValueTensorType>(
             resultType.getSizes(), computeTy);

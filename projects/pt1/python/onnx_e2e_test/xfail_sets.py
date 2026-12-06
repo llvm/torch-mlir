@@ -55,8 +55,13 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxMatMulInteger_ui8_vecmat",
     "OnnxMatMulInteger_ui8i8_batched",
     "OnnxMatMulInteger_ui8i8_broadcastBatch",
+    # Per-row and per-column zero points lower to
+    # quantized_decomposed.dequantize_per_channel, which TOSA cannot legalize.
+    "OnnxMatMulInteger_perRowZeroPoint",
+    "OnnxMatMulInteger_zeroPoints",
     # TOSA per-tensor DQ gives incorrect numerical results for uint8 inputs
     # above 127. Keep the full unsigned range in these tests to expose it.
+    "OnnxMatMulInteger_perTensorZeroPoints",
     "OnnxMatMulIntegerToFloat_aZeroPoint",
     "OnnxMatMulIntegerToFloat_bZeroPoint",
     # TOSA cannot lower aten.item on runtime qparams.
