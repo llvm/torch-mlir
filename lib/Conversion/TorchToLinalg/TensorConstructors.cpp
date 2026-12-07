@@ -512,15 +512,11 @@ public:
                 "memory_format is supported");
     }
 
-    // TODO: Add support for device arg other than cpu.
     if (!isa<Torch::NoneType>(op.getDevice().getType())) {
       std::string device;
       if (!matchPattern(op.getDevice(), m_TorchConstantDevice(device)))
         return rewriter.notifyMatchFailure(
             op, "unimplemented: device must be a constant str");
-      else if (device != "cpu")
-        return rewriter.notifyMatchFailure(
-            op, "unimplemented: device is expected to be cpu");
     }
 
     // TODO: Add support for non-strided layout.
