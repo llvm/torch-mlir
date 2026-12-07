@@ -96,6 +96,8 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxRNN_scaledtanh_no_parameters",
     "OnnxLSTM_alpha_order",
     "OnnxLSTM_bidirectional_reverse_alpha",
+    "OnnxGRU_bidirectional_reverse_alpha",
+    "OnnxRNN_bidirectional_reverse_alpha",
     "OnnxRNN_thresholdedrelu_at_alpha",
     # Loop lowers to torch.prim.Loop, which has no torch -> tosa lowering.
     "OnnxLoop_constTrueInitComputedCond",
@@ -111,6 +113,21 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxRNN_dynamicSeq",
     "OnnxRNN_dynamicBatch",
     "OnnxRNN_dynamicAllDims",
+    # Onnx{LSTM,GRU,RNN}_{reverse,bidirectional}*: torch.prim.Loop has no
+    # torch -> tosa lowering, and the *_dynamic* variants also need
+    # torch.aten.size.int.
+    "OnnxLSTM_reverse",
+    "OnnxLSTM_reverse_dynamicSeq",
+    "OnnxLSTM_reverse_dynamicBatch",
+    "OnnxLSTM_bidirectional_dynamicSeq",
+    "OnnxRNN_reverse",
+    "OnnxRNN_reverse_dynamicSeq",
+    "OnnxRNN_bidirectional",
+    "OnnxRNN_bidirectional_dynamicBatch",
+    "OnnxGRU_reverse",
+    "OnnxGRU_reverse_dynamicSeq",
+    "OnnxGRU_bidirectional",
+    "OnnxGRU_bidirectional_dynamicBatch",
     # NonMaxSuppression: the torchvision.nms decomposition is a torch.prim.Loop,
     # and the score_threshold filter uses aten.nonzero, whose decomposition
     # needs aten.Int.Tensor for its data-dependent size. Neither has a

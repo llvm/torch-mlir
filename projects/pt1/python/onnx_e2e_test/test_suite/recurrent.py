@@ -224,6 +224,27 @@ class OnnxLSTM_bidirectional_reverse_alpha(_RecurrentActivationTest):
     _BETA = [0.4]
 
 
+# The same for a bidirectional GRU: the reverse f (LeakyRelu) gets the second
+# alpha.
+@register_onnx_test
+class OnnxGRU_bidirectional_reverse_alpha(_RecurrentActivationTest):
+    _OP = "GRU"
+    _DIRECTION = "bidirectional"
+    _ACTIVATIONS = ["HardSigmoid", "Tanh", "LeakyRelu", "Tanh"]
+    _ALPHA = [0.3, 0.2]
+    _BETA = [0.4]
+
+
+# A bidirectional RNN uses LeakyRelu forward and HardSigmoid in reverse, which
+# takes the second alpha and the only beta.
+@register_onnx_test
+class OnnxRNN_bidirectional_reverse_alpha(_RecurrentActivationTest):
+    _DIRECTION = "bidirectional"
+    _ACTIVATIONS = ["LeakyRelu", "HardSigmoid"]
+    _ALPHA = [0.3, 0.2]
+    _BETA = [0.4]
+
+
 # ThresholdedRelu keeps x only where x > alpha. With zero weights and an input
 # bias of alpha, every pre-activation equals alpha, so every output is 0.
 @register_onnx_test
@@ -356,5 +377,160 @@ class OnnxLSTM_dynamicAllDims(_OnnxLstmDynamicBase):
     _INPUT = 2
 
     @annotate_inputs([("X", torch.float32, [-1, -1, -1])])
+    def graph(self):
+        return self._graph()
+
+
+# ==============================================================================
+# LSTM, GRU and RNN reverse and bidirectional; hidden_size=3. X is the runtime
+# input. W/R/B and initial_h (and initial_c for LSTM) are random initializers
+# with separate values per direction, so taking the wrong direction's slice or
+# state changes the result. A -1 dim is symbolic and fed as size 2, so static
+# dims use other sizes. ONNX Runtime is the reference, as for the activation
+# tests.
+# ==============================================================================
+
+
+class _RecurrentDirectionTest(OnnxTestCase):
+    use_onnxruntime_reference = True
+    _OP = "LSTM"
+    _DIRECTION = "reverse"
+    # Run-time batch size: the static batch, or 2 for a symbolic batch.
+    _BATCH, _INPUT, _HIDDEN = 3, 5, 3
+
+    def _graph(self):
+        num_dir = 2 if self._DIRECTION == "bidirectional" else 1
+        gates = _GATES[self._OP] * self._HIDDEN
+        rng = np.random.default_rng(13)
+        arrays = {
+            "W": rng.standard_normal((num_dir, gates, self._INPUT)),
+            "R": rng.standard_normal((num_dir, gates, self._HIDDEN)),
+            "B": rng.standard_normal((num_dir, 2 * gates)),
+            "initial_h": rng.standard_normal((num_dir, self._BATCH, self._HIDDEN)),
+        }
+        inputs = ["X", "W", "R", "B", "", "initial_h"]
+        outputs = ["Y", "Y_h"]
+        if self._OP == "LSTM":
+            arrays["initial_c"] = rng.standard_normal(
+                (num_dir, self._BATCH, self._HIDDEN)
+            )
+            inputs.append("initial_c")
+            outputs.append("Y_c")
+        node = onnx.helper.make_node(
+            self._OP,
+            inputs,
+            outputs,
+            hidden_size=self._HIDDEN,
+            direction=self._DIRECTION,
+        )
+        initializers = [
+            onnx.numpy_helper.from_array(a.astype(np.float32), name=name)
+            for name, a in arrays.items()
+        ]
+        return [node], outputs, initializers
+
+
+@register_onnx_test
+class OnnxLSTM_reverse(_RecurrentDirectionTest):
+    @annotate_inputs([("X", torch.float32, [4, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxLSTM_reverse_dynamicSeq(_RecurrentDirectionTest):
+    @annotate_inputs([("X", torch.float32, [-1, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxLSTM_reverse_dynamicBatch(_RecurrentDirectionTest):
+    _BATCH = 2
+
+    @annotate_inputs([("X", torch.float32, [4, -1, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxLSTM_bidirectional_dynamicSeq(_RecurrentDirectionTest):
+    _DIRECTION = "bidirectional"
+
+    @annotate_inputs([("X", torch.float32, [-1, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxRNN_reverse(_RecurrentDirectionTest):
+    _OP = "RNN"
+
+    @annotate_inputs([("X", torch.float32, [4, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxRNN_reverse_dynamicSeq(_RecurrentDirectionTest):
+    _OP = "RNN"
+
+    @annotate_inputs([("X", torch.float32, [-1, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxRNN_bidirectional(_RecurrentDirectionTest):
+    _OP, _DIRECTION = "RNN", "bidirectional"
+
+    @annotate_inputs([("X", torch.float32, [4, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxRNN_bidirectional_dynamicBatch(_RecurrentDirectionTest):
+    _OP, _DIRECTION = "RNN", "bidirectional"
+    _BATCH = 2
+
+    @annotate_inputs([("X", torch.float32, [4, -1, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxGRU_reverse(_RecurrentDirectionTest):
+    _OP = "GRU"
+
+    @annotate_inputs([("X", torch.float32, [4, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxGRU_reverse_dynamicSeq(_RecurrentDirectionTest):
+    _OP = "GRU"
+
+    @annotate_inputs([("X", torch.float32, [-1, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxGRU_bidirectional(_RecurrentDirectionTest):
+    _OP, _DIRECTION = "GRU", "bidirectional"
+
+    @annotate_inputs([("X", torch.float32, [4, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxGRU_bidirectional_dynamicBatch(_RecurrentDirectionTest):
+    _OP, _DIRECTION = "GRU", "bidirectional"
+    _BATCH = 2
+
+    @annotate_inputs([("X", torch.float32, [4, -1, 5])])
     def graph(self):
         return self._graph()
