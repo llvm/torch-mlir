@@ -1876,8 +1876,9 @@ void AtenAddTensorOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
 }
 
 OpFoldResult AtenAddTensorOp::fold(FoldAdaptor adaptor) {
-  // Adding bool tensors is a logical or, which 1-bit integer addition does not
-  // compute (true + true wraps to false).
+  // PyTorch adds bool tensors as a logical or, so true + true is true. The
+  // integer fold below would add them as 1-bit integers, where true + true
+  // wraps to false, so bool results are not folded.
   auto resultTy = dyn_cast<ValueTensorType>(getType());
   if (resultTy && resultTy.hasDtype() && resultTy.getDtype().isInteger(1))
     return nullptr;
@@ -4342,12 +4343,14 @@ OpFoldResult AtenRemainderScalarOp::fold(FoldAdaptor adaptor) {
       return nullptr;
   }
 
-  // A non-zero result takes the sign of the divisor, as in `torch.remainder`.
+  // `torch.remainder` rounds the quotient toward -inf, so a non-zero result
+  // takes the sign of the divisor. fmod and srem round toward zero, so their
+  // result takes the sign of the dividend. The two differ only when the
+  // quotient is negative and the remainder is non-zero, and adding the divisor
+  // once turns the truncated remainder into the floored one, e.g. -7 rem 3 =
+  // -1 + 3 = 2.
   auto fpFold = [](llvm::ArrayRef<double> inputs) {
     assert(inputs.size() == 2);
-    // fmod gives the result the sign of the dividend. When that differs from
-    // the sign of the divisor, adding the divisor once gives the floored
-    // remainder, e.g. fmod(-7, 3) = -1 becomes 2.
     double ret = std::fmod(inputs[0], inputs[1]);
     if (ret != 0.0 && (ret < 0.0) != (inputs[1] < 0.0))
       ret += inputs[1];
@@ -4358,10 +4361,7 @@ OpFoldResult AtenRemainderScalarOp::fold(FoldAdaptor adaptor) {
     assert(inputs.size() == 2);
     if (unsign)
       return inputs[0].urem(inputs[1]);
-    // srem gives the result the sign of the dividend. When that differs from
-    // the sign of the divisor, adding the divisor once gives the floored
-    // remainder, e.g. srem(-7, 3) = -1 becomes 2. The sum cannot overflow
-    // because the two values have opposite signs.
+    // The sum cannot overflow because the two values have opposite signs.
     APInt ret = inputs[0].srem(inputs[1]);
     if (!ret.isZero() && ret.isNegative() != inputs[1].isNegative())
       ret += inputs[1];
