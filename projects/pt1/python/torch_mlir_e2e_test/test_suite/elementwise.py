@@ -5768,6 +5768,109 @@ def ElementwiseDivScalarRoundingModeTruncInt64Module_basic(module, tu: TestUtils
 # ==============================================================================
 
 
+# Operand products overflow int64, so a sign test via lhs * rhs is wrong.
+class ElementwiseRemainderTensorInt64LargeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([5], torch.int64, True),
+            ([5], torch.int64, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.remainder(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseRemainderTensorInt64LargeModule())
+def ElementwiseRemainderTensorInt64LargeModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor(
+            [
+                9223372036854775806,
+                4000000000,
+                -4000000000,
+                4000000000,
+                -7,
+            ],
+            dtype=torch.int64,
+        ),
+        torch.tensor(
+            [
+                9223372036854775807,
+                4000000001,
+                4000000001,
+                -4000000001,
+                2,
+            ],
+            dtype=torch.int64,
+        ),
+    )
+
+
+# ==============================================================================
+
+
+# Operand products overflow int32, so a sign test via lhs * rhs is wrong.
+class ElementwiseFloorDivideInt32OverflowModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([4], torch.int32, True),
+            ([4], torch.int32, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.floor_divide(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseFloorDivideInt32OverflowModule())
+def ElementwiseFloorDivideInt32OverflowModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([100000, 100000, -100000, -7], dtype=torch.int32),
+        torch.tensor([30000, -30000, 30000, 2], dtype=torch.int32),
+    )
+
+
+# ==============================================================================
+
+
+class ElementwiseFmodTensorInt64LargeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([4], torch.int64, True),
+            ([4], torch.int64, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.fmod(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseFmodTensorInt64LargeModule())
+def ElementwiseFmodTensorInt64LargeModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor(
+            [9223372036854775806, -9000000000, 9000000000, -7], dtype=torch.int64
+        ),
+        torch.tensor([4000000000, 4000000000, -4000000000, 2], dtype=torch.int64),
+    )
+
+
+# ==============================================================================
+
+
 class ElementwiseDivTensorRoundingModeTruncModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
