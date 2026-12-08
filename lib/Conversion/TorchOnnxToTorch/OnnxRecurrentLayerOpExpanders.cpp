@@ -1064,23 +1064,25 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
   return success();
 }
 
-// W[zrh] - W parameter weight matrix for update, reset, and hidden gates
-// R[zrh] - R recurrence weight matrix for update, reset, and hidden gates
-// Wb[zrh] - W bias vectors for update, reset, and hidden gates
-// Rb[zrh] - R bias vectors for update, reset, and hidden gates
+// ONNX GRU for one direction, with activations f (default Sigmoid) and g
+// (default Tanh). W, R and both halves of B hold the gates in z, r, h order.
+//   z = f(Xt.Wz^T + Wbz + H.Rz^T + Rbz)
+//   r = f(Xt.Wr^T + Wbr + H.Rr^T + Rbr)
+//   h = g(Xt.Wh^T + Wbh + (r * (H.Rh^T + Rbh)))   if linear_before_reset != 0
+//   h = g(Xt.Wh^T + Wbh + (r * H).Rh^T + Rbh)     if linear_before_reset == 0
+//   H_new = (1 - z) * h + z * H
 
 struct GruWeights {
-  Value Wz;
-  Value Wr;
-  Value Wh;
-  Value Rz;
-  Value Rr;
+  // Full [3 * hidden_size, input_size] input weight and [3 * hidden_size] bias.
+  Value W;
+  Value Wb;
+  // Recurrence weight and bias for the gates that do not depend on r: all three
+  // gates when linear_before_reset is set, or z and r otherwise.
+  Value RMain;
+  Value RbMain;
+  // Candidate gate recurrence weight and bias when linear_before_reset is
+  // false; null otherwise.
   Value Rh;
-  Value Wbz;
-  Value Wbr;
-  Value Wbh;
-  Value Rbz;
-  Value Rbr;
   Value Rbh;
 };
 
@@ -1094,65 +1096,121 @@ struct GruActivations {
   RecurrentActivation g;
 };
 
-Value gru_cell(ImplicitLocOpBuilder &b, Value Xt, Value H_prev,
-               GruWeights weights, GruActivations activations,
+// Slices [start, end) along `dim`, keeping the sizes of all other dims.
+static Value sliceTensorDim(ImplicitLocOpBuilder &b, Value value, int64_t dim,
+                            int64_t start, int64_t end) {
+  auto valueTy = cast<ValueTensorType>(value.getType());
+  SmallVector<int64_t> shape(valueTy.getSizes());
+  shape[dim] = end - start;
+  auto intType = b.getType<IntType>();
+  return AtenSliceTensorOp::create(
+      b, b.getType<ValueTensorType>(shape, valueTy.getDtype()), value,
+      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(dim)),
+      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(start)),
+      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(end)),
+      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1)));
+}
+
+// Projects X ([seq, batch, input]) to [seq, batch, out_size] with a single 2D
+// aten.linear over the flattened [seq * batch, input] matrix, avoiding a 3D
+// batch matmul that broadcasts W across seq.
+static Value projectGruInput(ImplicitLocOpBuilder &b, Value X, Value W,
+                             Value Wb, int64_t outSize, Type dtype) {
+  auto xTy = cast<ValueTensorType>(X.getType());
+  ArrayRef<int64_t> xSizes = xTy.getSizes();
+  int64_t flatRows =
+      (xSizes[0] != Torch::kUnknownSize && xSizes[1] != Torch::kUnknownSize)
+          ? xSizes[0] * xSizes[1]
+          : Torch::kUnknownSize;
+
+  auto intType = b.getType<IntType>();
+  Value cstZero = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(0));
+  Value cstOne = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1));
+
+  auto flatTy = b.getType<ValueTensorType>(
+      SmallVector<int64_t>{flatRows, xSizes[2]}, xTy.getDtype());
+  Value flatX = AtenFlattenUsingIntsOp::create(b, flatTy, X, cstZero, cstOne);
+
+  auto flatProjTy = b.getType<ValueTensorType>(
+      SmallVector<int64_t>{flatRows, outSize}, dtype);
+  Value flatProj = AtenLinearOp::create(b, flatProjTy, flatX, W, Wb);
+
+  Value seqLen = getTensorDimSize(b, X, 0);
+  Value batchSize = getTensorDimSize(b, X, 1);
+  Value cstOutSize =
+      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(outSize));
+  Value unflattenSizes = PrimListConstructOp::create(
+      b, b.getType<ListType>(intType), ValueRange({seqLen, batchSize}));
+  auto projTy =
+      getTensorTypeFromShapeValues({seqLen, batchSize, cstOutSize}, dtype);
+  return AtenUnflattenIntOp::create(b, projTy, flatProj, cstZero,
+                                    unflattenSizes);
+}
+
+// One GRU timestep. XtProj holds Xt.W^T + Wb with shape
+// [batch, 3 * hidden_size].
+Value gru_cell(ImplicitLocOpBuilder &b, Value XtProj, Value H_prev,
+               const GruWeights &weights, const GruActivations &activations,
                bool linear_before_reset) {
   auto hTy = cast<ValueTensorType>(H_prev.getType());
+  int64_t batchSize = hTy.getSizes()[0];
+  int64_t hiddenSize = hTy.getSizes()[1];
 
   auto intType = b.getType<IntType>();
   Value cstOne = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1));
 
-  Value z_w = AtenLinearOp::create(b, hTy, Xt, weights.Wz, weights.Wbz);
-  Value z_r = AtenLinearOp::create(b, hTy, H_prev, weights.Rz, weights.Rbz);
-  Value z_pre = AtenAddTensorOp::create(b, hTy, z_w, z_r, cstOne);
-  Value zt = createRecurrentActivation(b, activations.f, z_pre);
+  // Compute H.R^T + Rb for the gates that do not depend on r in one matmul.
+  int64_t mainGates = linear_before_reset ? 3 : 2;
+  auto hRTy = b.getType<ValueTensorType>(
+      SmallVector<int64_t>{batchSize, mainGates * hiddenSize}, hTy.getDtype());
+  Value hR =
+      AtenLinearOp::create(b, hRTy, H_prev, weights.RMain, weights.RbMain);
 
-  Value r_w = AtenLinearOp::create(b, hTy, Xt, weights.Wr, weights.Wbr);
-  Value r_r = AtenLinearOp::create(b, hTy, H_prev, weights.Rr, weights.Rbr);
-  Value r_pre = AtenAddTensorOp::create(b, hTy, r_w, r_r, cstOne);
-  Value rt = createRecurrentActivation(b, activations.f, r_pre);
+  // z and r share activation f, so compute both pre-activations and f together.
+  Value zrIn = sliceTensorDim(b, XtProj, 1, 0, 2 * hiddenSize);
+  Value zrRec =
+      linear_before_reset ? sliceTensorDim(b, hR, 1, 0, 2 * hiddenSize) : hR;
+  Value zrPre = AtenAddTensorOp::create(b, zrIn.getType(), zrIn, zrRec, cstOne);
+  Value zr = createRecurrentActivation(b, activations.f, zrPre);
+  Value zt = sliceTensorDim(b, zr, 1, 0, hiddenSize);
+  Value rt = sliceTensorDim(b, zr, 1, hiddenSize, 2 * hiddenSize);
 
-  Value h_w = AtenLinearOp::create(b, hTy, Xt, weights.Wh, weights.Wbh);
+  Value hIn = sliceTensorDim(b, XtProj, 1, 2 * hiddenSize, 3 * hiddenSize);
   Value h_r;
   if (linear_before_reset) {
-    // when linear_before_reset = 1, multiply r with H_prev to reset
-    // before applying linear layer
-    Value h_linear =
-        AtenLinearOp::create(b, hTy, H_prev, weights.Rh, weights.Rbh);
-    h_r = AtenMulTensorOp::create(b, hTy, h_linear, rt);
+    Value hRec = sliceTensorDim(b, hR, 1, 2 * hiddenSize, 3 * hiddenSize);
+    h_r = AtenMulTensorOp::create(b, hTy, hRec, rt);
   } else {
-    // otherwise, multiply first and then apply linear layer
-    Value h_reset = AtenMulTensorOp::create(b, hTy, H_prev, rt);
-    h_r = AtenLinearOp::create(b, hTy, h_reset, weights.Rh, weights.Rbh);
+    Value hReset = AtenMulTensorOp::create(b, hTy, H_prev, rt);
+    h_r = AtenLinearOp::create(b, hTy, hReset, weights.Rh, weights.Rbh);
   }
-  Value h_pre = AtenAddTensorOp::create(b, hTy, h_w, h_r, cstOne);
-  Value ht = createRecurrentActivation(b, activations.g, h_pre);
+  Value hPre = AtenAddTensorOp::create(b, hTy, hIn, h_r, cstOne);
+  Value ht = createRecurrentActivation(b, activations.g, hPre);
 
-  // Create a constant tensor filled with ones, matching the shape of zt
-  Value cstNone = ConstantNoneOp::create(b);
-  int64_t typeInt = (int64_t)getScalarTypeForType(hTy.getDtype());
-  Value dtype = ConstantIntOp::create(b, b.getI64IntegerAttr(typeInt));
-  Value ones = Torch::AtenOnesLikeOp::create(
-      b, hTy, zt, dtype, /*layout=*/cstNone,
-      /*device=*/cstNone, /*pin_memory=*/cstNone, /*memory_format=*/cstNone);
-
-  Value one_minus_zt = AtenSubTensorOp::create(b, hTy, ones, zt, cstOne);
-  Value ht_scaled = AtenMulTensorOp::create(b, hTy, one_minus_zt, ht);
-  Value H_prev_zt = AtenMulTensorOp::create(b, hTy, H_prev, zt);
-  Value H_new = AtenAddTensorOp::create(b, hTy, ht_scaled, H_prev_zt, cstOne);
-
-  return H_new;
+  Value oneMinusZt =
+      AtenRsubScalarOp::create(b, hTy, zt, cstOne, /*alpha=*/cstOne);
+  Value htScaled = AtenMulTensorOp::create(b, hTy, oneMinusZt, ht);
+  Value hPrevZt = AtenMulTensorOp::create(b, hTy, H_prev, zt);
+  return AtenAddTensorOp::create(b, hTy, htScaled, hPrevZt, cstOne);
 }
 
 GruLayerOutput gru_layer(ImplicitLocOpBuilder &b, Value X, Value initial_h,
-                         GruWeights weights, GruActivations activations,
+                         const GruWeights &weights,
+                         const GruActivations &activations,
                          bool linear_before_reset) {
-  RecurrentLoopOutput loop =
-      runRecurrentLoop(b, X, {initial_h},
-                       [&](Value Xt, ValueRange states) -> SmallVector<Value> {
-                         return {gru_cell(b, Xt, states[0], weights,
-                                          activations, linear_before_reset)};
-                       });
+  auto hTy = cast<ValueTensorType>(initial_h.getType());
+  int64_t hiddenSize = hTy.getSizes()[1];
+
+  // X.W^T + Wb does not depend on H, so compute it for all timesteps before
+  // the loop.
+  Value XProj = projectGruInput(b, X, weights.W, weights.Wb, 3 * hiddenSize,
+                                hTy.getDtype());
+  RecurrentLoopOutput loop = runRecurrentLoop(
+      b, XProj, {initial_h},
+      [&](Value XtProj, ValueRange states) -> SmallVector<Value> {
+        return {gru_cell(b, XtProj, states[0], weights, activations,
+                         linear_before_reset)};
+      });
   return {loop.Y, loop.states[0]};
 }
 
@@ -1163,8 +1221,6 @@ LogicalResult OnnxGruExpander(OpBinder binder,
 
   auto intType = b.getType<IntType>();
   Value cstNone = ConstantNoneOp::create(b);
-  Value cstZero = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(0));
-  Value cstOne = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1));
 
   // Binding arguments
   ValueTensorType yTy, Y_hType;
@@ -1219,9 +1275,6 @@ LogicalResult OnnxGruExpander(OpBinder binder,
                                      /*numGates=*/3, hidden_size)))
     return failure();
 
-  // Validations
-  int64_t input_size = xTy.getSizes()[2];
-
   // Setting up initial_h
   if (binder.tensorOperandAtIndex(initial_h, 5)) {
     Value cstNumDirections =
@@ -1272,62 +1325,29 @@ LogicalResult OnnxGruExpander(OpBinder binder,
                                    cstNone, cstNone);
   }
 
-  // Slice a tensor into numSlices slices of size sliceSize
-  // This is used for slicing the weights & biases into the individual gates
-  auto sliceTensor = [&](Value tensor, int64_t sliceSize, int64_t numSlices,
-                         ValueTensorType sliceType) {
-    SmallVector<Value> slices;
-    for (int64_t i = 0; i < numSlices; ++i) {
-      Value start =
-          ConstantIntOp::create(b, intType, b.getI64IntegerAttr(i * sliceSize));
-      Value end = ConstantIntOp::create(
-          b, intType, b.getI64IntegerAttr((i + 1) * sliceSize));
-
-      Value slice = AtenSliceTensorOp::create(b, sliceType, tensor,
-                                              cstZero, // dim to slice on
-                                              start, end,
-                                              cstOne // step
-      );
-
-      slices.push_back(slice);
-    }
-    return slices;
-  };
-
-  // Slice W ([3 * hidden_size, input_size]) into the z, r and h gates. Take the
-  // slices' input size from W itself; if it is dynamic, use X's, which ONNX
-  // requires to be equal (and may be dynamic too).
-  int64_t wInputSize =
-      wTy.getSizes()[2] != Torch::kUnknownSize ? wTy.getSizes()[2] : input_size;
-  auto wSliceType = b.getType<ValueTensorType>(
-      llvm::SmallVector<int64_t>{hidden_size, wInputSize}, wTy.getDtype());
-  auto rSliceType = b.getType<ValueTensorType>(
-      llvm::SmallVector<int64_t>{hidden_size, hidden_size}, wTy.getDtype());
-  auto bSliceType = b.getType<ValueTensorType>(
-      llvm::SmallVector<int64_t>{hidden_size}, wTy.getDtype());
-
-  // Slice W, R and B of each direction into the z, r and h gates. Row d of B
-  // is [Wbz, Wbr, Wbh, Rbz, Rbr, Rbh].
+  // Prepare per-direction packed weights and biases. Row d of B holds
+  // [Wbz, Wbr, Wbh, Rbz, Rbr, Rbh].
   SmallVector<GruWeights> weights;
   SmallVector<Value> initialStates;
   for (int64_t d = 0; d < num_directions; ++d) {
     GruWeights weights_d;
-    auto W_slices =
-        sliceTensor(getDirection(b, d, W), hidden_size, 3, wSliceType);
-    std::tie(weights_d.Wz, weights_d.Wr, weights_d.Wh) =
-        std::make_tuple(W_slices[0], W_slices[1], W_slices[2]);
-
-    auto R_slices =
-        sliceTensor(getDirection(b, d, R), hidden_size, 3, rSliceType);
-    std::tie(weights_d.Rz, weights_d.Rr, weights_d.Rh) =
-        std::make_tuple(R_slices[0], R_slices[1], R_slices[2]);
-
-    auto B_slices =
-        sliceTensor(getDirection(b, d, B), hidden_size, 6, bSliceType);
-    std::tie(weights_d.Wbz, weights_d.Wbr, weights_d.Wbh, weights_d.Rbz,
-             weights_d.Rbr, weights_d.Rbh) =
-        std::make_tuple(B_slices[0], B_slices[1], B_slices[2], B_slices[3],
-                        B_slices[4], B_slices[5]);
+    weights_d.W = getDirection(b, d, W);
+    Value R_d = getDirection(b, d, R);
+    Value B_d = getDirection(b, d, B);
+    weights_d.Wb = sliceTensorDim(b, B_d, 0, 0, 3 * hidden_size);
+    if (linear_before_reset) {
+      weights_d.RMain = R_d;
+      weights_d.RbMain =
+          sliceTensorDim(b, B_d, 0, 3 * hidden_size, 6 * hidden_size);
+    } else {
+      weights_d.RMain = sliceTensorDim(b, R_d, 0, 0, 2 * hidden_size);
+      weights_d.RbMain =
+          sliceTensorDim(b, B_d, 0, 3 * hidden_size, 5 * hidden_size);
+      weights_d.Rh =
+          sliceTensorDim(b, R_d, 0, 2 * hidden_size, 3 * hidden_size);
+      weights_d.Rbh =
+          sliceTensorDim(b, B_d, 0, 5 * hidden_size, 6 * hidden_size);
+    }
     weights.push_back(weights_d);
     initialStates.push_back(getDirection(b, d, initial_h));
   }
