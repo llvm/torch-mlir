@@ -1355,9 +1355,9 @@ func.func @torch.aten.max.dim$basic(%arg0: tensor<3x2x3xf32>) -> tensor<3x2x1xf3
 // CHECK:           %[[VAL_2:.*]] = torch_c.to_builtin_tensor %[[VAL_1]] : !torch.vtensor<[3,2,3],si32> -> tensor<3x2x3xi32>
 // CHECK:           %[[VAL_3:.*]] = torch.constant.bool false
 // CHECK:           %[[VAL_4:.*]] = torch.constant.int 2
-// CHECK:           %[[VAL_5:.*]] = tosa.cast %[[VAL_2]] input_unsigned(false) : (tensor<3x2x3xi32>) -> tensor<3x2x3xf32>
-// CHECK:           %[[VAL_6:.*]] = tosa.argmax %[[VAL_5]] axis(2) : (tensor<3x2x3xf32>) -> tensor<3x2xi32>
-// CHECK:           %[[VAL_7:.*]] = arith.extsi %[[VAL_6]] : tensor<3x2xi32> to tensor<3x2xi64>
+// CHECK-NOT:       tosa.cast
+// CHECK:           %[[VAL_5:.*]] = tosa.argmax %[[VAL_2]] axis(2) : (tensor<3x2x3xi32>) -> tensor<3x2xi64>
+// CHECK-NOT:       arith.extsi
 // CHECK:           return %{{.*}} : tensor<3x2xi64>
 // CHECK:         }
 func.func @torch.aten.argmax$int32(%arg0: tensor<3x2x3xi32>) -> tensor<3x2xi64> {
@@ -1378,9 +1378,8 @@ func.func @torch.aten.argmax$int32(%arg0: tensor<3x2x3xi32>) -> tensor<3x2xi64> 
 // CHECK:           %[[VAL_3:.*]] = torch.constant.bool false
 // CHECK:           %[[VAL_4:.*]] = torch.constant.int 2
 // CHECK:           %[[VAL_5:.*]] = tosa.cast %[[VAL_2]] input_unsigned(false) : (tensor<3x2x3xi1>) -> tensor<3x2x3xi8>
-// CHECK:           %[[VAL_6:.*]] = tosa.cast %[[VAL_5]] input_unsigned(false) : (tensor<3x2x3xi8>) -> tensor<3x2x3xf32>
-// CHECK:           %[[VAL_7:.*]] = tosa.argmax %[[VAL_6]] axis(2) : (tensor<3x2x3xf32>) -> tensor<3x2xi32>
-// CHECK:           %[[VAL_8:.*]] = arith.extsi %[[VAL_7]] : tensor<3x2xi32> to tensor<3x2xi64>
+// CHECK:           %[[VAL_6:.*]] = tosa.argmax %[[VAL_5]] axis(2) : (tensor<3x2x3xi8>) -> tensor<3x2xi32>
+// CHECK:           %[[VAL_7:.*]] = arith.extsi %[[VAL_6]] : tensor<3x2xi32> to tensor<3x2xi64>
 // CHECK:           return %{{.*}} : tensor<3x2xi64>
 // CHECK:         }
 func.func @torch.aten.argmax$i1(%arg0: tensor<3x2x3xi1>) -> tensor<3x2xi64> {
@@ -1388,6 +1387,23 @@ func.func @torch.aten.argmax$i1(%arg0: tensor<3x2x3xi1>) -> tensor<3x2xi64> {
   %false = torch.constant.bool false
   %int2 = torch.constant.int 2
   %1 = torch.aten.argmax %0, %int2, %false : !torch.vtensor<[3,2,3],i1>, !torch.int, !torch.bool -> !torch.vtensor<[3,2],si64>
+  %2 = torch_c.to_builtin_tensor %1 : !torch.vtensor<[3,2],si64> -> tensor<3x2xi64>
+  return %2 : tensor<3x2xi64>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.argmax$int64(
+// CHECK-SAME:                                        %[[ARG0:.*]]: tensor<3x2x3xi64>) -> tensor<3x2xi64> {
+// CHECK-NOT:       tosa.cast
+// CHECK:           %[[ARGMAX:.*]] = tosa.argmax %{{.*}} axis(2) : (tensor<3x2x3xi64>) -> tensor<3x2xi64>
+// CHECK-NOT:       arith.extsi
+// CHECK:           return %{{.*}} : tensor<3x2xi64>
+func.func @torch.aten.argmax$int64(%arg0: tensor<3x2x3xi64>) -> tensor<3x2xi64> {
+  %0 = torch_c.from_builtin_tensor %arg0 : tensor<3x2x3xi64> -> !torch.vtensor<[3,2,3],si64>
+  %false = torch.constant.bool false
+  %int2 = torch.constant.int 2
+  %1 = torch.aten.argmax %0, %int2, %false : !torch.vtensor<[3,2,3],si64>, !torch.int, !torch.bool -> !torch.vtensor<[3,2],si64>
   %2 = torch_c.to_builtin_tensor %1 : !torch.vtensor<[3,2],si64> -> tensor<3x2xi64>
   return %2 : tensor<3x2xi64>
 }
@@ -2434,6 +2450,61 @@ func.func @torch.aten.min.dim$basic(%arg0: tensor<3x2x3xf32>) -> tensor<3x2x1xf3
 
 // -----
 
+// Integer min.dim indices use argmax(~x): ~x == -x - 1 reverses the order
+// without overflowing at INT64_MIN, and no lossy cast to f32 is inserted.
+// CHECK-LABEL:   func.func @torch.aten.min.dim$int64(
+// CHECK-NOT:       tosa.negate
+// CHECK-NOT:       tosa.cast
+// CHECK:           %[[NOT:.*]] = tosa.bitwise_not %{{.*}} : (tensor<3x2x3xi64>) -> tensor<3x2x3xi64>
+// CHECK:           tosa.argmax %[[NOT]] axis(2) : (tensor<3x2x3xi64>) -> tensor<3x2xi64>
+func.func @torch.aten.min.dim$int64(%arg0: !torch.vtensor<[3,2,3],si64>) -> !torch.vtensor<[3,2,1],si64> {
+  %true = torch.constant.bool true
+  %int2 = torch.constant.int 2
+  %values, %indices = torch.aten.min.dim %arg0, %int2, %true : !torch.vtensor<[3,2,3],si64>, !torch.int, !torch.bool -> !torch.vtensor<[3,2,1],si64>, !torch.vtensor<[3,2,1],si64>
+  return %indices : !torch.vtensor<[3,2,1],si64>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.min.dim$i1(
+// CHECK-NOT:       tosa.negate
+// CHECK:           %[[NOT:.*]] = tosa.logical_not %{{.*}} : (tensor<3x2x3xi1>) -> tensor<3x2x3xi1>
+// CHECK:           %[[CAST:.*]] = tosa.cast %[[NOT]] input_unsigned(false) : (tensor<3x2x3xi1>) -> tensor<3x2x3xi8>
+// CHECK:           tosa.argmax %[[CAST]] axis(2) : (tensor<3x2x3xi8>) -> tensor<3x2xi64>
+func.func @torch.aten.min.dim$i1(%arg0: !torch.vtensor<[3,2,3],i1>) -> !torch.vtensor<[3,2,1],si64> {
+  %true = torch.constant.bool true
+  %int2 = torch.constant.int 2
+  %values, %indices = torch.aten.min.dim %arg0, %int2, %true : !torch.vtensor<[3,2,3],i1>, !torch.int, !torch.bool -> !torch.vtensor<[3,2,1],i1>, !torch.vtensor<[3,2,1],si64>
+  return %indices : !torch.vtensor<[3,2,1],si64>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.max.dim$int32(
+// CHECK-NOT:       tosa.cast
+// CHECK:           tosa.argmax %{{.*}} axis(2) : (tensor<3x2x3xi32>) -> tensor<3x2xi64>
+func.func @torch.aten.max.dim$int32(%arg0: !torch.vtensor<[3,2,3],si32>) -> !torch.vtensor<[3,2,1],si64> {
+  %true = torch.constant.bool true
+  %int2 = torch.constant.int 2
+  %values, %indices = torch.aten.max.dim %arg0, %int2, %true : !torch.vtensor<[3,2,3],si32>, !torch.int, !torch.bool -> !torch.vtensor<[3,2,1],si32>, !torch.vtensor<[3,2,1],si64>
+  return %indices : !torch.vtensor<[3,2,1],si64>
+}
+
+// -----
+
+// Integer fmod computes the truncating division in i64 for i64 inputs.
+// CHECK-LABEL:   func.func @torch.aten.fmod.Tensor$int64(
+// CHECK-NOT:       tosa.cast
+// CHECK:           %[[DIV:.*]] = tosa.intdiv %{{.*}}, %{{.*}} : (tensor<2x4xi64>, tensor<2x4xi64>) -> tensor<2x4xi64>
+// CHECK:           %[[MUL:.*]] = tosa.mul %{{.*}}, %[[DIV]], %{{.*}} : (tensor<2x4xi64>, tensor<2x4xi64>, tensor<1xi8>) -> tensor<2x4xi64>
+// CHECK:           tosa.sub %{{.*}}, %[[MUL]] : (tensor<2x4xi64>, tensor<2x4xi64>) -> tensor<2x4xi64>
+func.func @torch.aten.fmod.Tensor$int64(%arg0: !torch.vtensor<[2, 4],si64>, %arg1: !torch.vtensor<[2, 4],si64>) -> !torch.vtensor<[2, 4],si64> {
+  %0 = torch.aten.fmod.Tensor %arg0, %arg1 : !torch.vtensor<[2, 4],si64>, !torch.vtensor<[2, 4],si64> -> !torch.vtensor<[2, 4],si64>
+  return %0 : !torch.vtensor<[2, 4],si64>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @torch.aten.min$basic(
 // CHECK-SAME:                                    %[[VAL_0:.*]]: !torch.vtensor<[3,2,3],f32>) -> !torch.vtensor<[1],f32> {
 // CHECK:           %[[VAL_1:.*]] = torch_c.to_builtin_tensor %[[VAL_0]] : !torch.vtensor<[3,2,3],f32> -> tensor<3x2x3xf32>
@@ -2645,9 +2716,9 @@ func.func @torch.aten.div.Tensor_mode$float_floor(%arg0: !torch.vtensor<[?, ?],f
 // CHECK:           %[[VAL_9:.*]] = tosa.reshape %[[VAL_7]], %[[VAL_8]] : (tensor<i64>, !tosa.shape<2>) -> tensor<1x1xi64>
 // CHECK:           %[[VAL_10:.*]] = tosa.const_shape values(dense<1> : tensor<2xindex>) : () -> !tosa.shape<2>
 // CHECK:           %[[VAL_11:.*]] = tosa.reshape %[[VAL_6]], %[[VAL_10]] : (tensor<i64>, !tosa.shape<2>) -> tensor<1x1xi64>
-// CHECK:           %[[VAL_12:.*]] = tosa.const values(dense<0> : tensor<1xi8>) : () -> tensor<1xi8>
-// CHECK:           %[[VAL_13:.*]] = tosa.mul %[[VAL_3]], %[[VAL_2]], %[[VAL_12]] : (tensor<?x?xi64>, tensor<?x?xi64>, tensor<1xi8>) -> tensor<?x?xi64>
-// CHECK:           %[[VAL_14:.*]] = tosa.greater %[[VAL_11]], %[[VAL_13]] : (tensor<1x1xi64>, tensor<?x?xi64>) -> tensor<?x?xi1>
+// CHECK:           %[[VAL_12:.*]] = tosa.greater %[[VAL_11]], %[[VAL_3]] : (tensor<1x1xi64>, tensor<?x?xi64>) -> tensor<?x?xi1>
+// CHECK:           %[[VAL_13:.*]] = tosa.greater %[[VAL_11]], %[[VAL_2]] : (tensor<1x1xi64>, tensor<?x?xi64>) -> tensor<?x?xi1>
+// CHECK:           %[[VAL_14:.*]] = tosa.logical_xor %[[VAL_12]], %[[VAL_13]] : (tensor<?x?xi1>, tensor<?x?xi1>) -> tensor<?x?xi1>
 // CHECK:           %[[VAL_15:.*]] = tosa.const values(dense<0> : tensor<1xi8>) : () -> tensor<1xi8>
 // CHECK:           %[[VAL_16:.*]] = tosa.mul %[[VAL_5]], %[[VAL_2]], %[[VAL_15]] : (tensor<?x?xi64>, tensor<?x?xi64>, tensor<1xi8>) -> tensor<?x?xi64>
 // CHECK:           %[[VAL_17:.*]] = tosa.equal %[[VAL_16]], %[[VAL_3]] : (tensor<?x?xi64>, tensor<?x?xi64>) -> tensor<?x?xi1>

@@ -552,6 +552,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     # dtypes.
     "AtenKthvalueUInt8Module_basic",
     "ElementwiseClampTensorUInt8Int16Module_basic",
+    "ElementwiseRemainderTensorInt64LargeModule_basic",
     "ScatterReduceUInt8MaxModule",
     "ScatterReduceUInt8MaxModuleIncludeSelf",
     "ScatterReduceUInt8MeanModule",
@@ -1006,6 +1007,9 @@ FX_IMPORTER_STABLEHLO_CRASHING_SET = {
 }
 
 STABLEHLO_PASS_SET = {
+    "ArgmaxInt32LargeModule_basic",
+    "ArgmaxInt64LargeModule_basic",
+    "ArgminInt64IntMinModule_basic",
     "AtenAsStridedAfterAliasDetachModule_basic",
     "AtenAsStridedAfterBroadcastToModule_basic",
     "AtenAsStridedAfterChainedViewsModule_basic",
@@ -1032,6 +1036,9 @@ STABLEHLO_PASS_SET = {
     "AtenAsStridedAfterViewModule_basic",
     "AtenAsStridedModule_basic",
     "AtenAsStridedNoStorageOffsetModule_basic",
+    "ElementwiseFloorDivideInt32OverflowModule_basic",
+    "ElementwiseFmodTensorInt64LargeModule_basic",
+    "MinDimInt64IntMinModule_basic",
     "ReduceAminmaxSingleDim_basic",
     "ReduceAminmaxAllDims_basic",
     "ReduceAmaxEmptyDim_basic",
@@ -1813,6 +1820,9 @@ FX_IMPORTER_TOSA_CRASHING_SET = {
 TOSA_PASS_SET = {
     "AddbmmBetaZeroNonFiniteInputModule_basic",
     "AddbmmWithAlphaBetaModule_basic",
+    "ArgmaxInt32LargeModule_basic",
+    "ArgmaxInt64LargeModule_basic",
+    "ArgminInt64IntMinModule_basic",
     "AtenAsStridedAfterAliasDetachModule_basic",
     "AtenAsStridedAfterBroadcastToModule_basic",
     "AtenAsStridedAfterChainedViewsModule_basic",
@@ -1842,11 +1852,15 @@ TOSA_PASS_SET = {
     "ConvolutionBackwardModule2DStatic_basic",
     "AtenEyeMModuleInt2D_basic",
     "AtenEyeModuleInt2D_basic",
+    "ElementwiseFloorDivideInt32OverflowModule_basic",
+    "ElementwiseFmodTensorInt64LargeModule_basic",
+    "ElementwiseRemainderTensorInt64LargeModule_basic",
     "ElementwiseWhereScalarOtherStaticModule_basic",
     "FullModuleFalsePinMemory_basic",
     "FullModuleInt2D_basic",
     "MaskedFillScalarFloatValueModule_basic",
     "MaskedFillScalarFloatValueStaticModule_basic",
+    "MinDimInt64IntMinModule_basic",
     "NewFullModuleInt2D_basic",
     "NewFullModuleInt3D_basic",
     "Threshold3dIntModule_basic",
