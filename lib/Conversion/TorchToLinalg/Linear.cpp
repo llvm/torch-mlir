@@ -900,7 +900,7 @@ bool isValueNegative(mlir::Value value) {
     return false;
 
   // Check if the folded result is a constant
-  if (auto attr = results.front().dyn_cast<mlir::Attribute>()) {
+  if (auto attr = llvm::dyn_cast_if_present<mlir::Attribute>(results.front())) {
     if (auto intAttr = dyn_cast<mlir::IntegerAttr>(attr)) {
       int64_t intValue = intAttr.getInt();
       return intValue < 0;
