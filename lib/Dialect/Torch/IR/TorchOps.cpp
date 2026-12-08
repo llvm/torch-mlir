@@ -1709,11 +1709,6 @@ static bool checkAllSplats(llvm::ArrayRef<Attribute> attrs) {
 llvm::SmallVector<double> getFoldValueAtIndexFp(llvm::ArrayRef<Attribute> attrs,
                                                 int64_t idx = 0) {
   llvm::SmallVector<double> splattrs;
-
-  // Note that i1 is neither signed nor unsigned.
-  // But we should trait i1 as unsigned, otherwise that
-  // APInt(1,1).getSExtValue() return allOnes 64-bit integer.
-  // So here only distinguish signed integer.
   auto convertAPIntToDouble = [](APInt value, bool isSigned) -> double {
     if (isSigned)
       return static_cast<double>(value.getSExtValue());
@@ -1729,7 +1724,8 @@ llvm::SmallVector<double> getFoldValueAtIndexFp(llvm::ArrayRef<Attribute> attrs,
         splattrs.push_back(dense.getValues<APFloat>()[idx].convertToDouble());
       }
     } else if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
-      bool isSigned = cast<IntegerType>(dense.getElementType()).isSigned();
+      bool isSigned = !useUnsignedIntegerSemantics(
+          cast<IntegerType>(dense.getElementType()));
       if (dense.isSplat()) {
         splattrs.push_back(
             convertAPIntToDouble(dense.getSplatValue<APInt>(), isSigned));
@@ -1740,7 +1736,8 @@ llvm::SmallVector<double> getFoldValueAtIndexFp(llvm::ArrayRef<Attribute> attrs,
     } else if (auto fpattr = dyn_cast<FloatAttr>(attr)) {
       splattrs.push_back(fpattr.getValueAsDouble());
     } else if (auto intattr = dyn_cast<IntegerAttr>(attr)) {
-      bool isSigned = cast<IntegerType>(intattr.getType()).isSigned();
+      bool isSigned =
+          !useUnsignedIntegerSemantics(cast<IntegerType>(intattr.getType()));
       splattrs.push_back(convertAPIntToDouble(intattr.getValue(), isSigned));
     } else {
       return {};
@@ -1758,30 +1755,28 @@ llvm::SmallVector<APInt> getFoldValueAtIndexInt(llvm::ArrayRef<Attribute> attrs,
   for (auto attr : attrs) {
     bool isSigned = false;
     if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
-      isSigned = cast<IntegerType>(dense.getElementType()).isSigned();
+      isSigned = !useUnsignedIntegerSemantics(
+          cast<IntegerType>(dense.getElementType()));
       if (dense.isSplat()) {
         splattrs.push_back(dense.getSplatValue<APInt>());
       } else {
         splattrs.push_back(dense.getValues<APInt>()[idx]);
       }
     } else if (auto intattr = dyn_cast<IntegerAttr>(attr)) {
-      isSigned = cast<IntegerType>(intattr.getType()).isSigned();
+      isSigned =
+          !useUnsignedIntegerSemantics(cast<IntegerType>(intattr.getType()));
       splattrs.push_back(intattr.getValue());
     } else {
       return {};
     }
 
-    // Note that i1 is neither signed nor unsigned.
-    // But we should trait i1 as unsigned, otherwise that
-    // APInt(1,1).getSExtValue() return allOnes 64-bit integer.
-    // So here only distinguish signed integer.
+    // PyTorch casts each operand to the result dtype, wrapping on overflow,
+    // before computing, so resize to the result width (e.g. i64 300 -> si8 44).
     auto &apint = splattrs.back();
-    if (apint.getBitWidth() < bitwidth) {
-      if (isSigned) {
-        apint = apint.sextOrTrunc(bitwidth);
-      } else {
-        apint = apint.zextOrTrunc(bitwidth);
-      }
+    if (isSigned) {
+      apint = apint.sextOrTrunc(bitwidth);
+    } else {
+      apint = apint.zextOrTrunc(bitwidth);
     }
   }
 
@@ -1886,6 +1881,13 @@ void AtenAddTensorOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
 }
 
 OpFoldResult AtenAddTensorOp::fold(FoldAdaptor adaptor) {
+  // PyTorch adds bool tensors as a logical or, so true + true is true. The
+  // integer fold below would add them as 1-bit integers, where true + true
+  // wraps to false, so bool results are not folded.
+  auto resultTy = dyn_cast<ValueTensorType>(getType());
+  if (resultTy && resultTy.hasDtype() && resultTy.getDtype().isInteger(1))
+    return nullptr;
+
   auto fpFold = [](llvm::ArrayRef<double> inputs) {
     assert(inputs.size() == 3);
     return inputs[0] + (inputs[1] * inputs[2]);
@@ -1917,10 +1919,7 @@ OpFoldResult AtenAddScalarOp::fold(FoldAdaptor adaptor) {
 
   auto intFold = [](llvm::ArrayRef<APInt> inputs) {
     assert(inputs.size() == 3);
-    int64_t bits = inputs[0].getBitWidth();
-    APInt other(bits, inputs[1].getLimitedValue());
-    APInt alpha(bits, inputs[2].getLimitedValue());
-    return inputs[0] + (other * alpha);
+    return inputs[0] + (inputs[1] * inputs[2]);
   };
 
   return naryFolderHelper(adaptor.getOperands(), getType(), fpFold, intFold);
@@ -1968,10 +1967,7 @@ OpFoldResult AtenSubScalarOp::fold(FoldAdaptor adaptor) {
 
   auto intFold = [](llvm::ArrayRef<APInt> inputs) {
     assert(inputs.size() == 3);
-    int64_t bits = inputs[0].getBitWidth();
-    APInt other(bits, inputs[1].getLimitedValue());
-    APInt alpha(bits, inputs[2].getLimitedValue());
-    return inputs[0] - (other * alpha);
+    return inputs[0] - (inputs[1] * inputs[2]);
   };
 
   return naryFolderHelper(adaptor.getOperands(), getType(), fpFold, intFold);
@@ -2023,9 +2019,7 @@ OpFoldResult AtenMulTensorOp::fold(FoldAdaptor adaptor) {
 
   auto intFold = [](llvm::ArrayRef<APInt> inputs) {
     assert(inputs.size() == 2);
-    int64_t bits = inputs[0].getBitWidth();
-    APInt other(bits, inputs[1].getLimitedValue());
-    return inputs[0] * other;
+    return inputs[0] * inputs[1];
   };
 
   return naryFolderHelper(adaptor.getOperands(), getType(), fpFold, intFold);
@@ -4346,15 +4340,36 @@ OpFoldResult AtenRemainderScalarOp::fold(FoldAdaptor adaptor) {
   auto unsign = false;
   if (isa<mlir::IntegerType>(resultTy.getDtype())) {
     unsign = cast<IntegerType>(resultTy.getDtype()).isUnsigned();
+    // Integer remainder by zero is an error in PyTorch. The divisor is checked
+    // at the result width, since the fold truncates it (256 is 0 in si8).
+    auto other = dyn_cast_if_present<IntegerAttr>(adaptor.getOther());
+    unsigned width = resultTy.getDtype().getIntOrFloatBitWidth();
+    if (other && other.getValue().zextOrTrunc(width).isZero())
+      return nullptr;
   }
+
+  // `torch.remainder` rounds the quotient toward -inf, so a non-zero result
+  // takes the sign of the divisor. fmod and srem round toward zero, so their
+  // result takes the sign of the dividend. The two differ only when the
+  // quotient is negative and the remainder is non-zero, and adding the divisor
+  // once turns the truncated remainder into the floored one, e.g. -7 rem 3 =
+  // -1 + 3 = 2.
   auto fpFold = [](llvm::ArrayRef<double> inputs) {
     assert(inputs.size() == 2);
-    return std::fmod(inputs[0], inputs[1]);
+    double ret = std::fmod(inputs[0], inputs[1]);
+    if (ret != 0.0 && (ret < 0.0) != (inputs[1] < 0.0))
+      ret += inputs[1];
+    return ret;
   };
 
   auto intFold = [unsign](llvm::ArrayRef<APInt> inputs) {
     assert(inputs.size() == 2);
-    auto ret = unsign ? inputs[0].urem(inputs[1]) : inputs[0].srem(inputs[1]);
+    if (unsign)
+      return inputs[0].urem(inputs[1]);
+    // The sum cannot overflow because the two values have opposite signs.
+    APInt ret = inputs[0].srem(inputs[1]);
+    if (!ret.isZero() && ret.isNegative() != inputs[1].isNegative())
+      ret += inputs[1];
     return ret;
   };
 
