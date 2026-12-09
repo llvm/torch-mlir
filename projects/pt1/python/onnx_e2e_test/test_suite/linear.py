@@ -139,9 +139,11 @@ class OnnxConvTranspose2d_f32_tfSameOutputShape(OnnxTestCase):
 
 
 # ==============================================================================
-# ConvTranspose with a larger begin pad on H and a larger end pad on W
+# ConvTranspose with a larger begin pad on H and a larger end pad on W. The pad
+# difference on H exceeds the stride, so the torch output_padding does too,
+# which PyTorch itself rejects at dilation 1.
 #
-#   x [1, 2, 4, 4] --> ConvTranspose(W [2, 3, 3, 3]) --> y [1, 3, 8, 8]
+#   x [1, 2, 4, 4] --> ConvTranspose(W [2, 3, 3, 3]) --> y [1, 3, 6, 6]
 # ==============================================================================
 
 
@@ -158,7 +160,7 @@ class OnnxConvTranspose2d_f32_asymmetricPads(OnnxTestCase):
             "ConvTranspose",
             ["x", "W"],
             ["y"],
-            pads=[1, 0, 0, 1],
+            pads=[3, 1, 0, 2],
             strides=[2, 2],
         )
         initializers = [onnx.numpy_helper.from_array(self._W, name="W")]
@@ -199,3 +201,28 @@ class OnnxConvTranspose2d_f32_dynamicOutputShape(OnnxTestCase):
             onnx.numpy_helper.from_array(self._B, name="B"),
         ]
         return [node], ["y"], initializers
+
+
+# ==============================================================================
+# ConvTranspose with a weight of dynamic size: the begin pad on H exceeds the
+# kernel extent while W has none, so the input offsets in TorchToLinalg are
+# negative on H and positive on W, both known only at runtime.
+#
+#   x [1, 2, 4, 4] --> ConvTranspose(W [2, 3, ?, ?]) --> y [1, 3, 5, 8]
+# ==============================================================================
+
+
+@register_onnx_test
+class OnnxConvTranspose2d_f32_dynamicWeightPads(OnnxTestCase):
+    @annotate_inputs(
+        [("x", torch.float32, [1, 2, 4, 4]), ("W", torch.float32, [2, 3, -1, -1])]
+    )
+    def graph(self):
+        node = onnx.helper.make_node(
+            "ConvTranspose",
+            ["x", "W"],
+            ["y"],
+            pads=[3, 0, 0, 0],
+            strides=[2, 2],
+        )
+        return [node], ["y"]

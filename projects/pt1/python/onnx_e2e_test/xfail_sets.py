@@ -136,8 +136,9 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     # Keep the full unsigned range in these tests to expose it.
     "OnnxQLinearConv_ui8_basic",
     # TOSA cannot lower a transposed convolution or a slice with dynamic
-    # spatial dims.
+    # spatial dims, or a transposed convolution with a dynamic weight.
     "OnnxConvTranspose2d_f32_dynamicOutputShape",
+    "OnnxConvTranspose2d_f32_dynamicWeightPads",
 }
 
 

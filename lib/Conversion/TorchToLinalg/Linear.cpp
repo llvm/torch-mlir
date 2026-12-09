@@ -1644,7 +1644,7 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
   SmallVector<Value> inputSizes = getTensorSizes(rewriter, loc, input);
 
   SmallVector<Value> extractSliceOffsets{c0, c0};
-  bool anyDimensionPaddingIsNegative = false;
+  bool anyDimensionMayCrop = false;
 
   Value c2 = arith::ConstantOp::create(rewriter, loc, rewriter.getIndexAttr(2));
 
@@ -1677,7 +1677,7 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
     outerSizes.push_back(outerSize);
     if (isValueNegative(offset)) {
       // Make the negative value positive by multiplying by -1.
-      anyDimensionPaddingIsNegative = true;
+      anyDimensionMayCrop = true;
       Type offsetType = offset.getType();
       auto negOneConst = arith::ConstantOp::create(
           rewriter, loc, rewriter.getIntegerAttr(offsetType, -1));
@@ -1686,6 +1686,15 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
 
       extractSliceOffsets.push_back(posOffset);
       insertSliceOffsets.push_back(c0);
+    } else if (!getConstantIntValue(offset)) {
+      // A dynamic kernel size leaves the sign of the offset to runtime, so
+      // crop by its negative part and pad by its positive part.
+      anyDimensionMayCrop = true;
+      Value negOffset = rewriter.createOrFold<arith::SubIOp>(loc, c0, offset);
+      extractSliceOffsets.push_back(
+          rewriter.createOrFold<arith::MaxSIOp>(loc, negOffset, c0));
+      insertSliceOffsets.push_back(
+          rewriter.createOrFold<arith::MaxSIOp>(loc, offset, c0));
     } else {
       extractSliceOffsets.push_back(c0);
       insertSliceOffsets.push_back(offset);
@@ -1697,7 +1706,7 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
   for (Value stride : strideIntValues)
     strideIndexValues.push_back(castIntToIndex(rewriter, loc, stride));
 
-  if (anyDimensionPaddingIsNegative) {
+  if (anyDimensionMayCrop) {
     // Some dimensions may need padding and some dimensions need cropping
 
     // 1. Allocate a maxSizes buffer (max of inner and the end of the extract

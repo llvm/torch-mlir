@@ -151,6 +151,14 @@ struct ConvTransposeInfo {
 };
 } // namespace
 
+/// Returns the largest number of zeros that an `output_shape` larger than the
+/// full transposed convolution may append to the axis `axis`. ONNX Runtime
+/// rejects the node once these zeros and `output_padding` reach the stride.
+static int64_t getMaxZeroExtension(const ConvTransposeInfo &info, size_t axis) {
+  return std::max<int64_t>(info.strides[axis] - info.outputPadding[axis] - 1,
+                           0);
+}
+
 /// Binds and verifies the operands and attributes of an ONNX ConvTranspose op
 /// and computes the crop of each spatial axis. Matching does not create IR.
 static FailureOr<ConvTransposeInfo>
@@ -231,8 +239,7 @@ matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
       !llvm::all_of(info.outputPadding, isNonNegative) ||
       !llvm::all_of(
           llvm::zip_equal(info.outputPadding, info.strides, info.dilations),
-          isBelowStrideOrDilation) ||
-      !llvm::all_of(info.outputShape, isNonNegative))
+          isBelowStrideOrDilation))
     return rewriter.notifyMatchFailure(
         binder.op, "attribute values outside the ONNX spec");
   if (pads.empty())
@@ -242,8 +249,8 @@ matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
   // that follows from `output_shape` or, for SAME_*, from an output of
   // input * stride, with an odd unit at the end for SAME_UPPER and at the
   // begin otherwise. A negative total from `output_shape` extends the end with
-  // zeros, as ONNX Runtime does for an extension below the stride. The SAME_*
-  // total is clamped at zero, as in ONNX Runtime and ONNX shape inference.
+  // zeros, as far as ONNX Runtime allows. The SAME_* total is clamped at zero,
+  // as in ONNX Runtime and ONNX shape inference.
   for (size_t i = 0; i < numSpatialDims; ++i) {
     int64_t inputSize = inputShape[i + 2];
     bool isKernelStatic = info.kernelShape[i] != Torch::kUnknownSize;
@@ -262,6 +269,9 @@ matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
               ? std::max<int64_t>(
                     kernelExtent + info.outputPadding[i] - info.strides[i], 0)
               : *fullSize - info.outputShape[i];
+      if (-totalPadding > getMaxZeroExtension(info, i))
+        return rewriter.notifyMatchFailure(
+            binder.op, "output_shape is too large for the input size");
       int64_t begin = 0;
       if (totalPadding > 0)
         begin = autoPad == "SAME_UPPER" ? totalPadding / 2
@@ -269,9 +279,6 @@ matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
       crop = ConvTransposeCrop{begin, totalPadding - begin};
     }
 
-    // The declared result type comes from ONNX shape inference, which
-    // disagrees with the spec for SAME_* with output_padding. Reject a
-    // mismatch instead of mistyping the convolution.
     std::optional<int64_t> outputSize;
     if (!info.outputShape.empty())
       outputSize = info.outputShape[i];
@@ -279,7 +286,10 @@ matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
       outputSize = *fullSize - crop->begin - crop->end;
     if (outputSize && *outputSize < 0)
       return rewriter.notifyMatchFailure(binder.op,
-                                         "pads crop more than the full output");
+                                         "the output size is negative");
+    // The declared result type comes from ONNX shape inference, which
+    // disagrees with the spec for SAME_* with output_padding. Reject a
+    // mismatch instead of mistyping the convolution.
     if (outputSize && resultShape[i + 2] != Torch::kUnknownSize &&
         *outputSize != resultShape[i + 2])
       return rewriter.notifyMatchFailure(
@@ -290,37 +300,41 @@ matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
   return info;
 }
 
-/// Crops the spatial axis `axis` of the full transposed convolution `full` as
+/// Crops the spatial axis `axis` of the transposed convolution `conv` as
 /// matchConvTranspose does, for an axis whose total padding depends on a
-/// dynamic input or kernel size.
+/// dynamic input or kernel size. With `output_shape`, `conv` ends with the
+/// largest zero extension that getMaxZeroExtension allows.
 static Value cropConvTransposeAtRuntime(ConversionPatternRewriter &rewriter,
                                         Location loc,
                                         const ConvTransposeInfo &info,
-                                        size_t axis, Value full,
+                                        size_t axis, Value conv,
                                         Type croppedType) {
   auto getConstant = [&](int64_t value) -> Value {
     return Torch::ConstantIntOp::create(rewriter, loc, value);
   };
   int64_t dim = axis + 2;
-  Value cstDim = getConstant(dim);
   Value cstZero = getConstant(0);
-  Value fullSize = Torch::AtenSizeIntOp::create(rewriter, loc, full, cstDim);
+  Value convSize = Torch::getTensorDimSize(rewriter, conv, dim);
   bool hasOutputShape = !info.outputShape.empty();
-  Value totalPadding;
+  Value totalPadding, outputSize;
   if (hasOutputShape) {
-    totalPadding = Torch::AtenSubIntOp::create(
-        rewriter, loc, fullSize, getConstant(info.outputShape[axis]));
+    Value fullSize = Torch::AtenSubIntOp::create(
+        rewriter, loc, convSize, getConstant(getMaxZeroExtension(info, axis)));
+    outputSize = getConstant(info.outputShape[axis]);
+    totalPadding =
+        Torch::AtenSubIntOp::create(rewriter, loc, fullSize, outputSize);
   } else {
     // The full size is input * stride + kernelExtent + output_padding - stride,
     // so this is the clamped SAME_* total.
-    Value inputSize =
-        Torch::AtenSizeIntOp::create(rewriter, loc, info.input, cstDim);
+    Value inputSize = Torch::getTensorDimSize(rewriter, info.input, dim);
     Value sameSize = Torch::AtenMulIntOp::create(
         rewriter, loc, inputSize, getConstant(info.strides[axis]));
     totalPadding = Torch::PrimMaxIntOp::create(
         rewriter, loc,
-        Torch::AtenSubIntOp::create(rewriter, loc, fullSize, sameSize),
+        Torch::AtenSubIntOp::create(rewriter, loc, convSize, sameSize),
         cstZero);
+    outputSize =
+        Torch::AtenSubIntOp::create(rewriter, loc, convSize, totalPadding);
   }
   Value half = Torch::AtenFloordivIntOp::create(rewriter, loc, totalPadding,
                                                 getConstant(2));
@@ -328,29 +342,34 @@ static Value cropConvTransposeAtRuntime(ConversionPatternRewriter &rewriter,
       info.autoPad == "SAME_UPPER"
           ? half
           : Torch::AtenSubIntOp::create(rewriter, loc, totalPadding, half);
-  Value outputSize =
-      Torch::AtenSubIntOp::create(rewriter, loc, fullSize, totalPadding);
-  if (hasOutputShape) {
-    // A negative total extends the end with zeros.
+  // A negative total from `output_shape` keeps the whole full output and takes
+  // the extension from the zeros after it.
+  if (hasOutputShape)
     begin = Torch::PrimMaxIntOp::create(rewriter, loc, begin, cstZero);
-    Value extension = Torch::PrimMaxIntOp::create(
-        rewriter, loc, Torch::AtenNegIntOp::create(rewriter, loc, totalPadding),
-        cstZero);
-    // constant_pad_nd lists the pads innermost axis first.
-    SmallVector<Value> pads(2 * (info.resultType.getSizes().size() - dim),
-                            cstZero);
-    pads.back() = extension;
-    Value padList = Torch::PrimListConstructOp::create(
-        rewriter, loc,
-        Torch::ListType::get(Torch::IntType::get(rewriter.getContext())), pads);
-    Value cstZeroFloat = Torch::ConstantFloatOp::create(
-        rewriter, loc, rewriter.getF64FloatAttr(0.0));
-    full = Torch::AtenConstantPadNdOp::create(rewriter, loc, full.getType(),
-                                              full, padList, cstZeroFloat);
-  }
   Value end = Torch::AtenAddIntOp::create(rewriter, loc, begin, outputSize);
-  return Torch::AtenSliceTensorOp::create(rewriter, loc, croppedType, full,
-                                          cstDim, begin, end, getConstant(1));
+
+  // These are the checks that matchConvTranspose does for static sizes. An
+  // `output_shape` that ends past the zero extension is too large for ONNX
+  // Runtime, and the SAME_* clamp gives less than the declared size for a
+  // kernel smaller than the stride.
+  int64_t declaredSize = info.resultType.getSizes()[dim];
+  if (hasOutputShape) {
+    Value isInBounds = Torch::AtenLeIntOp::create(rewriter, loc, end, convSize);
+    Torch::RuntimeAssertOp::create(
+        rewriter, loc, isInBounds,
+        rewriter.getStringAttr(
+            "onnx.ConvTranspose output_shape is too large for the input size"));
+  } else if (declaredSize != Torch::kUnknownSize) {
+    Value isDeclaredSize = Torch::AtenEqIntOp::create(
+        rewriter, loc, outputSize, getConstant(declaredSize));
+    Torch::RuntimeAssertOp::create(
+        rewriter, loc, isDeclaredSize,
+        rewriter.getStringAttr("onnx.ConvTranspose result size does not match "
+                               "the input, weight and attributes"));
+  }
+  return Torch::AtenSliceTensorOp::create(rewriter, loc, croppedType, conv,
+                                          getConstant(dim), begin, end,
+                                          getConstant(1));
 }
 
 // Simple rewrites for the default domain.
@@ -2331,14 +2350,19 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         // difference of the ends into `output_padding`, and slice off the end
         // when that difference is negative. An axis whose crop depends on a
         // dynamic size gets the full convolution and is cropped afterwards.
+        // With `output_shape`, that convolution already appends the largest
+        // zero extension the crop may need, so it adds the bias there too.
         SmallVector<int64_t> padding, torchOutputPadding, endCrop;
         SmallVector<int64_t> uncroppedSizes(resultSizes);
         for (auto [i, crop] : llvm::enumerate(info->crops)) {
           int64_t extraEnd = info->outputPadding[i];
-          if (crop)
+          if (crop) {
             extraEnd += crop->begin - crop->end;
-          else
+          } else {
+            if (!info->outputShape.empty())
+              extraEnd += getMaxZeroExtension(*info, i);
             uncroppedSizes[i + 2] = Torch::kUnknownSize;
+          }
           padding.push_back(crop ? crop->begin : 0);
           torchOutputPadding.push_back(std::max<int64_t>(extraEnd, 0));
           endCrop.push_back(std::max<int64_t>(-extraEnd, 0));
@@ -2354,25 +2378,30 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         Value outputPaddingList =
             createConstantIntList(binder, rewriter, torchOutputPadding);
         Value transposed = Torch::ConstantBoolOp::create(rewriter, loc, true);
-        // ONNX adds the bias to the zeros an `output_shape` extends the end
-        // with too. A runtime crop extends after the convolution, so the bias
-        // is then added after the crops.
-        bool hasBiasTensor =
-            info->bias && !isa<Torch::NoneType>(info->bias.getType());
-        bool isBiasAddedAfterCrop =
-            hasBiasTensor && !info->outputShape.empty() &&
-            llvm::is_contained(info->crops, std::nullopt);
         Value bias = info->bias;
-        if (!bias || isBiasAddedAfterCrop)
+        if (!bias)
           bias = Torch::ConstantNoneOp::create(rewriter, loc);
         Value cstGroup =
             Torch::ConstantIntOp::create(rewriter, loc, info->group);
         // The convolution lowerings need a static kernel size to apply
         // `padding`, so a dynamic weight gets the size from `kernel_shape`.
+        // ONNX Runtime rejects a weight of another size at runtime.
         Value weight = info->weight;
         auto weightType = cast<Torch::ValueTensorType>(weight.getType());
         SmallVector<int64_t> weightSizes(weightType.getSizes());
-        llvm::copy(info->kernelShape, std::next(weightSizes.begin(), 2));
+        for (auto [i, kernelSize] : llvm::enumerate(info->kernelShape)) {
+          int64_t dim = i + 2;
+          if (weightSizes[dim] == kernelSize)
+            continue;
+          weightSizes[dim] = kernelSize;
+          Value isKernelSize = Torch::AtenEqIntOp::create(
+              rewriter, loc, Torch::getTensorDimSize(rewriter, weight, dim),
+              Torch::ConstantIntOp::create(rewriter, loc, kernelSize));
+          Torch::RuntimeAssertOp::create(
+              rewriter, loc, isKernelSize,
+              rewriter.getStringAttr(
+                  "onnx.ConvTranspose kernel_shape does not match the weight"));
+        }
         if (!llvm::equal(weightSizes, weightType.getSizes()))
           weight = Torch::TensorStaticInfoCastOp::create(
               rewriter, loc,
@@ -2407,22 +2436,6 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           result = Torch::AtenSliceTensorOp::create(rewriter, loc, croppedType,
                                                     result, cstDim, cstStart,
                                                     cstEnd, cstStep);
-        }
-        if (isBiasAddedAfterCrop) {
-          // View the bias as [1, M, 1, ...] to broadcast it over the batch
-          // and the spatial axes.
-          SmallVector<int64_t> biasSizes(resultSizes.size(), 1);
-          biasSizes[1] = resultSizes[1];
-          SmallVector<int64_t> viewSizes(biasSizes);
-          viewSizes[1] = -1;
-          Value biasView = Torch::AtenViewOp::create(
-              rewriter, loc,
-              resultType.getWithSizesAndDtype(biasSizes,
-                                              resultType.getOptionalDtype()),
-              info->bias, createConstantIntList(binder, rewriter, viewSizes));
-          Value cstOne = Torch::ConstantIntOp::create(rewriter, loc, 1);
-          result = Torch::AtenAddTensorOp::create(rewriter, loc, resultType,
-                                                  result, biasView, cstOne);
         }
         rewriter.replaceOp(binder.op, result);
         return success();
