@@ -8778,7 +8778,8 @@ public:
           op, "Only floating-point or integer datatype legalization supported");
 
     Value otherTensor;
-    if constexpr (std::is_same<AtenOpT, AtenRemainderScalarOp>()) {
+    if constexpr (std::is_same_v<AtenOpT, AtenRemainderScalarOp> ||
+                  std::is_same_v<AtenOpT, AtenFmodScalarOp>) {
       Value other = op.getOther();
       if (failed(torchScalarToTosaTensor(rewriter, op, other, otherTensor,
                                          outElemTy, {})))
@@ -8826,15 +8827,9 @@ public:
       if (isa<mlir::FloatType>(outElemTy)) {
         divTensor = truncFloatDiv(rewriter, op, outType, self, otherTensor);
       } else {
-        // TOSA IntDiv requires inputs to be i32
-        auto i32Type = RankedTensorType::get(outType.getShape(),
-                                             rewriter.getIntegerType(32));
-        self = tosa::tosaCastTensorToType(rewriter, self, i32Type).value();
-        otherTensor =
-            tosa::tosaCastTensorToType(rewriter, otherTensor, i32Type).value();
-
-        auto intDivTensor = tosa::IntDivOp::create(rewriter, op->getLoc(),
-                                                   i32Type, self, otherTensor);
+        auto computeType = getIntDivComputeType(outType, rewriter);
+        auto intDivTensor = tosa::createBinaryOpAndCast<tosa::IntDivOp>(
+            rewriter, op, computeType, self, otherTensor);
 
         divTensor =
             tosa::tosaCastTensorToType(rewriter, intDivTensor, outType).value();
