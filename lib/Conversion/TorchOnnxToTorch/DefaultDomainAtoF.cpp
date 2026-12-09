@@ -39,8 +39,7 @@ LogicalResult windowFunctionImpl(OpBinder binder,
 
   Value noneVal = Torch::ConstantNoneOp::create(b);
   Value cstFalse = Torch::ConstantBoolOp::create(b, false);
-  Value float32Type = Torch::ConstantIntOp::create(
-      b, rewriter.getI64IntegerAttr(/*float32Type*/ 6));
+  Value float32Type = Torch::ConstantIntOp::create(b, /*float32Type*/ 6);
 
   // Create an f32 ValueTensorType with thse same size as size, the
   // operand
@@ -107,9 +106,7 @@ LogicalResult windowFunctionImpl(OpBinder binder,
         binder.op, "unimplemented support for the given dtype conversion");
   }
   Value outputDtype = Torch::ConstantIntOp::create(
-      b, rewriter.getType<Torch::IntType>(),
-      rewriter.getIntegerAttr(rewriter.getIntegerType(64),
-                              dtypeIntTorch.value()));
+      b, rewriter.getType<Torch::IntType>(), dtypeIntTorch.value());
 
   rewriter.replaceOpWithNewOp<Torch::AtenToDtypeOp>(
       binder.op, resultType, result, outputDtype,
@@ -309,18 +306,18 @@ static Value cropConvTransposeAtRuntime(ConversionPatternRewriter &rewriter,
                                         const ConvTransposeInfo &info,
                                         size_t axis, Value conv,
                                         Type croppedType) {
-  auto getConstant = [&](int64_t value) -> Value {
-    return Torch::ConstantIntOp::create(rewriter, loc, value);
-  };
   int64_t dim = axis + 2;
-  Value cstZero = getConstant(0);
+  Value cstZero = Torch::ConstantIntOp::create(rewriter, loc, 0);
   Value convSize = Torch::getTensorDimSize(rewriter, conv, dim);
   bool hasOutputShape = !info.outputShape.empty();
   Value totalPadding, outputSize;
   if (hasOutputShape) {
     Value fullSize = Torch::AtenSubIntOp::create(
-        rewriter, loc, convSize, getConstant(getMaxZeroExtension(info, axis)));
-    outputSize = getConstant(info.outputShape[axis]);
+        rewriter, loc, convSize,
+        Torch::ConstantIntOp::create(rewriter, loc,
+                                     getMaxZeroExtension(info, axis)));
+    outputSize =
+        Torch::ConstantIntOp::create(rewriter, loc, info.outputShape[axis]);
     totalPadding =
         Torch::AtenSubIntOp::create(rewriter, loc, fullSize, outputSize);
   } else {
@@ -328,7 +325,8 @@ static Value cropConvTransposeAtRuntime(ConversionPatternRewriter &rewriter,
     // so this is the clamped SAME_* total.
     Value inputSize = Torch::getTensorDimSize(rewriter, info.input, dim);
     Value sameSize = Torch::AtenMulIntOp::create(
-        rewriter, loc, inputSize, getConstant(info.strides[axis]));
+        rewriter, loc, inputSize,
+        Torch::ConstantIntOp::create(rewriter, loc, info.strides[axis]));
     totalPadding = Torch::PrimMaxIntOp::create(
         rewriter, loc,
         Torch::AtenSubIntOp::create(rewriter, loc, convSize, sameSize),
@@ -336,8 +334,9 @@ static Value cropConvTransposeAtRuntime(ConversionPatternRewriter &rewriter,
     outputSize =
         Torch::AtenSubIntOp::create(rewriter, loc, convSize, totalPadding);
   }
-  Value half = Torch::AtenFloordivIntOp::create(rewriter, loc, totalPadding,
-                                                getConstant(2));
+  Value half = Torch::AtenFloordivIntOp::create(
+      rewriter, loc, totalPadding,
+      Torch::ConstantIntOp::create(rewriter, loc, 2));
   Value begin =
       info.autoPad == "SAME_UPPER"
           ? half
@@ -361,15 +360,17 @@ static Value cropConvTransposeAtRuntime(ConversionPatternRewriter &rewriter,
             "onnx.ConvTranspose output_shape is too large for the input size"));
   } else if (declaredSize != Torch::kUnknownSize) {
     Value isDeclaredSize = Torch::AtenEqIntOp::create(
-        rewriter, loc, outputSize, getConstant(declaredSize));
+        rewriter, loc, outputSize,
+        Torch::ConstantIntOp::create(rewriter, loc, declaredSize));
     Torch::RuntimeAssertOp::create(
         rewriter, loc, isDeclaredSize,
         rewriter.getStringAttr("onnx.ConvTranspose result size does not match "
                                "the input, weight and attributes"));
   }
-  return Torch::AtenSliceTensorOp::create(rewriter, loc, croppedType, conv,
-                                          getConstant(dim), begin, end,
-                                          getConstant(1));
+  return Torch::AtenSliceTensorOp::create(
+      rewriter, loc, croppedType, conv,
+      Torch::ConstantIntOp::create(rewriter, loc, dim), begin, end,
+      Torch::ConstantIntOp::create(rewriter, loc, 1));
 }
 
 // Simple rewrites for the default domain.
@@ -406,8 +407,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             binder.tensorResultType(resultType))
           return failure();
         Value const1 = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(),
-            rewriter.getIntegerAttr(rewriter.getIntegerType(64), 1));
+            rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(), 1);
         rewriter.replaceOpWithNewOp<Torch::AtenAddTensorOp>(
             binder.op, resultType, lhs, rhs, const1);
         return success();
@@ -446,7 +446,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         Value constAxis = Torch::ConstantIntOp::create(
             rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(),
-            rewriter.getIntegerAttr(rewriter.getIntegerType(64), axis));
+            axis);
         Value constKeepDims = Torch::ConstantBoolOp::create(
             rewriter, binder.getLoc(), rewriter.getType<Torch::BoolType>(),
             rewriter.getBoolAttr(keepDims));
@@ -459,11 +459,10 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           Value argmax =
               Torch::AtenArgmaxOp::create(rewriter, binder.getLoc(), resultType,
                                           operand, constAxis, constKeepDims);
-          Value offset = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(),
-              rewriter.getI64IntegerAttr(operandSizes[axis] - 1));
-          Value alpha = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
+          Value offset = Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
+                                                      operandSizes[axis] - 1);
+          Value alpha =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 1);
           Value sub = Torch::AtenSubScalarOp::create(
               rewriter, binder.getLoc(), resultType, argmax, offset, alpha);
           rewriter.replaceOpWithNewOp<Torch::AtenAbsOp>(binder.op, resultType,
@@ -497,7 +496,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         Value constAxis = Torch::ConstantIntOp::create(
             rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(),
-            rewriter.getIntegerAttr(rewriter.getIntegerType(64), axis));
+            axis);
         Value constKeepDims = Torch::ConstantBoolOp::create(
             rewriter, binder.getLoc(), rewriter.getType<Torch::BoolType>(),
             rewriter.getBoolAttr(keepDims));
@@ -510,11 +509,10 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           Value argmin =
               Torch::AtenArgminOp::create(rewriter, binder.getLoc(), resultType,
                                           operand, constAxis, constKeepDims);
-          Value offset = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(),
-              rewriter.getI64IntegerAttr(operandSizes[axis] - 1));
-          Value alpha = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
+          Value offset = Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
+                                                      operandSizes[axis] - 1);
+          Value alpha =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 1);
           Value sub = Torch::AtenSubScalarOp::create(
               rewriter, binder.getLoc(), resultType, argmin, offset, alpha);
           rewriter.replaceOpWithNewOp<Torch::AtenAbsOp>(binder.op, resultType,
@@ -657,8 +655,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         SmallVector<Value> dimsToReduce;
         for (int64_t i = 0; i < inputRank; i++) {
           if (i != 1)
-            dimsToReduce.push_back(Torch::ConstantIntOp::create(
-                rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(i)));
+            dimsToReduce.push_back(
+                Torch::ConstantIntOp::create(rewriter, binder.getLoc(), i));
         }
         Value reduceDimsList = Torch::PrimListConstructOp::create(
             rewriter, binder.getLoc(),
@@ -680,8 +678,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             rewriter, loc, meanResultType, inputMean, cstMomentum);
         Value currentMeanMulMomentum = Torch::AtenMulScalarOp::create(
             rewriter, loc, varResultType, currentMean, cstMomentum);
-        Value constantOne = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(1));
+        Value constantOne = Torch::ConstantIntOp::create(rewriter, loc, 1);
         Value inpMeanMMSubCurMeanMM = Torch::AtenSubTensorOp::create(
             rewriter, loc, meanResultType, inputMeanMulMomentum,
             currentMeanMulMomentum, constantOne);
@@ -865,26 +862,23 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
                 !isDynamicDim(resultSpatialShape[i])) {
               staticSplitPad(spatialShape[i], resultSpatialShape[i], stride,
                              dilatedKernel, pBeginI, pEndI);
-              padPairsFront.push_back(Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(pBeginI)));
-              padPairsFront.push_back(Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(pEndI)));
+              padPairsFront.push_back(
+                  Torch::ConstantIntOp::create(rewriter, loc, pBeginI));
+              padPairsFront.push_back(
+                  Torch::ConstantIntOp::create(rewriter, loc, pEndI));
             } else {
               // Dynamic dim: emit the split as runtime int arithmetic.
-              Value cstZeroInt = Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(0));
-              Value cstTwoInt = Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(2));
-              Value cstStride = Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(stride));
-              Value cstDilatedKernel = Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(dilatedKernel));
-              Value cstStaticPad = Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(pBeginI + pEndI));
-              Value pBegin = Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(pBeginI));
-              Value pEnd = Torch::ConstantIntOp::create(
-                  rewriter, loc, rewriter.getI64IntegerAttr(pEndI));
+              Value cstZeroInt = Torch::ConstantIntOp::create(rewriter, loc, 0);
+              Value cstTwoInt = Torch::ConstantIntOp::create(rewriter, loc, 2);
+              Value cstStride =
+                  Torch::ConstantIntOp::create(rewriter, loc, stride);
+              Value cstDilatedKernel =
+                  Torch::ConstantIntOp::create(rewriter, loc, dilatedKernel);
+              Value cstStaticPad =
+                  Torch::ConstantIntOp::create(rewriter, loc, pBeginI + pEndI);
+              Value pBegin =
+                  Torch::ConstantIntOp::create(rewriter, loc, pBeginI);
+              Value pEnd = Torch::ConstantIntOp::create(rewriter, loc, pEndI);
               Value inDim = Torch::getTensorDimSize(rewriter, operand, i + 2);
               Value padded = Torch::AtenAddIntOp::create(rewriter, loc, inDim,
                                                          cstStaticPad);
@@ -894,8 +888,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
               // stride
               Value strideMinusOne = Torch::AtenSubIntOp::create(
                   rewriter, loc, cstStride,
-                  Torch::ConstantIntOp::create(rewriter, loc,
-                                               rewriter.getI64IntegerAttr(1)));
+                  Torch::ConstantIntOp::create(rewriter, loc, 1));
               Value ceilNumer = Torch::AtenAddIntOp::create(
                   rewriter, loc, numer, strideMinusOne);
               Value outDimMinusOne = Torch::AtenFloordivIntOp::create(
@@ -1130,8 +1123,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
               "unimplemented support for the given dtype conversion");
         }
         Value constDtype = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(),
-            rewriter.getI64IntegerAttr(dtypeIntTorch.value()));
+            rewriter, binder.getLoc(), dtypeIntTorch.value());
         Value cstFalse =
             Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), false);
         rewriter.replaceOpWithNewOp<Torch::AtenToDtypeOp>(
@@ -1223,8 +1215,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
               "unimplemented support for the given dtype conversion");
         }
         Value constDtype = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(),
-            rewriter.getI64IntegerAttr(dtypeIntTorch.value()));
+            rewriter, binder.getLoc(), dtypeIntTorch.value());
         Value none = Torch::ConstantNoneOp::create(rewriter, binder.getLoc());
         Value cstFalse =
             Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), false);
@@ -1293,15 +1284,15 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         Value expXDivAlpha = Torch::AtenExpOp::create(rewriter, binder.getLoc(),
                                                       resultType, xDivAlpha);
         // alpha * (exp(x/alpha) - 1)
-        Value constantOne = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
+        Value constantOne =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 1);
         Value subOne = Torch::AtenSubScalarOp::create(rewriter, binder.getLoc(),
                                                       resultType, expXDivAlpha,
                                                       constantOne, constantOne);
         Value mulAlpha = Torch::AtenMulScalarOp::create(
             rewriter, binder.getLoc(), resultType, subOne, constAlpha);
-        Value constantZero = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(0));
+        Value constantZero =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0);
         Value zeroTensor = createRank0Tensor(rewriter, binder.getLoc(),
                                              resultType, constantZero);
         // min(0, alpha * (exp(x/alpha) - 1))
@@ -1338,12 +1329,12 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         int64_t axesSize = axes.size();
 
         Value none = Torch::ConstantNoneOp::create(rewriter, binder.getLoc());
-        Value cstZero = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(0));
-        Value cstOne = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
-        Value cstTwo = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(2));
+        Value cstZero =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0);
+        Value cstOne =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 1);
+        Value cstTwo =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 2);
         auto scalarTensorType = rewriter.getType<Torch::ValueTensorType>(
             ArrayRef<int64_t>{}, rewriter.getIntegerType(64, /*signed*/ 1));
         auto selectTensorType = rewriter.getType<Torch::ValueTensorType>(
@@ -1371,10 +1362,9 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             continue;
 
           auto opType = axes[i] == lastChangeDim ? resultType : interType;
-          Value axis = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(axes[i]));
-          Value k = Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
-                                                 rewriter.getI64IntegerAttr(i));
+          Value axis =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), axes[i]);
+          Value k = Torch::ConstantIntOp::create(rewriter, binder.getLoc(), i);
           Value kTensor = Torch::PrimNumToTensorScalarOp::create(
               rewriter, binder.getLoc(), scalarTensorType, k);
           Value sel = Torch::AtenIndexSelectOp::create(
@@ -1385,9 +1375,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
               sel);
           Value inputDimSize = Torch::AtenSizeIntOp::create(
               rewriter, binder.getLoc(), input,
-              Torch::ConstantIntOp::create(
-                  rewriter, binder.getLoc(),
-                  rewriter.getI64IntegerAttr(axes[i])));
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), axes[i]));
 
           if (inputShape[axes[i]] > resultShape[axes[i]]) {
             Value sub = Torch::AtenSubIntOp::create(
@@ -1426,9 +1414,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
               } else {
                 Value dimSize = Torch::AtenSizeIntOp::create(
                     rewriter, binder.getLoc(), input,
-                    Torch::ConstantIntOp::create(
-                        rewriter, binder.getLoc(),
-                        rewriter.getI64IntegerAttr(j)));
+                    Torch::ConstantIntOp::create(rewriter, binder.getLoc(), j));
                 zerosShapeValues.push_back(dimSize);
               }
             }
@@ -1535,10 +1521,10 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
               rewriter.getType<Torch::ValueTensorType>(nonzeroShape, dtype);
           Value indexVal = Torch::AtenNonzeroOp::create(
               rewriter, binder.getLoc(), nonzeroType, conditionTensor);
-          Value cstZero = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(0));
-          Value cstNegOne = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(-1));
+          Value cstZero =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0);
+          Value cstNegOne =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), -1);
           int64_t numElements = 1;
           for (auto i : shapeSizes) {
             numElements *= i;
@@ -1564,8 +1550,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             rewriter.getType<Torch::ValueTensorType>(nonzeroShape, dtype);
         Value indexVal = Torch::AtenNonzeroOp::create(
             rewriter, binder.getLoc(), nonzeroType, conditionTensor);
-        Value dimVal = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(axis));
+        Value dimVal =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), axis);
         rewriter.replaceOpWithNewOp<Torch::AtenIndexSelectOp>(
             binder.op, resultType, operand, dimVal, indexVal);
         return success();
@@ -1586,8 +1572,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         Type listType = Torch::ListType::get(listElemType);
         Value tensorList = Torch::PrimListConstructOp::create(
             rewriter, binder.op->getLoc(), listType, tensors);
-        Value cstDim = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(dim));
+        Value cstDim =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), dim);
         rewriter.replaceOpWithNewOp<Torch::AtenCatOp>(binder.op, resultType,
                                                       tensorList, cstDim);
         return success();
@@ -1758,8 +1744,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         Value paddingList =
             createConstantIntList(binder, rewriter, padOnEachAxis);
 
-        Value zero = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(0));
+        Value zero = Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0);
 
         // Index the imageShape and blockShape tensors, as AtenCol2imOp expects
         // them to be int lists.
@@ -1785,8 +1770,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         SmallVector<Value> imageShapeContainer, blockShapeContainer;
         for (int64_t i = 0; i < imageShapeSizes[0]; ++i) {
-          Value k = Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
-                                                 rewriter.getI64IntegerAttr(i));
+          Value k = Torch::ConstantIntOp::create(rewriter, binder.getLoc(), i);
 
           // Passing in the shapeType of each of these tensors avoids
           // repeated casts, as these have already been calculated.
@@ -1887,12 +1871,12 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
           // Use the padding values
           for (int64_t pad : padding)
-            paddingValues.push_back(Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(pad)));
+            paddingValues.push_back(
+                Torch::ConstantIntOp::create(rewriter, loc, pad));
         } else if (autoPad == "VALID") {
           for (int64_t pad : defaultPadding)
-            paddingValues.push_back(Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(pad)));
+            paddingValues.push_back(
+                Torch::ConstantIntOp::create(rewriter, loc, pad));
         } else {
           const bool isSameLower = autoPad == "SAME_LOWER";
           const unsigned spatialRank = rank - 2;
@@ -1900,10 +1884,9 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
           for (unsigned dimIdx = 0; dimIdx < spatialRank; dimIdx++) {
             // dilatedSize = dilations[dimIdx]*(weightShape[dimIdx + 2] - 1) + 1
-            Value cstOne = Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(1));
-            Value dilationValue = Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(dilations[dimIdx]));
+            Value cstOne = Torch::ConstantIntOp::create(rewriter, loc, 1);
+            Value dilationValue =
+                Torch::ConstantIntOp::create(rewriter, loc, dilations[dimIdx]);
             Value weightDimSize =
                 Torch::getTensorDimSize(rewriter, weight, dimIdx + 2);
             Value weightMinusOne = Torch::AtenSubIntOp::create(
@@ -1917,8 +1900,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             //              strides[dimIdx]) - 1) * strides[dimIdx] +
             //              dilatedKernelSize - inputShape[dimIdx + 2];
 
-            Value stridesValue = Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(strides[dimIdx]));
+            Value stridesValue =
+                Torch::ConstantIntOp::create(rewriter, loc, strides[dimIdx]);
             Value inputDimSize =
                 Torch::getTensorDimSize(rewriter, input, dimIdx + 2);
             Value stridesMinusOne = Torch::AtenSubIntOp::create(
@@ -1937,16 +1920,14 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
                 rewriter, loc, strideWithDilation, inputDimSize);
 
             // totalPad = totalPad > 0 ? totalPad : 0;
-            Value cstZero = Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(0));
+            Value cstZero = Torch::ConstantIntOp::create(rewriter, loc, 0);
             totalPad =
                 Torch::PrimMaxIntOp::create(rewriter, loc, totalPad, cstZero);
 
             // padding[dimIdx] =
             //     isSameLower ? ((totalPad + 1) / 2) : (totalPad / 2);
             // padding[spatialRank + dimIdx] = totalPad - padding[dimIdx];
-            Value cstTwo = Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(2));
+            Value cstTwo = Torch::ConstantIntOp::create(rewriter, loc, 2);
             if (isSameLower) {
               auto padPlusOne =
                   Torch::AtenAddIntOp::create(rewriter, loc, totalPad, cstOne);
@@ -1972,8 +1953,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         Value paddedInput = input;
         Value paddingList;
 
-        Value cstZero = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(0));
+        Value cstZero = Torch::ConstantIntOp::create(rewriter, loc, 0);
 
         if (paddingValues.size() != 2 * (rank - 2)) {
           cstPadding = paddingValues;
@@ -2073,12 +2053,11 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         }
 
         for (int64_t i : dilations) {
-          cstDilations.push_back(Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(i)));
+          cstDilations.push_back(
+              Torch::ConstantIntOp::create(rewriter, loc, i));
         }
         for (int64_t i : strides) {
-          cstStrides.push_back(Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(i)));
+          cstStrides.push_back(Torch::ConstantIntOp::create(rewriter, loc, i));
         }
 
         cstOutputPadding = {cstZero, cstZero};
@@ -2104,8 +2083,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         } else {
           bias = Torch::ConstantNoneOp::create(rewriter, loc);
         }
-        Value cstGroup = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(group));
+        Value cstGroup = Torch::ConstantIntOp::create(rewriter, loc, group);
 
         rewriter.replaceOpWithNewOp<Torch::AtenConvolutionOp>(
             binder.op, resultType, paddedInput, weight, bias, stridesList,
@@ -2204,8 +2182,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             rewriter, loc, rewriter.getType<Torch::FloatType>(),
             rewriter.getF64FloatAttr(1.0));
         if (binder.tensorOperandAtIndex(inputZp, 2)) {
-          inputZp = Torch::ConstantIntOp::create(rewriter, loc,
-                                                 rewriter.getI64IntegerAttr(0));
+          inputZp = Torch::ConstantIntOp::create(rewriter, loc, 0);
         } else {
           inputZp = Torch::AtenItemOp::create(
               rewriter, loc, rewriter.getType<Torch::IntType>(), inputZp);
@@ -2218,8 +2195,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         bool isPerChannelWeight = false;
         if (binder.tensorOperandAtIndex(weightZp, 3)) {
           // w_zero_point not provided: default to scalar 0.
-          weightZp = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(0));
+          weightZp = Torch::ConstantIntOp::create(rewriter, loc, 0);
         } else if (auto zpTy =
                        dyn_cast<Torch::ValueTensorType>(weightZp.getType())) {
           if (!zpTy.hasSizes())
@@ -2253,8 +2229,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         SmallVector<Value> cstPadding;
         if (padding.size() != 2 * (rank - 2)) {
           for (int64_t i : padding) {
-            cstPadding.push_back(Torch::ConstantIntOp::create(
-                rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(i)));
+            cstPadding.push_back(
+                Torch::ConstantIntOp::create(rewriter, binder.getLoc(), i));
           }
         } else {
           for (unsigned i = 0; i < padding.size() / 2; i++) {
@@ -2266,8 +2242,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
                   "unsupported conversion: padding values for the beginning "
                   "and ending along each spatial axis must be equal");
             cstPadding.push_back(Torch::ConstantIntOp::create(
-                rewriter, binder.getLoc(),
-                rewriter.getI64IntegerAttr(padding[i])));
+                rewriter, binder.getLoc(), padding[i]));
           }
         }
 
@@ -2283,8 +2258,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             createConstantIntList(binder, rewriter, {0, 0});
         Value transposed = Torch::ConstantBoolOp::create(rewriter, loc, false);
         Value bias = Torch::ConstantNoneOp::create(rewriter, loc);
-        Value cstGroup = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(group));
+        Value cstGroup = Torch::ConstantIntOp::create(rewriter, loc, group);
 
         // ConvInteger accumulates in int32. Dequantize to f64 and run the conv
         // in f64 so that every int32 accumulator value is exactly
@@ -2485,11 +2459,11 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             cast<Torch::ValueTensorType>(operand.getType()).getSizes().size();
         Value rankVal = Torch::ConstantIntOp::create(
             rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(),
-            rewriter.getIntegerAttr(rewriter.getIntegerType(64), rank));
-        Value cstZero = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(0));
-        Value cstOne = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
+            rank);
+        Value cstZero =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0);
+        Value cstOne =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 1);
 
         Value axisScalar = Torch::AtenItemOp::create(
             rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(),
@@ -2552,25 +2526,20 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         }
         Value b = Torch::AtenSizeIntOp::create(
             rewriter, binder.getLoc(), input,
-            Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
-                                         rewriter.getI64IntegerAttr(0)));
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0));
         Value c = Torch::AtenSizeIntOp::create(
             rewriter, binder.getLoc(), input,
-            Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
-                                         rewriter.getI64IntegerAttr(1)));
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 1));
         Value h = Torch::AtenSizeIntOp::create(
             rewriter, binder.getLoc(), input,
-            Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
-                                         rewriter.getI64IntegerAttr(2)));
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 2));
         Value w = Torch::AtenSizeIntOp::create(
             rewriter, binder.getLoc(), input,
-            Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
-                                         rewriter.getI64IntegerAttr(3)));
-        Value cstBlockSize = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(blockSize));
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 3));
+        Value cstBlockSize =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), blockSize);
         Value cstBlockSizeSquare = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(),
-            rewriter.getI64IntegerAttr(blockSize * blockSize));
+            rewriter, binder.getLoc(), blockSize * blockSize);
         Value cDivBlockSizeSquare = Torch::AtenDivIntOp::create(
             rewriter, binder.getLoc(), c, cstBlockSizeSquare);
         cDivBlockSizeSquare = Torch::AtenIntFloatOp::create(
@@ -2763,18 +2732,16 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         // get attributes as constant values
         SmallVector<Value> dilationValues, padValues, strideValues;
         for (auto i : dilations)
-          dilationValues.push_back(Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(i)));
+          dilationValues.push_back(
+              Torch::ConstantIntOp::create(rewriter, loc, i));
         for (auto i : pads)
-          padValues.push_back(Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(i)));
+          padValues.push_back(Torch::ConstantIntOp::create(rewriter, loc, i));
         for (auto i : strides)
-          strideValues.push_back(Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(i)));
-        Value groupValue = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(group));
-        Value offsetGroupValue = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(offsetGroup));
+          strideValues.push_back(
+              Torch::ConstantIntOp::create(rewriter, loc, i));
+        Value groupValue = Torch::ConstantIntOp::create(rewriter, loc, group);
+        Value offsetGroupValue =
+            Torch::ConstantIntOp::create(rewriter, loc, offsetGroup);
         Value useMaskValue = Torch::ConstantBoolOp::create(
             rewriter, loc, rewriter.getBoolAttr(useMask));
         rewriter.replaceOpWithNewOp<Torch::TorchvisionDeformConv2dOp>(
@@ -2887,8 +2854,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             if (binder.s64IntegerAttr(axis, "axis", 1))
               return failure();
 
-            Value cstAxis = Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(axis));
+            Value cstAxis = Torch::ConstantIntOp::create(rewriter, loc, axis);
 
             dequantize =
                 Torch::QuantizedDecomposedDequantizePerChannelOp::create(
@@ -2976,8 +2942,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           } else {
             Value trainingModeScalar =
                 Torch::AtenIntImplicitOp::create(rewriter, loc, operands[2]);
-            Value cstOne = Torch::ConstantIntOp::create(
-                rewriter, loc, rewriter.getI64IntegerAttr(1));
+            Value cstOne = Torch::ConstantIntOp::create(rewriter, loc, 1);
             trainingMode = Torch::AtenEqIntOp::create(
                 rewriter, loc, trainingModeScalar, cstOne);
           }
@@ -3003,9 +2968,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         if (binder.tensorResultTypeAtIndex(maskType, 1))
           return failure();
         Value dtype = Torch::ConstantIntOp::create(
-            rewriter, loc,
-            rewriter.getI64IntegerAttr(
-                (int64_t)torch_upstream::ScalarType::Bool));
+            rewriter, loc, (int64_t)torch_upstream::ScalarType::Bool);
         Value none = Torch::ConstantNoneOp::create(rewriter, loc);
         Value mask = Torch::AtenOnesLikeOp::create(
             rewriter, loc, maskType, operands[0], dtype, /*layout=*/none,
@@ -3034,8 +2997,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             Torch::AtenMinOp::create(rewriter, loc, scaleType, input);
         Value constantZero = Torch::ConstantFloatOp::create(
             rewriter, loc, rewriter.getF64FloatAttr(0));
-        Value constantOne = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(1));
+        Value constantOne = Torch::ConstantIntOp::create(rewriter, loc, 1);
         Value zeroTensor =
             createRank0Tensor(rewriter, loc, scaleType, constantZero);
         Value inputMaxW0 = Torch::AtenMaximumOp::create(
@@ -3167,8 +3129,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         // Variable to store 1-D onnx shape tensor, shapeSizes[0] has the
         // dimension size
         // A constant zero value
-        Value zero = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(0));
+        Value zero = Torch::ConstantIntOp::create(rewriter, loc, 0);
         // Variable to store pytorch int list of shape (dimension)
         SmallVector<Value> dimList;
 
@@ -3178,8 +3139,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         for (int i = 0; i < shapeSizes[0]; i++) {
           // extract dim from shape
           Value selectIndex = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getType<Torch::IntType>(),
-              rewriter.getIntegerAttr(rewriter.getIntegerType(64), i));
+              rewriter, loc, rewriter.getType<Torch::IntType>(), i);
           Value extract = Torch::AtenSelectIntOp::create(
               rewriter, loc, selectResultType, shape, zero, selectIndex);
           Value selectDim = Torch::AtenItemOp::create(
@@ -3241,10 +3201,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             shape[i] = Torch::kUnknownSize;
         }
 
-        Value cst0 = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(0));
-        Value cst1 = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
+        Value cst0 = Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0);
+        Value cst1 = Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 1);
         Value nVal = Torch::AtenSizeIntOp::create(rewriter, binder.getLoc(),
                                                   operand, cst0);
         Value mVal = Torch::AtenSizeIntOp::create(rewriter, binder.getLoc(),
@@ -3258,9 +3216,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
               binder.op,
               "unimplemented support for the given dtype conversion");
         }
-        Value dtypeVal = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(),
-            rewriter.getI64IntegerAttr(dtypeIntTorch.value()));
+        Value dtypeVal = Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
+                                                      dtypeIntTorch.value());
 
         // diagonalIndex = 0 populates the main diagonal
         // diagonalIndex > 0 populates an upper diagonal
@@ -3272,9 +3229,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           return success();
         }
 
-        Value diagVal = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(),
-            rewriter.getI64IntegerAttr(std::abs(diagonalIndex)));
+        Value diagVal = Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
+                                                     std::abs(diagonalIndex));
         Value newN, newM, dimVal, startVal;
         // get shapes of main diag eye op and zeros op
         if (diagonalIndex > 0) {
@@ -3372,24 +3328,23 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           // If the right range is empty, add a dim of size 1 to the
           // right side of the shape:
           // cr = torch.unsqueeze(x, x.ndim)
-          Value rankConst = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(rank));
+          Value rankConst =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), rank);
           collapsedRight = Torch::AtenUnsqueezeOp::create(
               rewriter, binder.getLoc(), baseType, operand, rankConst);
         } else {
           // Otherwise, collapse the right range into a single dimension:
           // cr = torch._prims.collapse(x, axis, x.ndim - 1)
-          Value axisConst = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(axis));
-          Value rankLess1Const = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(rank - 1));
+          Value axisConst =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), axis);
+          Value rankLess1Const =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), rank - 1);
           collapsedRight = Torch::PrimsCollapseOp::create(
               rewriter, binder.getLoc(), baseType, operand, axisConst,
               rankLess1Const);
         }
 
-        Value zero = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(0));
+        Value zero = Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0);
 
         if (axis <= 0) {
           // If the left range is empty, add a dim of size 1 to the
@@ -3402,8 +3357,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         // Otherwise, collapse the left range into a single dimension:
         // torch._prims.collapse(cr, 0, axis - 1)
-        Value axisLess1Const = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(axis - 1));
+        Value axisLess1Const =
+            Torch::ConstantIntOp::create(rewriter, binder.getLoc(), axis - 1);
         rewriter.replaceOpWithNewOp<Torch::PrimsCollapseOp>(
             binder.op, resultType, collapsedRight, zero, axisLess1Const);
         return success();
@@ -3436,13 +3391,11 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         Type selectResultType = rewriter.getType<Torch::ValueTensorType>(
             ArrayRef<int64_t>({}), shapeType.getOptionalDtype());
         Value zero = Torch::ConstantIntOp::create(
-            rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(),
-            rewriter.getIntegerAttr(rewriter.getIntegerType(64), 0));
+            rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(), 0);
 
         for (int i = 0; i < shapeSizes[0]; i++) {
           Value selectIndex = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(),
-              rewriter.getIntegerAttr(rewriter.getIntegerType(64), i));
+              rewriter, binder.getLoc(), rewriter.getType<Torch::IntType>(), i);
           Value extract = Torch::AtenSelectIntOp::create(
               rewriter, binder.getLoc(), selectResultType, shape, zero,
               selectIndex);
@@ -3676,8 +3629,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
                                            axis);
         } else {
           // Default in torch is -1 and onnx is -2 (since -1 is for real / img)
-          axis = Torch::ConstantIntOp::create(rewriter, binder.getLoc(),
-                                              rewriter.getI64IntegerAttr(-2));
+          axis = Torch::ConstantIntOp::create(rewriter, binder.getLoc(), -2);
         }
 
         if (onesided == 1)
@@ -3702,10 +3654,10 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         if (lastIndex == 1) {
           Value constZeroVal = Torch::ConstantFloatOp::create(
               rewriter, binder.getLoc(), rewriter.getF64FloatAttr(0));
-          Value constOne = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
-          Value constZero = Torch::ConstantIntOp::create(
-              rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(0));
+          Value constOne =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 1);
+          Value constZero =
+              Torch::ConstantIntOp::create(rewriter, binder.getLoc(), 0);
           Value padSizeList =
               Torch::PrimListConstructOp::create(
                   rewriter, binder.getLoc(),
