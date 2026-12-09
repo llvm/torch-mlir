@@ -2789,18 +2789,33 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             cstLargest, cstSorted);
         return success();
       });
-  patterns.onOp("Sign", 9,
-                [](OpBinder binder, ConversionPatternRewriter &rewriter) {
-                  Torch::ValueTensorType resultType;
-                  Value operand;
-                  if (binder.tensorOperand(operand) ||
-                      binder.tensorResultType(resultType))
-                    return failure();
+  patterns.onOp(
+      "Sign", 9, [](OpBinder binder, ConversionPatternRewriter &rewriter) {
+        Torch::ValueTensorType resultType;
+        Value operand;
+        if (binder.tensorOperand(operand) ||
+            binder.tensorResultType(resultType))
+          return failure();
 
-                  rewriter.replaceOpWithNewOp<Torch::AtenSignOp>(
-                      binder.op, resultType, operand);
-                  return success();
-                });
+        if (!isa_and_present<mlir::FloatType>(resultType.getOptionalDtype())) {
+          rewriter.replaceOpWithNewOp<Torch::AtenSignOp>(binder.op, resultType,
+                                                         operand);
+          return success();
+        }
+
+        // ONNX Sign returns NaN for a NaN input, while aten.sign returns 0, so
+        // pass NaN elements through unchanged.
+        Location loc = binder.getLoc();
+        auto boolType = rewriter.getType<Torch::ValueTensorType>(
+            resultType.getOptionalSizes(), rewriter.getI1Type());
+        Value isNan =
+            Torch::AtenIsnanOp::create(rewriter, loc, boolType, operand);
+        Value sign =
+            Torch::AtenSignOp::create(rewriter, loc, resultType, operand);
+        rewriter.replaceOpWithNewOp<Torch::AtenWhereSelfOp>(
+            binder.op, resultType, isNan, operand, sign);
+        return success();
+      });
   patterns.onOp(
       "Softplus", 1, [](OpBinder binder, ConversionPatternRewriter &rewriter) {
         Torch::ValueTensorType resultType;

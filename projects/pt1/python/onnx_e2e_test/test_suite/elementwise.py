@@ -342,3 +342,28 @@ class OnnxIsInf_f32_negativeOnly(_IsInf):
 @register_onnx_test
 class OnnxIsInf_f32_neither(_IsInf):
     attributes = {"detect_negative": 0, "detect_positive": 0}
+
+
+# ==============================================================================
+
+
+@register_onnx_test
+class OnnxSign_f32_specialValues(OnnxTestCase):
+    # The input generator only samples finite values, so a Constant node adds
+    # NaN, +inf and -inf to the first three elements of a small random input.
+    @annotate_inputs([("x", torch.float32, [6], (-1.0, 1.0))])
+    def graph(self):
+        special = onnx.helper.make_node(
+            "Constant",
+            [],
+            ["special"],
+            value=onnx.helper.make_tensor(
+                "special",
+                onnx.TensorProto.FLOAT,
+                [6],
+                [np.nan, np.inf, -np.inf, 0.0, 0.0, 0.0],
+            ),
+        )
+        add = onnx.helper.make_node("Add", ["x", "special"], ["y"])
+        sign = onnx.helper.make_node("Sign", ["y"], ["z"])
+        return [special, add, sign], ["z"]
