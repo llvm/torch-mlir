@@ -16,6 +16,9 @@ from torch_mlir_e2e_test.test_suite import COMMON_TORCH_MLIR_LOWERING_XFAILS
 print(f"TORCH_VERSION_FOR_COMPARISON =", torch_version_for_comparison())
 
 LINALG_XFAIL_SET = COMMON_TORCH_MLIR_LOWERING_XFAILS | {
+    # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # TorchScript importer fails: required keyword attribute 'unused' is undefined
@@ -80,9 +83,6 @@ LINALG_CRASHING_SET = {
     "GridSamplerBasic4_basic",
     # Crashes due to copy to a smaller destination buffer than the source buffer.
     "SliceCopyStartGreaterThanDimSize_Module_basic",
-    # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
-    "AtenMmInt8Types_basic",
-    "AtenMmInt8ZeroK_basic",
     # Hanging tests:
     "ConvolutionBackwardModule2DDilated_basic",
     "ConvolutionBackwardModule2DStridedPaddedDilatedGrouped_basic",
@@ -406,6 +406,9 @@ TORCHDYNAMO_CRASHING_SET = {
 }
 
 FX_IMPORTER_XFAIL_SET = {
+    # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # Torch-to-Linalg nearest2d rounds explicit scales up to integers and
@@ -2840,6 +2843,9 @@ LTC_XFAIL_SET = {
 }
 
 ONNX_XFAIL_SET = {
+    # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
     # The onnx.Cast lowering does not support int16 targets.
     "ElementwiseGtUInt8Int8Module_basic",
     # The ONNX importer does not legalize Cast from ui8 to si16 or a ui8

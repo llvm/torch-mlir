@@ -108,6 +108,20 @@ static Value createVectorContraction(OpBuilder &b, Location loc, Value lhs,
       .getResult(0);
 }
 
+/// Replaces `tensor` with its conversion to `elementType`. Fails without
+/// creating any IR if the conversion is not supported.
+static LogicalResult convertTensorToElementTypeInPlace(
+    OpBuilder &b, Location loc, Value &tensor, Type elementType,
+    std::optional<Type> srcOriginalDtype = std::nullopt,
+    std::optional<Type> dstOriginalDtype = std::nullopt) {
+  FailureOr<Value> converted = torch_to_linalg::convertTensorToElementType(
+      b, loc, tensor, elementType, srcOriginalDtype, dstOriginalDtype);
+  if (failed(converted))
+    return failure();
+  tensor = *converted;
+  return success();
+}
+
 namespace {
 
 // for uint8 types, we shift down by 128 so that we can faithfully
@@ -281,8 +295,9 @@ public:
     }
 
     if (accumulatorDType != resultType.getElementType()) {
-      matmul = torch_to_linalg::convertTensorToElementType(
-          rewriter, loc, matmul, resultType.getElementType());
+      if (failed(convertTensorToElementTypeInPlace(
+              rewriter, loc, matmul, resultType.getElementType())))
+        return failure();
     }
     // When constructed with just dynamic sizes, EmptyOp will have a result
     // type which has all `?`'s for dimensions, which might not be the result
@@ -494,8 +509,9 @@ public:
            AffineMap::get(1, 0, {}, context)},
           lhsDtype, rhsDtype);
       if (accumulatorDType != resultElementType) {
-        dotProd = torch_to_linalg::convertTensorToElementType(
-            rewriter, loc, dotProd, resultElementType);
+        if (failed(convertTensorToElementTypeInPlace(rewriter, loc, dotProd,
+                                                     resultElementType)))
+          return failure();
       }
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, dotProd);
       return success();
@@ -519,8 +535,9 @@ public:
            AffineMap::get(2, 0, {n}, context)},
           lhsDtype, rhsDtype);
       if (accumulatorDType != resultElementType) {
-        matmul = torch_to_linalg::convertTensorToElementType(
-            rewriter, loc, matmul, resultElementType);
+        if (failed(convertTensorToElementTypeInPlace(rewriter, loc, matmul,
+                                                     resultElementType)))
+          return failure();
       }
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
       return success();
@@ -544,8 +561,9 @@ public:
            AffineMap::get(2, 0, {m}, context)},
           lhsDtype, rhsDtype);
       if (accumulatorDType != resultElementType) {
-        matmul = torch_to_linalg::convertTensorToElementType(
-            rewriter, loc, matmul, resultElementType);
+        if (failed(convertTensorToElementTypeInPlace(rewriter, loc, matmul,
+                                                     resultElementType)))
+          return failure();
       }
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
       return success();
@@ -573,8 +591,9 @@ public:
             rewriter, loc, lhs, rhs, zeroTensor, lhsDtype, rhsDtype);
       }
       if (accumulatorDType != resultElementType) {
-        matmul = torch_to_linalg::convertTensorToElementType(
-            rewriter, loc, matmul, resultElementType);
+        if (failed(convertTensorToElementTypeInPlace(rewriter, loc, matmul,
+                                                     resultElementType)))
+          return failure();
       }
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
       return success();
@@ -680,8 +699,9 @@ public:
             rewriter, loc, broadcastedLhs, broadcastedRhs, zeroTensor, lhsDtype,
             rhsDtype);
         if (accumulatorDType != resultElementType) {
-          matmul = torch_to_linalg::convertTensorToElementType(
-              rewriter, loc, matmul, resultElementType);
+          if (failed(convertTensorToElementTypeInPlace(rewriter, loc, matmul,
+                                                       resultElementType)))
+            return failure();
         }
         rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
         return success();
@@ -737,8 +757,9 @@ public:
               rhsDtype);
         }
         if (accumulatorDType != resultElementType) {
-          batchMatMul = torch_to_linalg::convertTensorToElementType(
-              rewriter, loc, batchMatMul, resultElementType);
+          if (failed(convertTensorToElementTypeInPlace(
+                  rewriter, loc, batchMatMul, resultElementType)))
+            return failure();
         }
         Value expandResult = tensor::ExpandShapeOp::create(
             rewriter, loc, resultType, batchMatMul, reassociation);
@@ -797,8 +818,9 @@ public:
       }
 
       if (accumulatorDType != resultElementType) {
-        finalRes = torch_to_linalg::convertTensorToElementType(
-            rewriter, loc, finalRes, resultElementType);
+        if (failed(convertTensorToElementTypeInPlace(rewriter, loc, finalRes,
+                                                     resultElementType)))
+          return failure();
       }
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, finalRes);
       return success();
@@ -841,15 +863,17 @@ public:
       if (lhsElementType != resultElementType) {
         // True if the lhs element type is not equal to the result' element
         // type.
-        lhs = torch_to_linalg::convertTensorToElementType(
-            rewriter, loc, lhs, resultElementType, lhsDtype, resultDtype);
+        if (failed(convertTensorToElementTypeInPlace(
+                rewriter, loc, lhs, resultElementType, lhsDtype, resultDtype)))
+          return failure();
         lhsElementType = resultElementType;
         lhsDtype = resultDtype;
       } else {
         // True if the rhs element type is not equal to the result' element
         // type.
-        rhs = torch_to_linalg::convertTensorToElementType(
-            rewriter, loc, rhs, resultElementType, rhsDtype, resultDtype);
+        if (failed(convertTensorToElementTypeInPlace(
+                rewriter, loc, rhs, resultElementType, rhsDtype, resultDtype)))
+          return failure();
         rhsElementType = resultElementType;
         rhsDtype = resultDtype;
       }
@@ -876,8 +900,9 @@ public:
         rewriter, loc, lhs, rhs, initTensor0, lhsDtype, rhsDtype);
 
     if (accumulatorDType != resultElementType) {
-      bmm = torch_to_linalg::convertTensorToElementType(rewriter, loc, bmm,
-                                                        resultElementType);
+      if (failed(convertTensorToElementTypeInPlace(rewriter, loc, bmm,
+                                                   resultElementType)))
+        return failure();
     }
 
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, bmm);
@@ -1252,9 +1277,12 @@ public:
         rewriter, loc, getAsOpFoldResult(outDims), accumulatorDType);
 
     Value outputTensor;
-    if (accumulatorDType != resultDTy && !isa<Torch::NoneType>(bias.getType()))
-      bias = torch_to_linalg::convertTensorToElementType(rewriter, loc, bias,
-                                                         accumulatorDType);
+    if (accumulatorDType != resultDTy &&
+        !isa<Torch::NoneType>(bias.getType())) {
+      if (failed(convertTensorToElementTypeInPlace(rewriter, loc, bias,
+                                                   accumulatorDType)))
+        return failure();
+    }
     if (isa<Torch::NoneType>(bias.getType())) {
       Value c0;
       if (isa<mlir::FloatType>(accumulatorDType)) {
@@ -1345,8 +1373,9 @@ public:
       if (accumulatorDType != resultDTy) {
         Type resultElementType =
             cast<RankedTensorType>(newResultType).getElementType();
-        conv = torch_to_linalg::convertTensorToElementType(rewriter, loc, conv,
-                                                           resultElementType);
+        if (failed(convertTensorToElementTypeInPlace(rewriter, loc, conv,
+                                                     resultElementType)))
+          return failure();
       }
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, conv);
       return success();
@@ -1406,8 +1435,9 @@ public:
       if (accumulatorDType != resultDTy) {
         Type resultElementType =
             cast<RankedTensorType>(newResultType).getElementType();
-        conv = torch_to_linalg::convertTensorToElementType(rewriter, loc, conv,
-                                                           resultElementType);
+        if (failed(convertTensorToElementTypeInPlace(rewriter, loc, conv,
+                                                     resultElementType)))
+          return failure();
       }
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, conv);
       return success();
@@ -1498,8 +1528,9 @@ public:
       if (accumulatorDType != resultDTy) {
         Type resultElementType =
             cast<RankedTensorType>(newResultType).getElementType();
-        conv = torch_to_linalg::convertTensorToElementType(rewriter, loc, conv,
-                                                           resultElementType);
+        if (failed(convertTensorToElementTypeInPlace(rewriter, loc, conv,
+                                                     resultElementType)))
+          return failure();
       }
 
       if (is1DGroupConv) {
@@ -1662,8 +1693,9 @@ public:
     if (accumulatorDType != resultDTy) {
       Type resultElementType =
           cast<RankedTensorType>(newResultType).getElementType();
-      conv = torch_to_linalg::convertTensorToElementType(rewriter, loc, conv,
-                                                         resultElementType);
+      if (failed(convertTensorToElementTypeInPlace(rewriter, loc, conv,
+                                                   resultElementType)))
+        return failure();
     }
 
     if (is1DGroupConv) {
@@ -1999,7 +2031,8 @@ public:
           return createZeroInitTensor(rewriter, loc, expandedSizes, type);
         };
 
-    auto convertFloatAccDtype = [&](Value accumulator, Type targetDTy) {
+    auto convertFloatAccDtype = [&](Value &accumulator,
+                                    Type targetDTy) -> LogicalResult {
       auto accDTy =
           cast<RankedTensorType>(accumulator.getType()).getElementType();
       auto floatAccDTy = dyn_cast<mlir::FloatType>(accDTy);
@@ -2009,10 +2042,10 @@ public:
       assert(floatTargetDTy && "Dtype conversion expects float dtypes only.");
 
       if (floatAccDTy == floatTargetDTy)
-        return accumulator;
+        return success();
 
-      return torch_to_linalg::convertTensorToElementType(
-          rewriter, loc, accumulator, targetDTy);
+      return convertTensorToElementTypeInPlace(rewriter, loc, accumulator,
+                                               targetDTy);
     };
 
     SmallVector<Value> newResults(op->getNumResults());
@@ -2143,7 +2176,8 @@ public:
       auto returnTensorTy = cast<RankedTensorType>(
           getTypeConverter()->convertType(op->getResult(0).getType()));
       auto returnDTy = returnTensorTy.getElementType();
-      convRes = convertFloatAccDtype(convRes, returnDTy);
+      if (failed(convertFloatAccDtype(convRes, returnDTy)))
+        return failure();
 
       // Collapse [N, G, C/G, D] to [N, C, D] the result of the conv
       // if it is grouped.
@@ -2201,7 +2235,8 @@ public:
       auto returnTensorTy = cast<RankedTensorType>(
           getTypeConverter()->convertType(op->getResult(1).getType()));
       auto returnDTy = returnTensorTy.getElementType();
-      convResult = convertFloatAccDtype(convResult, returnDTy);
+      if (failed(convertFloatAccDtype(convResult, returnDTy)))
+        return failure();
 
       // Collapse [G, F/G, C/G, D] to [F, C/G, D] the result of the conv
       // if it is grouped.
@@ -2248,7 +2283,8 @@ public:
       auto resultType = cast<RankedTensorType>(
           getTypeConverter()->convertType(op->getResult(2).getType()));
       auto resultDTy = resultType.getElementType();
-      gradBias = convertFloatAccDtype(gradBias, resultDTy);
+      if (failed(convertFloatAccDtype(gradBias, resultDTy)))
+        return failure();
 
       newResults[2] = tensor::CastOp::create(rewriter, loc,
                                              getTypeConverter()->convertType(
@@ -2668,19 +2704,23 @@ public:
           op, "expected both operands to aten.outer to be rank 1");
 
     Type resultDtype = cast<BaseTensorType>(op.getType()).getDtype();
-    if (lhsElementType != resultElementType)
-      lhs = torch_to_linalg::convertTensorToElementType(
-          rewriter, loc, lhs, resultElementType,
-          /*srcOriginalDtype=*/
-          cast<BaseTensorType>(op.getSelf().getType()).getDtype(),
-          /*dstOriginalDtype=*/resultDtype);
+    if (lhsElementType != resultElementType) {
+      if (failed(convertTensorToElementTypeInPlace(
+              rewriter, loc, lhs, resultElementType,
+              /*srcOriginalDtype=*/
+              cast<BaseTensorType>(op.getSelf().getType()).getDtype(),
+              /*dstOriginalDtype=*/resultDtype)))
+        return failure();
+    }
 
-    if (rhsElementType != resultElementType)
-      rhs = torch_to_linalg::convertTensorToElementType(
-          rewriter, loc, rhs, resultElementType,
-          /*srcOriginalDtype=*/
-          cast<BaseTensorType>(op.getVec2().getType()).getDtype(),
-          /*dstOriginalDtype=*/resultDtype);
+    if (rhsElementType != resultElementType) {
+      if (failed(convertTensorToElementTypeInPlace(
+              rewriter, loc, rhs, resultElementType,
+              /*srcOriginalDtype=*/
+              cast<BaseTensorType>(op.getVec2().getType()).getDtype(),
+              /*dstOriginalDtype=*/resultDtype)))
+        return failure();
+    }
 
     Value lhsDim = getDimOp(rewriter, loc, lhs, 0);
     Value rhsDim = getDimOp(rewriter, loc, rhs, 0);
