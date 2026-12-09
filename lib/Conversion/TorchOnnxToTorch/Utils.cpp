@@ -503,46 +503,6 @@ LogicalResult mlir::torch::onnx_c::createDequantizePerChannelTensor(
                               output, outFloatTy);
 }
 
-LogicalResult mlir::torch::onnx_c::createUnitScaleDequantizeTensor(
-    ConversionPatternRewriter &rewriter, Location loc, Value input,
-    Value zeroPoint, std::optional<int64_t> axis, Value &output,
-    FloatType outFloatTy) {
-  if (!axis) {
-    Value scale = Torch::ConstantFloatOp::create(rewriter, loc,
-                                                 rewriter.getF64FloatAttr(1.0));
-    Value zp =
-        zeroPoint
-            ? Value(Torch::AtenItemOp::create(
-                  rewriter, loc, rewriter.getType<Torch::IntType>(), zeroPoint))
-            : Value(Torch::ConstantIntOp::create(rewriter, loc, 0));
-    return createDequantizeTensor(rewriter, loc, input, scale, zp, output,
-                                  outFloatTy);
-  }
-
-  // dequantize_per_channel takes rank-1 scales and zero points.
-  int64_t size =
-      cast<Torch::ValueTensorType>(input.getType()).getSizes()[*axis];
-  assert(zeroPoint && size != Torch::kUnknownSize &&
-         "expected a zero point and a static size along the axis");
-  Type f32Type = rewriter.getF32Type();
-  Value scales = Torch::ValueTensorLiteralOp::create(
-      rewriter, loc,
-      rewriter.getType<Torch::ValueTensorType>(ArrayRef<int64_t>{size},
-                                               f32Type),
-      DenseElementsAttr::get(RankedTensorType::get({size}, f32Type), 1.0f));
-  auto zpType = cast<Torch::ValueTensorType>(zeroPoint.getType());
-  if (zpType.getSizes().size() != 1) {
-    Value sizes = Torch::toIntListConstruct(rewriter, loc, {size});
-    zeroPoint = Torch::AtenReshapeOp::create(
-        rewriter, loc,
-        zpType.getWithSizesAndDtype(ArrayRef<int64_t>{size},
-                                    zpType.getOptionalDtype()),
-        zeroPoint, sizes);
-  }
-  return createDequantizePerChannelTensor(rewriter, loc, input, scales,
-                                          zeroPoint, *axis, output, outFloatTy);
-}
-
 LogicalResult mlir::torch::onnx_c::createDequantizePerTokenTensor(
     ConversionPatternRewriter &rewriter, Location loc, Value input, Value scale,
     Value zeroPoint, Value &output, FloatType outFloatTy) {

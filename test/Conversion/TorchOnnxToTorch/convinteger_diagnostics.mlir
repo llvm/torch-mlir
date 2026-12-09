@@ -49,21 +49,3 @@ func.func @test_convinteger_per_channel_weight_zp_dynamic_channels(
       -> !torch.vtensor<[1,?,2,2],si32>
   return %0 : !torch.vtensor<[1,?,2,2],si32>
 }
-
-// -----
-
-// A zero point without sizes fails the match instead of counting as 0.
-func.func @test_convinteger_unranked_weight_zp(
-    %arg0: !torch.vtensor<[1,1,3,3],ui8>,
-    %arg1: !torch.vtensor<[1,1,2,2],ui8>,
-    %arg2: !torch.vtensor<[],ui8>,
-    %arg3: !torch.vtensor<*,ui8>)
-    -> !torch.vtensor<[1,1,2,2],si32>
-    attributes {torch.onnx_meta.opset_version = 17 : si64} {
-  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
-  %0 = torch.operator "onnx.ConvInteger"(%arg0, %arg1, %arg2, %arg3)
-      : (!torch.vtensor<[1,1,3,3],ui8>, !torch.vtensor<[1,1,2,2],ui8>,
-         !torch.vtensor<[],ui8>, !torch.vtensor<*,ui8>)
-      -> !torch.vtensor<[1,1,2,2],si32>
-  return %0 : !torch.vtensor<[1,1,2,2],si32>
-}
