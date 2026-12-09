@@ -1254,13 +1254,20 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         int64_t inputRank = inputType.getSizes().size();
         int64_t resultRank = resultType.getSizes().size();
         int64_t rankDiff = resultRank - inputRank;
+        if (rankDiff == 0) {
+          // In this case, no dimension is unsqueezed. Hence just replace the op
+          // with input, cast to the result type if the two types differ.
+          Value result = data;
+          if (data.getType() != resultType)
+            result = Torch::TensorStaticInfoCastOp::create(rewriter, loc,
+                                                           resultType, data);
+          rewriter.replaceOp(binder.op, result);
+          return success();
+        }
+
         SmallVector<int64_t> unsqueezeDims;
         SmallVector<int64_t> inputShape(inputType.getSizes());
-        // rankDiff == 0 means no dimension is unsqueezed; the loop below
-        // simply doesn't run and `result` falls through to `data`, still
-        // going through the type-mismatch cast check at the end.
-        if (rankDiff != 0 && inputType.areAllSizesKnown() &&
-            resultType.areAllSizesKnown()) {
+        if (inputType.areAllSizesKnown() && resultType.areAllSizesKnown()) {
           // If the input shape and result shape is statically known then the
           // list of dims to be squeezed can be derived from those shapes. As a
           // result, we don't have to wait for the dim values to be known at
