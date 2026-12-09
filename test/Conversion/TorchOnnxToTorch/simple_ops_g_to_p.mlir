@@ -709,8 +709,7 @@ func.func @test_matmul_4d(%arg0: !torch.vtensor<[1,2,3,4],f32>, %arg1: !torch.vt
 
 // -----
 
-// Per-tensor zero points dequantize both operands with scale 1 to f64, where
-// the matmul is exact for every int32 accumulator.
+// Per-tensor zero points dequantize both operands with scale 1 to f64.
 // CHECK-LABEL: @test_matmulinteger
 func.func @test_matmulinteger(%arg0: !torch.vtensor<[4,3],ui8>, %arg1: !torch.vtensor<[3,2],ui8>, %arg2: !torch.vtensor<[1],ui8>, %arg3: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[4,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[4,3],ui8>, !torch.vtensor<[3,2],ui8>, !torch.vtensor<[1],ui8>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[4,2],si32>
@@ -742,8 +741,7 @@ func.func @test_matmulinteger_batched(%arg0: !torch.vtensor<[7,4,3],ui8>, %arg1:
 
 // -----
 
-// A per-row zero point of `a` dequantizes per channel along the rows, with
-// scales of ones.
+// A zero point of `a` of shape [M, 1] dequantizes per channel along the rows.
 // CHECK-LABEL:   func.func @test_matmulinteger_non_scalar_lhsZp(
 func.func @test_matmulinteger_non_scalar_lhsZp(%arg0: !torch.vtensor<[16, 2],ui8>, %arg1: !torch.vtensor<[2,768],si8>,  %arg2: !torch.vtensor<[16,1],ui8>, %arg3: !torch.vtensor<[],si8>) ->  !torch.vtensor<[16,768],si32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "pytorch", torch.onnx_meta.producer_version = "0.1.0"} {
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[16,2],ui8>, !torch.vtensor<[2,768],si8>, !torch.vtensor<[16,1],ui8>, !torch.vtensor<[],si8>) -> !torch.vtensor<[16,768],si32>
@@ -768,8 +766,7 @@ func.func @test_matmulinteger_non_scalar_lhsZp(%arg0: !torch.vtensor<[16, 2],ui8
 
 // -----
 
-// A per-column zero point of `b` dequantizes per channel along the columns,
-// with scales of ones.
+// A per-column zero point of `b` dequantizes per channel along the columns.
 // CHECK-LABEL:   func.func @test_matmulinteger_non_scalar_rhsZp(
 func.func @test_matmulinteger_non_scalar_rhsZp(%arg0: !torch.vtensor<[?,?],ui8>, %arg1: !torch.vtensor<[2,768],si8>,  %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[768],si8>) ->  !torch.vtensor<[?,768],si32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "pytorch", torch.onnx_meta.producer_version = "0.1.0"} {
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[?,?],ui8>, !torch.vtensor<[2,768],si8>, !torch.vtensor<[],ui8>, !torch.vtensor<[768],si8>) -> !torch.vtensor<[?,768],si32>
@@ -791,9 +788,8 @@ func.func @test_matmulinteger_non_scalar_rhsZp(%arg0: !torch.vtensor<[?,?],ui8>,
 
 // -----
 
-// The per-channel axis is the rows (rank-2) of `a` and the columns (rank-1)
-// of `b` for any rank of at least 2. A 1-D zero point of `a` holds one value
-// per row.
+// With rank-3 operands, `a` dequantizes along dim 1 (rows) and `b` along dim 2
+// (columns). A 1-D zero point of `a` holds one value per row.
 // CHECK-LABEL: @test_matmulinteger_per_channel_3d
 func.func @test_matmulinteger_per_channel_3d(%arg0: !torch.vtensor<[2,4,3],ui8>, %arg1: !torch.vtensor<[2,3,5],si8>, %arg2: !torch.vtensor<[4],ui8>, %arg3: !torch.vtensor<[1,1,5],si8>) -> !torch.vtensor<[2,4,5],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[2,4,3],ui8>, !torch.vtensor<[2,3,5],si8>, !torch.vtensor<[4],ui8>, !torch.vtensor<[1,1,5],si8>) -> !torch.vtensor<[2,4,5],si32>
@@ -822,7 +818,7 @@ func.func @test_matmulinteger_per_channel_3d(%arg0: !torch.vtensor<[2,4,3],ui8>,
 
 // -----
 
-// An omitted zero point is 0.
+// A None zero point is 0.
 // CHECK-LABEL: @test_matmulinteger_rhs_zero_point_only
 func.func @test_matmulinteger_rhs_zero_point_only(%arg0: !torch.vtensor<[4,3],ui8>, %arg1: !torch.vtensor<[3,2],si8>, %arg2: !torch.vtensor<[],si8>) -> !torch.vtensor<[4,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
   %none = torch.constant.none
@@ -836,7 +832,7 @@ func.func @test_matmulinteger_rhs_zero_point_only(%arg0: !torch.vtensor<[4,3],ui
 
 // -----
 
-// A zero point that varies along a batch dim keeps the integer lowering, where
+// A zero point that varies along a batch dim keeps the integer lowering. There,
 // a 1-D zero point of `a` still holds one value per row.
 // CHECK-LABEL: @test_matmulinteger_batched_zero_point
 func.func @test_matmulinteger_batched_zero_point(%arg0: !torch.vtensor<[2,4,3],ui8>, %arg1: !torch.vtensor<[2,3,5],si8>, %arg2: !torch.vtensor<[4],ui8>, %arg3: !torch.vtensor<[2,1,5],si8>) -> !torch.vtensor<[2,4,5],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
@@ -865,6 +861,31 @@ func.func @test_matmulinteger_dynamic_rows_vector_lhs_zero_point(%arg0: !torch.v
   // CHECK-NEXT: %[[A_ZP:.+]] = torch.aten.unsqueeze %arg2, %[[DIM]] : !torch.vtensor<[4],ui8>, !torch.int -> !torch.vtensor<[4,1],ui8>
   // CHECK: torch.aten.sub.Tensor %[[LHS]], %[[A_ZP]], {{.*}} -> !torch.vtensor<[?,3],si32>
   return %0 : !torch.vtensor<[?,2],si32>
+}
+
+// -----
+
+// With a dynamic number of columns, a zero point of `b` keeps the integer
+// lowering, since the per-channel scales need a static size.
+// CHECK-LABEL: @test_matmulinteger_dynamic_columns_rhs_zero_point
+func.func @test_matmulinteger_dynamic_columns_rhs_zero_point(%arg0: !torch.vtensor<[4,3],ui8>, %arg1: !torch.vtensor<[3,?],si8>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[?],si8>) -> !torch.vtensor<[4,?],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[4,3],ui8>, !torch.vtensor<[3,?],si8>, !torch.vtensor<[],ui8>, !torch.vtensor<[?],si8>) -> !torch.vtensor<[4,?],si32>
+  // CHECK-NOT: torch.quantized_decomposed
+  // CHECK: %[[RHS:.+]] = torch.aten.to.dtype %arg1, {{.*}} -> !torch.vtensor<[3,?],si32>
+  // CHECK: torch.aten.sub.Tensor %[[RHS]], %arg3, {{.*}} -> !torch.vtensor<[3,?],si32>
+  return %0 : !torch.vtensor<[4,?],si32>
+}
+
+// -----
+
+// A 1-D zero point of a vector `a` keeps the integer lowering, which subtracts
+// it elementwise.
+// CHECK-LABEL: @test_matmulinteger_vector_lhs_vector_zero_point
+func.func @test_matmulinteger_vector_lhs_vector_zero_point(%arg0: !torch.vtensor<[3],ui8>, %arg1: !torch.vtensor<[3,2],si8>, %arg2: !torch.vtensor<[3],ui8>) -> !torch.vtensor<[2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2) : (!torch.vtensor<[3],ui8>, !torch.vtensor<[3,2],si8>, !torch.vtensor<[3],ui8>) -> !torch.vtensor<[2],si32>
+  // CHECK: %[[LHS:.+]] = torch.aten.to.dtype %arg0, {{.*}} -> !torch.vtensor<[3],si32>
+  // CHECK: torch.aten.sub.Tensor %[[LHS]], %arg2, {{.*}} -> !torch.vtensor<[3],si32>
+  return %0 : !torch.vtensor<[2],si32>
 }
 
 // -----

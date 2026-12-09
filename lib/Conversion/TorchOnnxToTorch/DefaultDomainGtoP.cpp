@@ -16,12 +16,11 @@ using namespace mlir;
 using namespace mlir::torch;
 using namespace mlir::torch::onnx_c;
 
-/// Returns the dim of MatMulInteger operand `operand` that its zero point `zp`
-/// varies along: none for a null or per-tensor zero point, otherwise the rows
-/// (rank-2) of `a` or the columns (rank-1) of `b`. A 1-D zero point of `a`
-/// holds one value per row, as in the spec and QLinearMatMul. Other zero
-/// points broadcast from the trailing dims. Fails for any other layout and for
-/// a dynamic number of rows or columns.
+/// Returns the dim of MatMulInteger operand `operand` along which its zero
+/// point `zp` varies: none if `zp` is null or holds one value, otherwise the
+/// rows (rank-2) of `a` or the columns (rank-1) of `b`. A 1-D zero point of `a`
+/// holds one value per row, as the spec says. Other zero points align with the
+/// trailing dims. Fails for any other layout and for dynamic rows or columns.
 static FailureOr<std::optional<int64_t>>
 getMatMulIntegerZeroPointAxis(Value operand, Value zp, bool isA) {
   if (!zp)
@@ -570,8 +569,19 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             binder.tensorResultType(resultType))
           return failure();
 
-        auto lhsZpMissing = binder.tensorOperandAtIndex(lhsZp, 2);
-        auto rhsZpMissing = binder.tensorOperandAtIndex(rhsZp, 3);
+        // A zero point is omitted if its operand is absent or None. A present
+        // zero point that is not a tensor with sizes fails the match instead of
+        // counting as 0.
+        auto isOmitted = [&](int64_t index) {
+          return index >= binder.getNumOperands() ||
+                 isa<Torch::NoneType>(binder.op->getOperand(index).getType());
+        };
+        bool lhsZpMissing = isOmitted(2);
+        bool rhsZpMissing = isOmitted(3);
+        if ((!lhsZpMissing && binder.tensorOperandAtIndex(lhsZp, 2)) ||
+            (!rhsZpMissing && binder.tensorOperandAtIndex(rhsZp, 3)))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected tensor or None zero points");
 
         // When both zero-points are absent (symmetric quantization, zp=0),
         // keep the native element types for the matmul operands.
@@ -582,34 +592,29 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
         }
 
         // Zero points per tensor, per row of `a` or per column of `b` lower to
-        // the PT2E form, as for ConvInteger, so that backends can fuse the
-        // dequantize ops into an integer matmul. The operands are dequantized
-        // with scale 1 to f64, where every int32 accumulator is exact. A
-        // result outside the int32 range converts to an undefined value
-        // instead of wrapping as in the integer lowering. Other zero-point
-        // layouts and dtypes outside the spec keep the integer lowering.
-        Value presentLhsZp = lhsZpMissing ? Value() : lhsZp;
-        Value presentRhsZp = rhsZpMissing ? Value() : rhsZp;
+        // the PT2E form, which backends can fuse into an integer matmul. f64
+        // holds every int32 accumulator exactly. A result outside the int32
+        // range converts to an undefined value, while the integer lowering
+        // wraps. Other zero-point layouts and dtypes outside the spec keep the
+        // integer lowering.
         auto lhsTy = cast<Torch::ValueTensorType>(lhs.getType());
         auto rhsTy = cast<Torch::ValueTensorType>(rhs.getType());
-        auto isInt8 = [](Torch::ValueTensorType type) {
+        auto is8bit = [](Torch::ValueTensorType type) {
           return type.hasDtype() && type.getDtype().isInteger(8);
         };
         FailureOr<std::optional<int64_t>> lhsAxis =
-            getMatMulIntegerZeroPointAxis(lhs, presentLhsZp, /*isA=*/true);
+            getMatMulIntegerZeroPointAxis(lhs, lhsZp, /*isA=*/true);
         FailureOr<std::optional<int64_t>> rhsAxis =
-            getMatMulIntegerZeroPointAxis(rhs, presentRhsZp, /*isA=*/false);
-        if (isInt8(lhsTy) && isInt8(rhsTy) && resultType.hasDtype() &&
+            getMatMulIntegerZeroPointAxis(rhs, rhsZp, /*isA=*/false);
+        if (is8bit(lhsTy) && is8bit(rhsTy) && resultType.hasDtype() &&
             resultType.getDtype().isSignedInteger(32) && succeeded(lhsAxis) &&
             succeeded(rhsAxis)) {
           FloatType computeTy = rewriter.getF64Type();
           Value lhsFloat, rhsFloat;
-          if (failed(createUnitScaleDequantizeTensor(rewriter, loc, lhs,
-                                                     presentLhsZp, *lhsAxis,
-                                                     lhsFloat, computeTy)) ||
-              failed(createUnitScaleDequantizeTensor(rewriter, loc, rhs,
-                                                     presentRhsZp, *rhsAxis,
-                                                     rhsFloat, computeTy)))
+          if (failed(createUnitScaleDequantizeTensor(
+                  rewriter, loc, lhs, lhsZp, *lhsAxis, lhsFloat, computeTy)) ||
+              failed(createUnitScaleDequantizeTensor(
+                  rewriter, loc, rhs, rhsZp, *rhsAxis, rhsFloat, computeTy)))
             return rewriter.notifyMatchFailure(binder.op,
                                                "failed to dequantize");
           auto productType = resultType.getWithSizesAndDtype(
@@ -622,11 +627,11 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
           return success();
         }
 
-        // A 1-D zero point of `a` holds one value per row, as in
-        // getMatMulIntegerZeroPointAxis, so it broadcasts as a column.
+        // A 1-D zero point of `a` holds one value per row, so its length must
+        // match the number of rows.
         auto presentLhsZpTy =
-            presentLhsZp ? cast<Torch::ValueTensorType>(presentLhsZp.getType())
-                         : Torch::ValueTensorType();
+            lhsZp ? cast<Torch::ValueTensorType>(lhsZp.getType())
+                  : Torch::ValueTensorType();
         ArrayRef<int64_t> lhsShape = lhsTy.getSizes();
         bool isLhsZpPerRow =
             presentLhsZpTy && presentLhsZpTy.getSizes().size() == 1 &&

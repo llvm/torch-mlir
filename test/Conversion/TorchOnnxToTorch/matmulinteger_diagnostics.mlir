@@ -15,3 +15,20 @@ func.func @test_matmulinteger_lhs_zero_point_length_mismatch(
        -> !torch.vtensor<[4,2],si32>
   return %0 : !torch.vtensor<[4,2],si32>
 }
+
+// -----
+
+// A zero point without sizes fails the match instead of counting as 0.
+func.func @test_matmulinteger_unranked_zero_point(
+    %arg0: !torch.vtensor<[4,3],ui8>,
+    %arg1: !torch.vtensor<[3,2],si8>,
+    %arg2: !torch.vtensor<*,ui8>)
+    -> !torch.vtensor<[4,2],si32>
+    attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2)
+      : (!torch.vtensor<[4,3],ui8>, !torch.vtensor<[3,2],si8>,
+         !torch.vtensor<*,ui8>)
+       -> !torch.vtensor<[4,2],si32>
+  return %0 : !torch.vtensor<[4,2],si32>
+}

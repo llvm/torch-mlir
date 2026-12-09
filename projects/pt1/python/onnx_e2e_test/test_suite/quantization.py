@@ -301,9 +301,8 @@ class OnnxMatMulInteger_ui8i8_broadcastBatch(OnnxTestCase):
 
 @register_onnx_test
 class OnnxMatMulInteger_zeroPoints(OnnxTestCase):
-    # As in dynamically quantized models with per-channel weights: a uint8
-    # activation with a per-tensor zero point and int8 weights with a zero
-    # point per column.
+    # Dynamic quantization layout: a uint8 activation with a per-tensor zero
+    # point and int8 weights with a zero point per column.
     @annotate_inputs(
         [
             ("a", torch.uint8, [4, 8], (0, 256)),
@@ -344,10 +343,10 @@ class OnnxMatMulInteger_perTensorZeroPoints(OnnxTestCase):
 
 @register_onnx_test
 class OnnxMatMulInteger_largeK(OnnxTestCase):
-    # K = 4096, with weights that flip sign halfway along K: partial sums reach
-    # 3.3e7, about twice 2^24, and cancel to results of about 1e4. f64 holds
-    # them exactly, f32 does not. Zero points of 0 select the dequantize
-    # lowering.
+    # Partial sums reach about 3.2e7, above 2^24, so f32 rounds them. The
+    # weights flip sign halfway along K, so the results cancel to around 1e4
+    # and an f32 matmul misses the 1e-3 relative tolerance. Zero points of 0
+    # select the dequantize lowering.
     @annotate_inputs([("a", torch.int8, [2, 4096], (120, 128))])
     def graph(self):
         node = onnx.helper.make_node(
