@@ -86,6 +86,23 @@ func.func @test_convtranspose_kernel_shape_mismatch(
 
 // -----
 
+// A kernel_shape of -1 is outside the spec, even next to a dynamic weight.
+func.func @test_convtranspose_kernel_shape_negative(
+    %arg0: !torch.vtensor<[1,1,3,3],f32>,
+    %arg1: !torch.vtensor<[1,2,?,?],f32>) -> !torch.vtensor<[1,2,?,?],f32>
+    attributes {torch.onnx_meta.ir_version = 10 : si64,
+                torch.onnx_meta.opset_version = 22 : si64,
+                torch.onnx_meta.producer_name = "backend-test",
+                torch.onnx_meta.producer_version = ""} {
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {
+    torch.onnx.kernel_shape = [-1 : si64, -1 : si64]
+  } : (!torch.vtensor<[1,1,3,3],f32>, !torch.vtensor<[1,2,?,?],f32>) -> !torch.vtensor<[1,2,?,?],f32>
+  return %0 : !torch.vtensor<[1,2,?,?],f32>
+}
+
+// -----
+
 func.func @test_convtranspose_negative_result_size(
     %arg0: !torch.vtensor<[1,1,1,1],f32>,
     %arg1: !torch.vtensor<[1,1,1,1],f32>) -> !torch.vtensor<[1,1,?,?],f32>

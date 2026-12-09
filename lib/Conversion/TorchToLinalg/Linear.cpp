@@ -1675,30 +1675,16 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
         castIntToIndex(rewriter, loc, outputPaddingIntValues[i]));
 
     outerSizes.push_back(outerSize);
-    if (isValueNegative(offset)) {
-      // Make the negative value positive by multiplying by -1.
+    // Pad by the positive part of the offset and crop by its negative part.
+    // With a dynamic kernel size the sign is only known at runtime.
+    Value negOffset = rewriter.createOrFold<arith::SubIOp>(loc, c0, offset);
+    Value extractOffset =
+        rewriter.createOrFold<arith::MaxSIOp>(loc, negOffset, c0);
+    extractSliceOffsets.push_back(extractOffset);
+    insertSliceOffsets.push_back(
+        rewriter.createOrFold<arith::MaxSIOp>(loc, offset, c0));
+    if (!isConstantIntValue(extractOffset, 0))
       anyDimensionMayCrop = true;
-      Type offsetType = offset.getType();
-      auto negOneConst = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getIntegerAttr(offsetType, -1));
-      Value posOffset =
-          rewriter.createOrFold<arith::MulIOp>(loc, offset, negOneConst);
-
-      extractSliceOffsets.push_back(posOffset);
-      insertSliceOffsets.push_back(c0);
-    } else if (!getConstantIntValue(offset)) {
-      // A dynamic kernel size leaves the sign of the offset to runtime, so
-      // crop by its negative part and pad by its positive part.
-      anyDimensionMayCrop = true;
-      Value negOffset = rewriter.createOrFold<arith::SubIOp>(loc, c0, offset);
-      extractSliceOffsets.push_back(
-          rewriter.createOrFold<arith::MaxSIOp>(loc, negOffset, c0));
-      insertSliceOffsets.push_back(
-          rewriter.createOrFold<arith::MaxSIOp>(loc, offset, c0));
-    } else {
-      extractSliceOffsets.push_back(c0);
-      insertSliceOffsets.push_back(offset);
-    }
   }
 
   // Insert input into allocated tensor

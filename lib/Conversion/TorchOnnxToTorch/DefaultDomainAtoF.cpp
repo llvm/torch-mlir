@@ -218,6 +218,8 @@ matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
   // Reject the values the spec forbids instead of giving them a meaning.
   StringRef autoPad = info.autoPad;
   bool isSameAutoPad = autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER";
+  // Only a dynamic weight without `kernel_shape` leaves a kernel size unknown.
+  bool hasKernelShape = binder.op->hasAttr("torch.onnx.kernel_shape");
   auto isPositive = [](int64_t value) { return value > 0; };
   auto isNonNegative = [](int64_t value) { return value >= 0; };
   auto isBelowStrideOrDilation = [](auto values) {
@@ -229,8 +231,9 @@ matchConvTranspose(OpBinder binder, ConversionPatternRewriter &rewriter) {
       !llvm::all_of(info.strides, isPositive) ||
       !llvm::all_of(info.dilations, isPositive) ||
       !llvm::all_of(info.kernelShape,
-                    [](int64_t size) {
-                      return size > 0 || size == Torch::kUnknownSize;
+                    [&](int64_t size) {
+                      return size > 0 ||
+                             (!hasKernelShape && size == Torch::kUnknownSize);
                     }) ||
       !llvm::all_of(pads, isNonNegative) ||
       !llvm::all_of(info.outputPadding, isNonNegative) ||
@@ -367,10 +370,10 @@ static Value cropConvTransposeAtRuntime(ConversionPatternRewriter &rewriter,
         rewriter.getStringAttr("onnx.ConvTranspose result size does not match "
                                "the input, weight and attributes"));
   }
-  return Torch::AtenSliceTensorOp::create(
-      rewriter, loc, croppedType, conv,
-      Torch::ConstantIntOp::create(rewriter, loc, dim), begin, end,
-      Torch::ConstantIntOp::create(rewriter, loc, 1));
+  Value cstDim = Torch::ConstantIntOp::create(rewriter, loc, dim);
+  Value cstOne = Torch::ConstantIntOp::create(rewriter, loc, 1);
+  return Torch::AtenSliceTensorOp::create(rewriter, loc, croppedType, conv,
+                                          cstDim, begin, end, cstOne);
 }
 
 // Simple rewrites for the default domain.
@@ -2357,9 +2360,10 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           bias = Torch::ConstantNoneOp::create(rewriter, loc);
         Value cstGroup =
             Torch::ConstantIntOp::create(rewriter, loc, info->group);
-        // The convolution lowerings need a static kernel size to apply
-        // `padding`, so a dynamic weight gets the size from `kernel_shape`.
-        // ONNX Runtime rejects a weight of another size at runtime.
+        // TorchToStablehlo needs a static kernel size, and with one
+        // TorchToLinalg applies `padding` at compile time, so a dynamic weight
+        // gets the size from `kernel_shape`. ONNX Runtime rejects a weight of
+        // another size at runtime.
         Value weight = info->weight;
         auto weightType = cast<Torch::ValueTensorType>(weight.getType());
         SmallVector<int64_t> weightSizes(weightType.getSizes());
@@ -2368,9 +2372,11 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           if (weightSizes[dim] == kernelSize)
             continue;
           weightSizes[dim] = kernelSize;
+          Value weightSize = Torch::getTensorDimSize(rewriter, weight, dim);
+          Value cstKernelSize =
+              Torch::ConstantIntOp::create(rewriter, loc, kernelSize);
           Value isKernelSize = Torch::AtenEqIntOp::create(
-              rewriter, loc, Torch::getTensorDimSize(rewriter, weight, dim),
-              Torch::ConstantIntOp::create(rewriter, loc, kernelSize));
+              rewriter, loc, weightSize, cstKernelSize);
           Torch::RuntimeAssertOp::create(
               rewriter, loc, isKernelSize,
               rewriter.getStringAttr(
