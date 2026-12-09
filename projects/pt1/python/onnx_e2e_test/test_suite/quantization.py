@@ -342,6 +342,25 @@ class OnnxMatMulInteger_perTensorZeroPoints(OnnxTestCase):
 
 
 @register_onnx_test
+class OnnxMatMulInteger_runtimeZeroPoints(OnnxTestCase):
+    # Zero points that are graph inputs, as DynamicQuantizeLinear produces for
+    # `a`. The uint8 zero point is above 127.
+    @annotate_inputs(
+        [
+            ("a", torch.uint8, [4, 8], (0, 256)),
+            ("b", torch.int8, [8, 5], (-128, 128)),
+            ("a_zero_point", torch.uint8, [], (128, 256)),
+            ("b_zero_point", torch.int8, [], (-16, 16)),
+        ]
+    )
+    def graph(self):
+        node = onnx.helper.make_node(
+            "MatMulInteger", ["a", "b", "a_zero_point", "b_zero_point"], ["y"]
+        )
+        return [node], ["y"]
+
+
+@register_onnx_test
 class OnnxMatMulInteger_largeK(OnnxTestCase):
     # Partial sums reach about 3.2e7, above 2^24, so f32 rounds them. The
     # weights flip sign halfway along K, so the results cancel to around 1e4

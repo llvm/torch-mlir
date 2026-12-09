@@ -1949,23 +1949,26 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         auto loc = binder.getLoc();
 
-        // An omitted zero point is null, which dequantizes with zero point 0.
-        if (binder.tensorOperandAtIndex(inputZp, 2))
-          inputZp = Value();
+        // An absent or None zero point stays null and dequantizes with zero
+        // point 0. A present zero point that is not a tensor with sizes fails
+        // the match instead of counting as 0.
+        auto isOmitted = [&](int64_t index) {
+          return index >= binder.getNumOperands() ||
+                 isa<Torch::NoneType>(binder.op->getOperand(index).getType());
+        };
+        if ((!isOmitted(2) && binder.tensorOperandAtIndex(inputZp, 2)) ||
+            (!isOmitted(3) && binder.tensorOperandAtIndex(weightZp, 3)))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected tensor or None zero points");
 
         // Determine whether weight zero-point is per-tensor or per-channel.
         // w_zero_point in ONNX is optional and, when present, can
         // be a scalar (per-tensor) or a 1-D tensor whose size equals the
         // number of output channels (per-channel).
         std::optional<int64_t> weightAxis;
-        if (binder.tensorOperandAtIndex(weightZp, 3)) {
-          weightZp = Value();
-        } else if (auto zpTy =
-                       dyn_cast<Torch::ValueTensorType>(weightZp.getType())) {
-          if (!zpTy.hasSizes())
-            return rewriter.notifyMatchFailure(
-                binder.op, "expected w_zero_point type having sizes");
-          auto zpSizes = zpTy.getSizes();
+        if (weightZp) {
+          auto zpSizes =
+              cast<Torch::ValueTensorType>(weightZp.getType()).getSizes();
           if (zpSizes.size() > 1)
             return rewriter.notifyMatchFailure(
                 binder.op, "w_zero_point must be a scalar or 1-D tensor");

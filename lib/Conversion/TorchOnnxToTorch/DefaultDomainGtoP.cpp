@@ -19,8 +19,9 @@ using namespace mlir::torch::onnx_c;
 /// Returns the dim of MatMulInteger operand `operand` along which its zero
 /// point `zp` varies: none if `zp` is null or holds one value, otherwise the
 /// rows (rank-2) of `a` or the columns (rank-1) of `b`. A 1-D zero point of `a`
-/// holds one value per row, as the spec says. Other zero points align with the
-/// trailing dims. Fails for any other layout and for dynamic rows or columns.
+/// holds one value per row, as the spec says for a 2-D `a`. Other zero points
+/// align with the trailing dims. Fails for any other layout and for dynamic
+/// rows or columns.
 static FailureOr<std::optional<int64_t>>
 getMatMulIntegerZeroPointAxis(Value operand, Value zp, bool isA) {
   if (!zp)

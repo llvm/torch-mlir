@@ -65,6 +65,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxMatMulIntegerToFloat_aZeroPoint",
     "OnnxMatMulIntegerToFloat_bZeroPoint",
     # TOSA cannot lower aten.item on runtime qparams.
+    "OnnxMatMulInteger_runtimeZeroPoints",
     "OnnxMatMulIntegerToFloat_runtimeQParams",
     # TOSA has no first-class PT2E per-channel DQ lowering.
     "OnnxMatMulIntegerToFloat_perColumn",
