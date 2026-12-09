@@ -314,6 +314,111 @@ class OnnxMatMulInteger_ui8i8_broadcastBatch(OnnxTestCase):
         return [node], ["y"]
 
 
+@register_onnx_test
+class OnnxMatMulInteger_zeroPoints(OnnxTestCase):
+    # Dynamic quantization layout: a uint8 activation with a per-tensor zero
+    # point and int8 weights with a zero point per column.
+    @annotate_inputs(
+        [
+            ("a", torch.uint8, [4, 8], (0, 256)),
+            ("b", torch.int8, [8, 5], (-128, 128)),
+        ]
+    )
+    def graph(self):
+        node = onnx.helper.make_node(
+            "MatMulInteger", ["a", "b", "a_zero_point", "b_zero_point"], ["y"]
+        )
+        b_zero_point = np.array([-3, 0, 2, 5, -1], dtype=np.int8)
+        initializers = [
+            _zp_initializer("a_zero_point", 131, torch.uint8),
+            onnx.numpy_helper.from_array(b_zero_point, name="b_zero_point"),
+        ]
+        return [node], ["y"], initializers
+
+
+@register_onnx_test
+class OnnxMatMulInteger_perTensorZeroPoints(OnnxTestCase):
+    # A uint8 activation over its full range with per-tensor zero points only.
+    @annotate_inputs(
+        [
+            ("a", torch.uint8, [4, 8], (0, 256)),
+            ("b", torch.int8, [8, 5], (-128, 128)),
+        ]
+    )
+    def graph(self):
+        node = onnx.helper.make_node(
+            "MatMulInteger", ["a", "b", "a_zero_point", "b_zero_point"], ["y"]
+        )
+        initializers = [
+            _zp_initializer("a_zero_point", 131, torch.uint8),
+            _zp_initializer("b_zero_point", -3, torch.int8),
+        ]
+        return [node], ["y"], initializers
+
+
+@register_onnx_test
+class OnnxMatMulInteger_runtimeZeroPoints(OnnxTestCase):
+    # Zero points that are graph inputs, as DynamicQuantizeLinear produces for
+    # `a`. The uint8 zero point is above 127.
+    @annotate_inputs(
+        [
+            ("a", torch.uint8, [4, 8], (0, 256)),
+            ("b", torch.int8, [8, 5], (-128, 128)),
+            ("a_zero_point", torch.uint8, [], (128, 256)),
+            ("b_zero_point", torch.int8, [], (-16, 16)),
+        ]
+    )
+    def graph(self):
+        node = onnx.helper.make_node(
+            "MatMulInteger", ["a", "b", "a_zero_point", "b_zero_point"], ["y"]
+        )
+        return [node], ["y"]
+
+
+@register_onnx_test
+class OnnxMatMulInteger_largeK(OnnxTestCase):
+    # Partial sums reach about 3.2e7, above 2^24, so f32 rounds them. The
+    # weights flip sign halfway along K, so the results cancel to around 1e4
+    # and an f32 matmul misses the 1e-3 relative tolerance. Zero points of 0
+    # select the dequantize lowering.
+    @annotate_inputs([("a", torch.int8, [2, 4096], (120, 128))])
+    def graph(self):
+        node = onnx.helper.make_node(
+            "MatMulInteger", ["a", "b", "a_zero_point", "b_zero_point"], ["y"]
+        )
+        column = np.array([127, 113, 101], dtype=np.int8)
+        b = np.where(np.arange(4096)[:, None] < 2048, column, -column)
+        initializers = [
+            onnx.numpy_helper.from_array(b.astype(np.int8), name="b"),
+            _zp_initializer("a_zero_point", 0, torch.int8),
+            _zp_initializer("b_zero_point", 0, torch.int8),
+        ]
+        return [node], ["y"], initializers
+
+
+@register_onnx_test
+class OnnxMatMulInteger_perRowZeroPoint(OnnxTestCase):
+    # int8 operands with a zero point per row of `a` ([M, 1]) and per column of
+    # `b`.
+    @annotate_inputs(
+        [
+            ("a", torch.int8, [4, 8], (-128, 128)),
+            ("b", torch.int8, [8, 5], (-128, 128)),
+        ]
+    )
+    def graph(self):
+        node = onnx.helper.make_node(
+            "MatMulInteger", ["a", "b", "a_zero_point", "b_zero_point"], ["y"]
+        )
+        a_zero_point = np.array([[-7], [0], [12], [3]], dtype=np.int8)
+        b_zero_point = np.array([-3, 0, 2, 5, -1], dtype=np.int8)
+        initializers = [
+            onnx.numpy_helper.from_array(a_zero_point, name="a_zero_point"),
+            onnx.numpy_helper.from_array(b_zero_point, name="b_zero_point"),
+        ]
+        return [node], ["y"], initializers
+
+
 # ==============================================================================
 # QLinear binary elementwise ops (QLinearAdd, QLinearMul)
 # ==============================================================================
