@@ -207,3 +207,35 @@ func.func @tranConv2dNegativeAndPositivePadding(%arg0: !torch.vtensor<[1,1,4,7],
   %4 = torch.aten.convolution %arg0, %arg1, %arg2, %0, %1, %2, %true, %3, %int1 : !torch.vtensor<[1,1,4,7],f32>, !torch.vtensor<[1,2,3,3],f32>, !torch.vtensor<[2],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,2,15,21],f32>
   return %4 : !torch.vtensor<[1,2,15,21],f32>
 }
+
+// -----
+
+// An 8-bit integer result needs the Torch dtype for the accumulator conversion;
+// the pattern must report a legalization failure instead of crashing (#4725).
+func.func @torch.aten.convolution$int8_result(%arg0: !torch.vtensor<[1,2,4,4],si8>, %arg1: !torch.vtensor<[3,2,1,1],si8>) -> !torch.vtensor<[1,3,4,4],si8> {
+  %none = torch.constant.none
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %0 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.convolution'}}
+  %2 = torch.aten.convolution %arg0, %arg1, %none, %0, %1, %0, %false, %1, %int1 : !torch.vtensor<[1,2,4,4],si8>, !torch.vtensor<[3,2,1,1],si8>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,3,4,4],si8>
+  return %2 : !torch.vtensor<[1,3,4,4],si8>
+}
+
+// -----
+
+func.func @torch.aten.convolution$uint8_result(%arg0: !torch.vtensor<[1,2,4,4],ui8>, %arg1: !torch.vtensor<[3,2,1,1],ui8>) -> !torch.vtensor<[1,3,4,4],ui8> {
+  %none = torch.constant.none
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %0 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.convolution'}}
+  %2 = torch.aten.convolution %arg0, %arg1, %none, %0, %1, %0, %false, %1, %int1 : !torch.vtensor<[1,2,4,4],ui8>, !torch.vtensor<[3,2,1,1],ui8>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,3,4,4],ui8>
+  return %2 : !torch.vtensor<[1,3,4,4],ui8>
+}

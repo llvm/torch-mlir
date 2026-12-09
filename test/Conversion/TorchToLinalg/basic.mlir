@@ -1456,3 +1456,66 @@ func.func @torch.aten.matmul$int8(%lhs: !torch.vtensor<[4,4],si8>,
   %0 = torch.aten.matmul %lhs, %rhs : !torch.vtensor<[4,4],si8>, !torch.vtensor<[4,4],si8> -> !torch.vtensor<[4,4],si8>
   return %0 : !torch.vtensor<[4,4],si8>
 }
+
+// -----
+func.func @torch.aten.matmul$uint8(%lhs: !torch.vtensor<[4,4],ui8>,
+                                   %rhs: !torch.vtensor<[4,4],ui8>) -> !torch.vtensor<[4,4],ui8> {
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.matmul'}}
+  %0 = torch.aten.matmul %lhs, %rhs : !torch.vtensor<[4,4],ui8>, !torch.vtensor<[4,4],ui8> -> !torch.vtensor<[4,4],ui8>
+  return %0 : !torch.vtensor<[4,4],ui8>
+}
+
+// -----
+func.func @torch.aten.matmul$dot_int8(%lhs: !torch.vtensor<[4],si8>,
+                                      %rhs: !torch.vtensor<[4],si8>) -> !torch.vtensor<[],si8> {
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.matmul'}}
+  %0 = torch.aten.matmul %lhs, %rhs : !torch.vtensor<[4],si8>, !torch.vtensor<[4],si8> -> !torch.vtensor<[],si8>
+  return %0 : !torch.vtensor<[],si8>
+}
+
+// -----
+func.func @torch.aten.matmul$dot_uint8(%lhs: !torch.vtensor<[4],ui8>,
+                                       %rhs: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[],ui8> {
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.matmul'}}
+  %0 = torch.aten.matmul %lhs, %rhs : !torch.vtensor<[4],ui8>, !torch.vtensor<[4],ui8> -> !torch.vtensor<[],ui8>
+  return %0 : !torch.vtensor<[],ui8>
+}
+
+// -----
+func.func @torch.aten.mm$int8(%lhs: !torch.vtensor<[4,4],si8>,
+                              %rhs: !torch.vtensor<[4,4],si8>) -> !torch.vtensor<[4,4],si8> {
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.mm'}}
+  %0 = torch.aten.mm %lhs, %rhs : !torch.vtensor<[4,4],si8>, !torch.vtensor<[4,4],si8> -> !torch.vtensor<[4,4],si8>
+  return %0 : !torch.vtensor<[4,4],si8>
+}
+
+// -----
+func.func @torch.aten.mm$uint8(%lhs: !torch.vtensor<[4,4],ui8>,
+                               %rhs: !torch.vtensor<[4,4],ui8>) -> !torch.vtensor<[4,4],ui8> {
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.mm'}}
+  %0 = torch.aten.mm %lhs, %rhs : !torch.vtensor<[4,4],ui8>, !torch.vtensor<[4,4],ui8> -> !torch.vtensor<[4,4],ui8>
+  return %0 : !torch.vtensor<[4,4],ui8>
+}
+
+// -----
+func.func @torch.aten.bmm$int8_result(%lhs: !torch.vtensor<[2,4,4],si8>,
+                                      %rhs: !torch.vtensor<[2,4,4],si8>) -> !torch.vtensor<[2,4,4],si8> {
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.bmm'}}
+  %0 = torch.aten.bmm %lhs, %rhs : !torch.vtensor<[2,4,4],si8>, !torch.vtensor<[2,4,4],si8> -> !torch.vtensor<[2,4,4],si8>
+  return %0 : !torch.vtensor<[2,4,4],si8>
+}
+
+// -----
+func.func @torch.aten.bmm$uint8_result(%lhs: !torch.vtensor<[2,4,4],ui8>,
+                                       %rhs: !torch.vtensor<[2,4,4],ui8>) -> !torch.vtensor<[2,4,4],ui8> {
+  // expected-error @+2 {{unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype}}
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.bmm'}}
+  %0 = torch.aten.bmm %lhs, %rhs : !torch.vtensor<[2,4,4],ui8>, !torch.vtensor<[2,4,4],ui8> -> !torch.vtensor<[2,4,4],ui8>
+  return %0 : !torch.vtensor<[2,4,4],ui8>
+}
