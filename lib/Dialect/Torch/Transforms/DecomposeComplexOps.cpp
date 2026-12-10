@@ -12816,12 +12816,15 @@ public:
 } // namespace
 
 /// Returns, for each input dimension, whether a tensor index selects along
-/// it. A rank-k bool mask in `indices` covers k input dimensions. Fails on an
-/// index with unknown rank or dtype, a rank-0 mask, and a mask that exceeds or
-/// mismatches the remaining input dimensions.
+/// it. A rank-k bool mask in `indices` covers k input dimensions. Fails, as
+/// PyTorch does, on no indices and on more indices than input dimensions, and
+/// on an index with unknown rank or dtype, a rank-0 mask, and a mask that
+/// exceeds or mismatches the remaining input dimensions.
 static FailureOr<SmallVector<bool>>
 getTensorIndexedDims(Operation *op, PatternRewriter &rewriter,
                      ArrayRef<Value> indices, ArrayRef<int64_t> inputSizes) {
+  if (indices.empty())
+    return rewriter.notifyMatchFailure(op, "expected at least one index");
   SmallVector<bool> indexUsed;
   for (Value index : indices) {
     auto indexType = dyn_cast<BaseTensorType>(index.getType());
@@ -12851,8 +12854,10 @@ getTensorIndexedDims(Operation *op, PatternRewriter &rewriter,
       indexUsed.push_back(true);
     }
   }
-  if (indexUsed.size() < inputSizes.size())
-    indexUsed.resize(inputSizes.size(), false);
+  if (indexUsed.size() > inputSizes.size())
+    return rewriter.notifyMatchFailure(
+        op, "expected at most one index per input dimension");
+  indexUsed.resize(inputSizes.size(), false);
   return indexUsed;
 }
 
@@ -12864,7 +12869,11 @@ static bool areTensorIndexedDimsConsecutive(ArrayRef<bool> indexUsed) {
 }
 
 /// Replaces each rank-k bool mask in `indices` by k integer index tensors
-/// that hold the coordinates of its true elements. Expects the indices to have
+/// that hold the coordinates of its true elements. As in PyTorch, these
+/// coordinates broadcast against the other tensor indices, so the number of
+/// true elements must be 1 or the broadcast size. The coordinates are
+/// broadcast here, since strict symbolic shapes promise dynamic sizes other
+/// than 1 only for the sizes of the program. Expects the indices to have
 /// passed `getTensorIndexedDims`, which callers run first so that the pattern
 /// does not fail after this has changed the IR.
 static SmallVector<Value> expandBoolMaskIndices(PatternRewriter &rewriter,
@@ -12875,9 +12884,14 @@ static SmallVector<Value> expandBoolMaskIndices(PatternRewriter &rewriter,
       SmallVector<int64_t>{kUnknownSize}, si64Type);
   Value cstOne;
   SmallVector<Value> expandedIndices;
+  // The true coordinates of each mask and the positions of its columns.
+  SmallVector<std::pair<Value, SmallVector<size_t>>> masks;
+  SmallVector<Value> otherTensorIndices;
   for (Value index : indices) {
     auto indexType = dyn_cast<BaseTensorType>(index.getType());
     if (!indexType || !indexType.getDtype().isInteger(1)) {
+      if (indexType)
+        otherTensorIndices.push_back(index);
       expandedIndices.push_back(index);
       continue;
     }
@@ -12889,11 +12903,46 @@ static SmallVector<Value> expandBoolMaskIndices(PatternRewriter &rewriter,
         index);
     if (!cstOne)
       cstOne = ConstantIntOp::create(rewriter, loc, 1);
+    SmallVector<size_t> columns;
     for (int64_t column = 0; column < maskRank; ++column) {
       Value cstColumn = ConstantIntOp::create(rewriter, loc, column);
+      columns.push_back(expandedIndices.size());
       expandedIndices.push_back(AtenSelectIntOp::create(
           rewriter, loc, columnType, nonzero, cstOne, cstColumn));
     }
+    masks.emplace_back(nonzero, std::move(columns));
+  }
+  if (masks.empty() || (masks.size() == 1 && otherTensorIndices.empty()))
+    return expandedIndices;
+
+  // The tensor indices must broadcast, which also checks the number of true
+  // elements of each mask against the broadcast size of the last dim.
+  SmallVector<Value> tensorIndices = otherTensorIndices;
+  for (auto &[nonzero, columns] : masks)
+    for (size_t column : columns)
+      tensorIndices.push_back(expandedIndices[column]);
+  SmallVector<int64_t> broadcastShape;
+  SmallVector<Value> broadcastSizes;
+  computeBroadcastShape(rewriter, loc, tensorIndices, broadcastShape,
+                        broadcastSizes);
+  auto broadcastColumnType = rewriter.getType<ValueTensorType>(
+      SmallVector<int64_t>{broadcastShape.back()}, si64Type);
+  Value cstZero = ConstantIntOp::create(rewriter, loc, 0);
+  Value none = ConstantNoneOp::create(rewriter, loc);
+  Value positions = AtenArangeOp::create(
+      rewriter, loc, broadcastColumnType, broadcastSizes.back(),
+      getDtypeIntValueForType(rewriter, loc, si64Type), none, none, none);
+  for (auto &[nonzero, columns] : masks) {
+    // A single true element repeats along the broadcast dim.
+    Value count = AtenSizeIntOp::create(rewriter, loc, nonzero, cstZero);
+    Value scale = AtenIntBoolOp::create(
+        rewriter, loc, AtenNeIntOp::create(rewriter, loc, count, cstOne));
+    Value columnPositions = AtenMulScalarOp::create(
+        rewriter, loc, broadcastColumnType, positions, scale);
+    for (size_t column : columns)
+      expandedIndices[column] = AtenIndexSelectOp::create(
+          rewriter, loc, broadcastColumnType, expandedIndices[column], cstZero,
+          columnPositions);
   }
   return expandedIndices;
 }

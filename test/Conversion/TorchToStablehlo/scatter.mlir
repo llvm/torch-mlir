@@ -31,3 +31,15 @@ func.func @forward(%arg0: !torch.vtensor<[?,?],si64>, %arg1: !torch.vtensor<[?,?
   %0 = torch.aten.scatter.src %arg0, %int0, %arg1, %arg2 : !torch.vtensor<[?,?],si64>, !torch.int, !torch.vtensor<[?,?],si64>, !torch.vtensor<[?,?],si64> -> !torch.vtensor<[?,?],si64>
   return %0 : !torch.vtensor<[?,?],si64>
 }
+
+// -----
+
+// A bool index is rejected: the decompositions of aten.index.Tensor and
+// aten.index_put expand masks into integer indices.
+func.func @torch.aten.index_put.hacked_twin$bool_index(%arg0: !torch.vtensor<[6,5],f32>, %arg1: !torch.vtensor<[6],i1>, %arg2: !torch.vtensor<[],f32>) -> !torch.vtensor<[6,5],f32> {
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[6],i1>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index_put.hacked_twin'}}
+  %1 = torch.aten.index_put.hacked_twin %arg0, %0, %arg2, %false : !torch.vtensor<[6,5],f32>, !torch.list<vtensor>, !torch.vtensor<[],f32>, !torch.bool -> !torch.vtensor<[6,5],f32>
+  return %1 : !torch.vtensor<[6,5],f32>
+}

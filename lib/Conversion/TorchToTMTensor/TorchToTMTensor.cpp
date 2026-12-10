@@ -867,6 +867,11 @@ public:
 
     SmallVector<Value> optionalIndicesList;
     getListConstructElements(op.getIndices(), optionalIndicesList);
+    // A bool or uint8 mask here would be read as integer indices.
+    if (llvm::any_of(optionalIndicesList, [](Value index) {
+          return isMaskIndexType(index.getType());
+        }))
+      return rewriter.notifyMatchFailure(op, "unimplemented: mask indices");
     int64_t optionalIndicesCount = optionalIndicesList.size();
     // The size of the list of the index tensors should not be greater than the
     // input rank.

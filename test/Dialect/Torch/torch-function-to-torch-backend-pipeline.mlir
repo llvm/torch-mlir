@@ -35,3 +35,14 @@ func.func @torch.f8type(%arg0: !torch.vtensor<[5,3],f8E4M3FNUZ>) -> !torch.vtens
   %0 = torch.aten.mish %arg0 : !torch.vtensor<[5,3],f8E4M3FNUZ> -> !torch.vtensor<[5,3],f8E4M3FNUZ>
   return %0 : !torch.vtensor<[5,3],f8E4M3FNUZ>
 }
+
+// A bool mask selects a data-dependent number of elements, so shape
+// refinement keeps that result dim dynamic.
+// CHECK-LABEL: func.func @torch.aten.index.Tensor$bool_mask(
+// CHECK-SAME:    -> !torch.vtensor<[?,5],f32>
+// CHECK:         torch.aten.index.Tensor_hacked_twin {{.*}} -> !torch.vtensor<[?,5],f32>
+func.func @torch.aten.index.Tensor$bool_mask(%arg0: !torch.vtensor<[4,5],f32>, %arg1: !torch.vtensor<[4],i1>) -> !torch.vtensor<[?,5],f32> {
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[4],i1>) -> !torch.list<optional<vtensor>>
+  %1 = torch.aten.index.Tensor %arg0, %0 : !torch.vtensor<[4,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[?,5],f32>
+  return %1 : !torch.vtensor<[?,5],f32>
+}

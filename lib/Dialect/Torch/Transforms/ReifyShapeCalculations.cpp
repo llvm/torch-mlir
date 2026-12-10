@@ -14,6 +14,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Transforms/Passes.h"
+#include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "llvm/Support/MemoryBuffer.h"
 
 using namespace mlir;
@@ -60,6 +61,24 @@ shapeFunctionArgsBuilder(OpBuilder &b, Location loc,
   return shapeFuncArgs;
 }
 
+/// Returns whether the result shape of `op` depends on the values of its
+/// operands in a way a shape function can't express: an aten.index.Tensor
+/// with a mask, which selects a data-dependent number of elements, or with an
+/// index of unknown dtype, which may be a mask. Such an op is refined after
+/// its decomposition expands the masks into integer indices.
+static bool hasDataDependentIndexShape(Operation *op) {
+  auto indexOp = dyn_cast<AtenIndexTensorOp>(op);
+  if (!indexOp)
+    return false;
+  SmallVector<Value> indices;
+  if (!getListConstructElements(indexOp.getIndices(), indices))
+    return true;
+  return llvm::any_of(indices, [](Value index) {
+    auto indexType = dyn_cast<BaseTensorType>(index.getType());
+    return indexType && (!indexType.hasDtype() || isMaskIndexType(indexType));
+  });
+}
+
 namespace {
 struct ReifyShapeCalculationsPass
     : public impl::ReifyShapeCalculationsBase<ReifyShapeCalculationsPass> {
@@ -85,6 +104,8 @@ struct ReifyShapeCalculationsPass
     // in a `torch.shape.calculate` op.
     SmallVector<std::string> functionsNeeded;
     WalkResult walkResult = module.walk([&](Operation *op) -> WalkResult {
+      if (hasDataDependentIndexShape(op))
+        return WalkResult::advance();
       return wrapWithCalculateOpIfLibraryFunctionAvailable(
           op, *library, LibraryFunctionKind::ShapeFunction, functionsNeeded,
           shapeFunctionArgsBuilder);

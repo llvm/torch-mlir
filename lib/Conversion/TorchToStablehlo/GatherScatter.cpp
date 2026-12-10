@@ -900,6 +900,11 @@ LogicalResult ConvertAtenOp<AtenIndexTensorHackedTwinOp>::matchAndRewrite(
   if (!getListConstructElements(indexList, indicesTorchType))
     return op.emitError(
         "unimplemented: the tensor list is not from list construct");
+  // A bool or uint8 mask here would be read as integer indices.
+  if (llvm::any_of(indicesTorchType, [](Value index) {
+        return isMaskIndexType(index.getType());
+      }))
+    return rewriter.notifyMatchFailure(op, "unimplemented: mask indices");
 
   auto indexTensors = getTypeConvertedValues(rewriter, loc, getTypeConverter(),
                                              indicesTorchType);
@@ -978,6 +983,11 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewrite(
   if (!getListConstructElements(indexList, indicesTorchType))
     return op.emitError(
         "unimplemented: the tensor list is not from list construct");
+  // A bool or uint8 mask here would be read as integer indices.
+  if (llvm::any_of(indicesTorchType, [](Value index) {
+        return isMaskIndexType(index.getType());
+      }))
+    return rewriter.notifyMatchFailure(op, "unimplemented: mask indices");
   int64_t indexCnt = indicesTorchType.size();
 
   auto indexTensors = getTypeConvertedValues(rewriter, loc, getTypeConverter(),

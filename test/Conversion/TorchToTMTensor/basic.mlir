@@ -321,3 +321,15 @@ func.func @scatter_reduce_mean_ui8(%arg0: !torch.vtensor<[10],ui8>, %arg1: !torc
   %0 = torch.aten.scatter_reduce.two %arg0, %int0, %arg1, %arg2, %str, %true : !torch.vtensor<[10],ui8>, !torch.int, !torch.vtensor<[4],si64>, !torch.vtensor<[4],ui8>, !torch.str, !torch.bool -> !torch.vtensor<[10],ui8>
   return %0 : !torch.vtensor<[10],ui8>
 }
+
+// -----
+
+// A uint8 index is a mask, which the decomposition of aten.index_put does not
+// expand, so it is rejected instead of read as integer indices.
+func.func @index_put_uint8_index(%arg0: !torch.vtensor<[5,4],f32>, %arg1: !torch.vtensor<[5],ui8>, %arg2: !torch.vtensor<[],f32>) -> !torch.vtensor<[5,4],f32> {
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[5],ui8>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index_put.hacked_twin'}}
+  %1 = torch.aten.index_put.hacked_twin %arg0, %0, %arg2, %false : !torch.vtensor<[5,4],f32>, !torch.list<vtensor>, !torch.vtensor<[],f32>, !torch.bool -> !torch.vtensor<[5,4],f32>
+  return %1 : !torch.vtensor<[5,4],f32>
+}

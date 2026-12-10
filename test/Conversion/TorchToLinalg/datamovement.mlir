@@ -248,9 +248,9 @@ func.func @torch.aten.index.Tensor_hacked_twin$static_indices_dynamic_result(%ar
 // CHECK-LABEL:   func.func @torch.aten.index.Tensor_hacked_twin$static_result_dynamic_indices(
 // CHECK-DAG:       %[[C3:.*]] = arith.constant 3 : index
 // CHECK:           %[[DIM0:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?xi64>
-// CHECK:           %[[DIM1:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?xi64>
 // CHECK:           %[[EQ0:.*]] = arith.cmpi eq, %[[DIM0]], %[[C3]] : index
 // CHECK:           cf.assert %[[EQ0]], "mismatched size for broadcast"
+// CHECK:           %[[DIM1:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?xi64>
 // CHECK:           %[[EQ1:.*]] = arith.cmpi eq, %[[DIM1]], %[[C3]] : index
 // CHECK:           cf.assert %[[EQ1]], "mismatched size for broadcast"
 // CHECK:           tensor.empty() : tensor<3xf32>
@@ -299,4 +299,37 @@ func.func @torch.aten.index.Tensor_hacked_twin$si32_index(%arg0: !torch.vtensor<
   %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[3],si32>) -> !torch.list<vtensor>
   %1 = torch.aten.index.Tensor_hacked_twin %arg0, %0 : !torch.vtensor<[6,5],f32>, !torch.list<vtensor> -> !torch.vtensor<[3,5],f32>
   return %1 : !torch.vtensor<[3,5],f32>
+}
+
+// -----
+
+// Static index sizes 3 and 4 do not broadcast, which PyTorch rejects.
+func.func @torch.aten.index.Tensor_hacked_twin$no_convert$mismatched_index_sizes(%arg0: !torch.vtensor<[6,5],f32>, %arg1: !torch.vtensor<[3],si64>, %arg2: !torch.vtensor<[4],si64>) -> !torch.vtensor<[?],f32> {
+  %0 = torch.prim.ListConstruct %arg1, %arg2 : (!torch.vtensor<[3],si64>, !torch.vtensor<[4],si64>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index.Tensor_hacked_twin'}}
+  %1 = torch.aten.index.Tensor_hacked_twin %arg0, %0 : !torch.vtensor<[6,5],f32>, !torch.list<vtensor> -> !torch.vtensor<[?],f32>
+  return %1 : !torch.vtensor<[?],f32>
+}
+
+// -----
+
+// More indices than input dims, which PyTorch rejects.
+func.func @torch.aten.index.Tensor_hacked_twin$no_convert$too_many_indices(%arg0: !torch.vtensor<[6,5],f32>, %arg1: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3],f32> {
+  %0 = torch.prim.ListConstruct %arg1, %arg1, %arg1 : (!torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index.Tensor_hacked_twin'}}
+  %1 = torch.aten.index.Tensor_hacked_twin %arg0, %0 : !torch.vtensor<[6,5],f32>, !torch.list<vtensor> -> !torch.vtensor<[3],f32>
+  return %1 : !torch.vtensor<[3],f32>
+}
+
+// -----
+
+// A size of 1 broadcasts to 0, so an empty index next to a one-element index
+// selects no element.
+// CHECK-LABEL:   func.func @torch.aten.index.Tensor_hacked_twin$empty_index(
+// CHECK:           %[[EMPTY:.*]] = tensor.empty() : tensor<0xf32>
+// CHECK:           linalg.generic {{.*}} ins(%{{.*}}, %{{.*}} : tensor<0xi64>, tensor<1xi64>) outs(%[[EMPTY]] : tensor<0xf32>)
+func.func @torch.aten.index.Tensor_hacked_twin$empty_index(%arg0: !torch.vtensor<[6,5],f32>, %arg1: !torch.vtensor<[0],si64>, %arg2: !torch.vtensor<[1],si64>) -> !torch.vtensor<[?],f32> {
+  %0 = torch.prim.ListConstruct %arg1, %arg2 : (!torch.vtensor<[0],si64>, !torch.vtensor<[1],si64>) -> !torch.list<vtensor>
+  %1 = torch.aten.index.Tensor_hacked_twin %arg0, %0 : !torch.vtensor<[6,5],f32>, !torch.list<vtensor> -> !torch.vtensor<[?],f32>
+  return %1 : !torch.vtensor<[?],f32>
 }
