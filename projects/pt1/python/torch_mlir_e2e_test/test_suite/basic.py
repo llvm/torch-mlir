@@ -647,6 +647,28 @@ def ConstantPadNdNegativeModule_positiveAmount(module, tu: TestUtils):
     module.forward(tu.rand(4, 5))
 
 
+class ConstantPadNdEmptyDimModule(torch.nn.Module):
+    # An empty dim padded by a runtime amount, as an empty KV cache grown by the
+    # sequence length.
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.constant_pad_nd(x[:, :0], (0, x.shape[-1]), 0.5)
+
+
+@register_test_case(module_factory=lambda: ConstantPadNdEmptyDimModule())
+def ConstantPadNdEmptyDimModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(3, 5))
+
+
 # ==============================================================================
 class ReflectionPad1dModule3dInput(torch.nn.Module):
     def __init__(self):
