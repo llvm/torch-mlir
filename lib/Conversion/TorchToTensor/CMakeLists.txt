@@ -8,6 +8,7 @@ add_mlir_conversion_library(TorchMLIRTorchToTensor
   TorchMLIRConversionPassIncGen
 
   LINK_LIBS PUBLIC
+  MLIRControlFlowDialect
   MLIRIR
   MLIRPass
   MLIRRewrite
