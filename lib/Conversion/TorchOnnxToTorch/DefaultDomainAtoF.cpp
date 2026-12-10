@@ -2181,15 +2181,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         auto loc = binder.getLoc();
 
-        // An absent or None zero point stays null and dequantizes with zero
-        // point 0. A present zero point that is not a tensor with sizes fails
-        // the match instead of counting as 0.
-        auto isOmitted = [&](int64_t index) {
-          return index >= binder.getNumOperands() ||
-                 isa<Torch::NoneType>(binder.op->getOperand(index).getType());
-        };
-        if ((!isOmitted(2) && binder.tensorOperandAtIndex(inputZp, 2)) ||
-            (!isOmitted(3) && binder.tensorOperandAtIndex(weightZp, 3)))
+        if (binder.tensorOrNoneOperandAtIndex(inputZp, 2) ||
+            binder.tensorOrNoneOperandAtIndex(weightZp, 3))
           return rewriter.notifyMatchFailure(
               binder.op, "expected tensor or None zero points");
 

@@ -731,8 +731,12 @@ func.func @test_matmulinteger(%arg0: !torch.vtensor<[4,3],ui8>, %arg1: !torch.vt
 // CHECK-LABEL: @test_matmulinteger_batched
 func.func @test_matmulinteger_batched(%arg0: !torch.vtensor<[7,4,3],ui8>, %arg1: !torch.vtensor<[3,2],ui8>, %arg2: !torch.vtensor<[1],ui8>, %arg3: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[7,4,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.MatMulInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[7,4,3],ui8>, !torch.vtensor<[3,2],ui8>, !torch.vtensor<[1],ui8>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[7,4,2],si32>
-  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, {{.*}} -> !torch.vtensor<[7,4,3],f64>
-  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, {{.*}} -> !torch.vtensor<[3,2],f64>
+  // CHECK: %[[A_ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[A_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[1],ui8> -> !torch.int
+  // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[A_ONE]], %[[A_ZP]], {{.*}} -> !torch.vtensor<[7,4,3],f64>
+  // CHECK: %[[B_ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[B_ZP:.+]] = torch.aten.item %arg3 : !torch.vtensor<[1],ui8> -> !torch.int
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[B_ONE]], %[[B_ZP]], {{.*}} -> !torch.vtensor<[3,2],f64>
   // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[7,4,3],f64>, !torch.vtensor<[3,2],f64> -> !torch.vtensor<[7,4,2],f64>
   // CHECK: %[[RESULT:.+]] = torch.aten.to.dtype %[[MM]], {{.*}} -> !torch.vtensor<[7,4,2],si32>
   // CHECK: return %[[RESULT]] : !torch.vtensor<[7,4,2],si32>
@@ -826,7 +830,10 @@ func.func @test_matmulinteger_rhs_zero_point_only(%arg0: !torch.vtensor<[4,3],ui
   // CHECK: %[[ONE:.+]] = torch.constant.float 1.000000e+00
   // CHECK-NEXT: %[[A_ZP:.+]] = torch.constant.int 0{{$}}
   // CHECK: %[[LHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[ONE]], %[[A_ZP]], {{.*}} -> !torch.vtensor<[4,3],f64>
-  // CHECK: torch.aten.matmul %[[LHS]], %{{.+}} : !torch.vtensor<[4,3],f64>, !torch.vtensor<[3,2],f64> -> !torch.vtensor<[4,2],f64>
+  // CHECK: %[[B_ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[B_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK: %[[RHS:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[B_ONE]], %[[B_ZP]], {{.*}} -> !torch.vtensor<[3,2],f64>
+  // CHECK: torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[4,3],f64>, !torch.vtensor<[3,2],f64> -> !torch.vtensor<[4,2],f64>
   return %0 : !torch.vtensor<[4,2],si32>
 }
 
