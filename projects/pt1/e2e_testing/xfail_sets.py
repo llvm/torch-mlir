@@ -74,10 +74,6 @@ LINALG_CRASHING_SET = {
     "Conv_Transpose2dModule_basic",
     "ConvolutionModule2DTransposeStridedStatic_basic",
     "ConvolutionModule2DTransposeStrided_basic",
-    "GridSamplerBasic1_basic",
-    "GridSamplerBasic2_basic",
-    "GridSamplerBasic3_basic",
-    "GridSamplerBasic4_basic",
     # Crashes due to copy to a smaller destination buffer than the source buffer.
     "SliceCopyStartGreaterThanDimSize_Module_basic",
     # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
@@ -523,6 +519,10 @@ FX_IMPORTER_XFAIL_SET = {
     "ElementwiseClampMinModule_bfloat16",
     "ElementwiseClampModule_bfloat16",
     "ElementwiseReluModule_bfloat16",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie.
+    "GridSamplerNearestNearTie_basic",
 }
 
 FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
@@ -972,6 +972,10 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "ElementwiseReluModule_bfloat16",
     # Runtime error: failed to legalize operation 'torch.constant.int'
     "TorchPrimLoopWhileLikeHOPModule_basic",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie.
+    "GridSamplerNearestNearTie_basic",
 }
 
 FX_IMPORTER_STABLEHLO_CRASHING_SET = {
@@ -3479,10 +3483,6 @@ ONNX_CRASHING_SET -= {
     "Conv_Transpose1dModule_basic",
     "Conv_Transpose1dStaticModule_basic",
     "Conv_Transpose2dModule_basic",
-    "GridSamplerBasic1_basic",
-    "GridSamplerBasic2_basic",
-    "GridSamplerBasic3_basic",
-    "GridSamplerBasic4_basic",
 }
 
 FX_IMPORTER_TOSA_XFAIL_SET = {
@@ -3946,6 +3946,10 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "SortTensorUInt8_basic",
     "ThresholdBackwardUInt8Module_basic",
     "ThresholdUInt8Module_basic",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie.
+    "GridSamplerNearestNearTie_basic",
 }
 
 ONNX_TOSA_CRASHING_SET = {

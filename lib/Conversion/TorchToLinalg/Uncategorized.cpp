@@ -4323,6 +4323,14 @@ public:
         arith::DivFOp::create(rewriter, loc, innerDim0d, twoFloat);
     Value innerDim1e =
         arith::DivFOp::create(rewriter, loc, innerDim1d, twoFloat);
+    Value innerDim0f =
+        arith::IndexCastOp::create(rewriter, loc, int64type, innerDim0a);
+    Value innerDim1f =
+        arith::IndexCastOp::create(rewriter, loc, int64type, innerDim1a);
+    Value innerDim0g =
+        arith::SIToFPOp::create(rewriter, loc, floatType, innerDim0f);
+    Value innerDim1g =
+        arith::SIToFPOp::create(rewriter, loc, floatType, innerDim1f);
     Value grid = adaptor.getGrid();
     auto gridType = cast<RankedTensorType>(grid.getType());
     auto gridRank = gridType.getRank();
@@ -4356,20 +4364,23 @@ public:
       return res;
     };
 
+    // Nearest mode rounds the source coordinate half to even, as PyTorch
+    // does, and takes `x` when the rounded coordinate equals `lower`.
     auto lambdaNearest = [&](OpBuilder &b, Location loc, Value x, Value y,
-                             Value d) -> Value {
-      Value halfConst = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getFloatAttr(floatType, 0.5));
+                             Value coord, Value lower) -> Value {
+      Value rounded = math::RoundEvenOp::create(b, loc, coord);
       Value checkClosest = arith::CmpFOp::create(
-          b, loc, arith::CmpFPredicate::OLT, d, halfConst);
+          b, loc, arith::CmpFPredicate::OEQ, rounded, lower);
       Value res = arith::SelectOp::create(b, loc, checkClosest, x, y);
       return res;
     };
 
     auto lambdaInterpolate = [&](OpBuilder &b, Location loc, Value iMode,
-                                 Value x, Value y, Value d) -> Value {
+                                 Value x, Value y, Value coord,
+                                 Value lower) -> Value {
+      Value d = arith::SubFOp::create(b, loc, coord, lower);
       Value linear = lambdaLinear(b, loc, x, y, d);
-      Value nearest = lambdaNearest(b, loc, x, y, d);
+      Value nearest = lambdaNearest(b, loc, x, y, coord, lower);
       Value zeroInt =
           arith::ConstantOp::create(b, loc, b.getIntegerAttr(int64type, 0));
       Value checkMode = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
@@ -4399,94 +4410,82 @@ public:
         [&](OpBuilder &b, Location loc, ValueRange args) {
           Value gr0 = args[1];
           Value gr1 = args[0];
-          Value gr0Half = arith::DivFOp::create(b, loc, gr0, twoFloat);
-          Value gr1Half = arith::DivFOp::create(b, loc, gr1, twoFloat);
-          Value gr0HalfSelect =
-              arith::SelectOp::create(b, loc, alignCorners, zeroFloat, gr0Half);
-          Value gr1HalfSelect =
-              arith::SelectOp::create(b, loc, alignCorners, zeroFloat, gr1Half);
+          // Unnormalize the grid to the coordinate PyTorch computes, so that
+          // nearest mode rounds the same value near a tie. Without
+          // align_corners this follows PyTorch's operation order,
+          // ((g + 1) * size - 1) / 2. With align_corners,
+          // (g + 1) * ((size - 1) / 2) equals PyTorch's
+          // ((g + 1) / 2) * (size - 1) because halving is exact.
           Value gplus0 = arith::AddFOp::create(b, loc, gr0, oneFloat);
           Value gplus1 = arith::AddFOp::create(b, loc, gr1, oneFloat);
-          Value gPlusMul0 = arith::MulFOp::create(b, loc, gplus0, innerDim0e);
-          Value gPlusMul1 = arith::MulFOp::create(b, loc, gplus1, innerDim1e);
-          Value result0 =
-              arith::AddFOp::create(b, loc, gPlusMul0, gr0HalfSelect);
-          Value result1 =
-              arith::AddFOp::create(b, loc, gPlusMul1, gr1HalfSelect);
-          Value checkLowerBound0 = arith::CmpFOp::create(
-              b, loc, arith::CmpFPredicate::OLT, result0, zeroFloat);
-          Value checkLowerBound1 = arith::CmpFOp::create(
-              b, loc, arith::CmpFPredicate::OLT, result1, zeroFloat);
-          Value lowerOrig0 =
-              arith::FPToSIOp::create(b, loc, int64type, result0);
-          Value lowerOrig1 =
-              arith::FPToSIOp::create(b, loc, int64type, result1);
+          Value aligned0 = arith::MulFOp::create(b, loc, gplus0, innerDim0e);
+          Value aligned1 = arith::MulFOp::create(b, loc, gplus1, innerDim1e);
+          Value gPlusMul0 = arith::MulFOp::create(b, loc, gplus0, innerDim0g);
+          Value gPlusMul1 = arith::MulFOp::create(b, loc, gplus1, innerDim1g);
+          Value gPlusMulSub0 =
+              arith::SubFOp::create(b, loc, gPlusMul0, oneFloat);
+          Value gPlusMulSub1 =
+              arith::SubFOp::create(b, loc, gPlusMul1, oneFloat);
+          Value unaligned0 =
+              arith::DivFOp::create(b, loc, gPlusMulSub0, twoFloat);
+          Value unaligned1 =
+              arith::DivFOp::create(b, loc, gPlusMulSub1, twoFloat);
+          Value result0 = arith::SelectOp::create(b, loc, alignCorners,
+                                                  aligned0, unaligned0);
+          Value result1 = arith::SelectOp::create(b, loc, alignCorners,
+                                                  aligned1, unaligned1);
+          // Neighbours outside the input read as zero padding, as in PyTorch.
+          // The extracts use indices clamped into the input, and each result
+          // is zeroed unless both of its unclamped indices are in bounds.
+          Value lowerF0 = math::FloorOp::create(b, loc, result0);
+          Value lowerF1 = math::FloorOp::create(b, loc, result1);
+          Value lower0 = arith::FPToSIOp::create(b, loc, int64type, lowerF0);
+          Value lower1 = arith::FPToSIOp::create(b, loc, int64type, lowerF1);
           Value zeroInt =
               arith::ConstantOp::create(b, loc, b.getIntegerAttr(int64type, 0));
           Value oneInt =
               arith::ConstantOp::create(b, loc, b.getIntegerAttr(int64type, 1));
-          Value lowerSub0 = arith::SubIOp::create(b, loc, lowerOrig0, oneInt);
-          Value lowerSub1 = arith::SubIOp::create(b, loc, lowerOrig1, oneInt);
-          Value lower0 = arith::SelectOp::create(b, loc, checkLowerBound0,
-                                                 lowerSub0, lowerOrig0);
-          Value lower1 = arith::SelectOp::create(b, loc, checkLowerBound1,
-                                                 lowerSub1, lowerOrig1);
-          Value lowerValid0 = arith::SelectOp::create(b, loc, checkLowerBound0,
-                                                      zeroInt, lower0);
-          Value lowerValid1 = arith::SelectOp::create(b, loc, checkLowerBound1,
-                                                      zeroInt, lower1);
-          Value upper0 =
-              arith::AddIOp::create(b, loc, int64type, lower0, oneInt);
-          Value upper1 =
-              arith::AddIOp::create(b, loc, int64type, lower1, oneInt);
-          Value notValidUpper0 = arith::CmpIOp::create(
-              rewriter, loc, arith::CmpIPredicate::sgt, upper0, innerDim0c);
-          Value notValidUpper1 = arith::CmpIOp::create(
-              rewriter, loc, arith::CmpIPredicate::sgt, upper1, innerDim1c);
-          Value upperValid0 =
-              arith::SelectOp::create(b, loc, notValidUpper0, lower0, upper0);
-          Value upperValid1 =
-              arith::SelectOp::create(b, loc, notValidUpper1, lower1, upper1);
-          Value lw0 =
-              arith::IndexCastOp::create(b, loc, b.getIndexType(), lowerValid0);
-          Value lw1 =
-              arith::IndexCastOp::create(b, loc, b.getIndexType(), lowerValid1);
-          Value up0 =
-              arith::IndexCastOp::create(b, loc, b.getIndexType(), upperValid0);
-          Value up1 =
-              arith::IndexCastOp::create(b, loc, b.getIndexType(), upperValid1);
+          Value upper0 = arith::AddIOp::create(b, loc, lower0, oneInt);
+          Value upper1 = arith::AddIOp::create(b, loc, lower1, oneInt);
+          auto inBounds = [&](Value idx, Value maxIdx) -> Value {
+            Value geZero = arith::CmpIOp::create(
+                b, loc, arith::CmpIPredicate::sge, idx, zeroInt);
+            Value leMax = arith::CmpIOp::create(
+                b, loc, arith::CmpIPredicate::sle, idx, maxIdx);
+            return arith::AndIOp::create(b, loc, geZero, leMax);
+          };
+          auto clampToIndex = [&](Value idx, Value maxIdx) -> Value {
+            Value clamped = arith::MaxSIOp::create(b, loc, idx, zeroInt);
+            clamped = arith::MinSIOp::create(b, loc, clamped, maxIdx);
+            return castIntToIndex(b, loc, clamped);
+          };
+          Value lowerIn0 = inBounds(lower0, innerDim0c);
+          Value lowerIn1 = inBounds(lower1, innerDim1c);
+          Value upperIn0 = inBounds(upper0, innerDim0c);
+          Value upperIn1 = inBounds(upper1, innerDim1c);
+          Value lw0 = clampToIndex(lower0, innerDim0c);
+          Value lw1 = clampToIndex(lower1, innerDim1c);
+          Value up0 = clampToIndex(upper0, innerDim0c);
+          Value up1 = clampToIndex(upper1, innerDim1c);
           Value N = linalg::IndexOp::create(b, loc, 0);
           Value C = linalg::IndexOp::create(b, loc, 1);
-          Value result00 = lambdaExtract(b, loc, input, N, C, lw0, lw1);
-          Value result00a = arith::SelectOp::create(b, loc, checkLowerBound0,
-                                                    zeroFloat, result00);
-          Value result00b = arith::SelectOp::create(b, loc, checkLowerBound1,
-                                                    zeroFloat, result00a);
-          Value result01 = lambdaExtract(b, loc, input, N, C, lw0, up1);
-          Value result01a = arith::SelectOp::create(b, loc, notValidUpper1,
-                                                    zeroFloat, result01);
-          Value result01b = arith::SelectOp::create(b, loc, checkLowerBound0,
-                                                    zeroFloat, result01a);
-          Value result10 = lambdaExtract(b, loc, input, N, C, up0, lw1);
-          Value result10a = arith::SelectOp::create(b, loc, notValidUpper0,
-                                                    zeroFloat, result10);
-          Value result10b = arith::SelectOp::create(b, loc, checkLowerBound1,
-                                                    zeroFloat, result10a);
-          Value result11 = lambdaExtract(b, loc, input, N, C, up0, up1);
-          Value result11a = arith::SelectOp::create(b, loc, notValidUpper0,
-                                                    zeroFloat, result11);
-          Value result11b = arith::SelectOp::create(b, loc, notValidUpper1,
-                                                    zeroFloat, result11a);
-          Value lw0a = arith::SIToFPOp::create(b, loc, floatType, lower0);
-          Value lw1a = arith::SIToFPOp::create(b, loc, floatType, lower1);
-          Value d1 = arith::SubFOp::create(b, loc, result0, lw0a);
-          Value d0 = arith::SubFOp::create(b, loc, result1, lw1a);
-          Value resultScaled0 =
-              lambdaInterpolate(b, loc, interMode, result00b, result01b, d0);
-          Value resultScaled1 =
-              lambdaInterpolate(b, loc, interMode, result10b, result11b, d0);
-          Value resultScaled = lambdaInterpolate(
-              b, loc, interMode, resultScaled0, resultScaled1, d1);
+          auto extractOrZero = [&](Value idx0, Value idx1, Value valid0,
+                                   Value valid1) -> Value {
+            Value valid = arith::AndIOp::create(b, loc, valid0, valid1);
+            Value val = lambdaExtract(b, loc, input, N, C, idx0, idx1);
+            return arith::SelectOp::create(b, loc, valid, val, zeroFloat);
+          };
+          Value result00 = extractOrZero(lw0, lw1, lowerIn0, lowerIn1);
+          Value result01 = extractOrZero(lw0, up1, lowerIn0, upperIn1);
+          Value result10 = extractOrZero(up0, lw1, upperIn0, lowerIn1);
+          Value result11 = extractOrZero(up0, up1, upperIn0, upperIn1);
+          Value resultScaled0 = lambdaInterpolate(b, loc, interMode, result00,
+                                                  result01, result1, lowerF1);
+          Value resultScaled1 = lambdaInterpolate(b, loc, interMode, result10,
+                                                  result11, result1, lowerF1);
+          Value resultScaled =
+              lambdaInterpolate(b, loc, interMode, resultScaled0, resultScaled1,
+                                result0, lowerF0);
           linalg::YieldOp::create(b, loc, resultScaled);
         });
     rewriter.replaceOp(op, sGrid.getResults());
