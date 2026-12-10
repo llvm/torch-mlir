@@ -212,6 +212,15 @@ func.func @torchAtenEmbeddingBagPaddingIdxI32Indices(%weight: !torch.vtensor<[10
 // CHECK:           arith.select %{{.*}}, %{{.*}}, %[[NEXT_OFFSET_I64]] : i64
 // CHECK:           arith.cmpi slt, %[[OFFSET_I64]], %{{.*}} : i64
 // CHECK:           arith.cmpi eq, %[[OFFSET_I64]], %{{.*}} : i64
+// CHECK:         linalg.generic {{.*}} iterator_types = ["parallel", "reduction"]
+// CHECK-SAME:      ins(%{{.*}} : tensor<3xi32>) outs(%{{.*}} : tensor<7xi32>)
+// CHECK:         ^bb0(%[[BAG_OFFSET:.*]]: i32, %[[BAG:.*]]: i32):
+// CHECK:           %[[INDEX:.*]] = arith.index_cast %{{.*}} : index to i64
+// CHECK:           %[[BAG_OFFSET_I64:.*]] = arith.extsi %[[BAG_OFFSET]] : i32 to i64
+// CHECK:           %[[STARTED:.*]] = arith.cmpi sle, %[[BAG_OFFSET_I64]], %[[INDEX]] : i64
+// CHECK:           %[[STEP:.*]] = arith.extui %[[STARTED]] : i1 to i32
+// CHECK:           arith.addi %[[BAG]], %[[STEP]] : i32
+// CHECK:         torch_c.from_builtin_tensor %{{.*}} : tensor<7xi32> -> !torch.vtensor<[7],si32>
 func.func @torchAtenEmbeddingBagI32IndicesAndOffsets(%weight: !torch.vtensor<[10,4],f32>,
                                                      %indices: !torch.vtensor<[7],si32>,
                                                      %offsets: !torch.vtensor<[3],si32>) -> (!torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si32>) {

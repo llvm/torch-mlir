@@ -191,8 +191,6 @@ namespace {
 //                indices[j] != padding_idx):
 //                 output_tensor[i][k] = output_tensor[i][k] +
 //                 weight[indices[j]][k] * per_sample_weights[j]
-//             else:
-//                 break
 //
 // Indexing maps for linalg::Generic ops
 //
@@ -438,13 +436,14 @@ public:
 
     // offset2bag maps each index to its bag: the number of offsets at or
     // before the index, minus one. On its sum fast path (f32 or f16 weights,
-    // no padding_idx) PyTorch returns it empty instead.
+    // no padding_idx) PyTorch's meta function returns it empty instead; eager
+    // also returns it empty for bf16 weights.
     auto resultType1 = cast<RankedTensorType>(
         typeConverter->convertType(op->getResult(1).getType()));
     bool hasOffset2Bag;
     if (resultType1.isDynamicDim(0)) {
       // The result type does not say which form is expected, so apply the
-      // same rule as PyTorch.
+      // same rule as PyTorch's meta function.
       bool onSumFastPath =
           !hasPaddingIdx && isa<Float32Type, Float16Type>(weightElemTy);
       hasOffset2Bag = !onSumFastPath;
