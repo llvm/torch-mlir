@@ -1338,39 +1338,75 @@ func.func @native_layer_norm(%input: !torch.vtensor<[1,56,56,96],f32>, %normaliz
 // -----
 
 
+// Low-precision inputs are computed in f32 and rounded once, at the end.
 // CHECK-LABEL:  func.func @native_layer_norm_mixed_dtypes(
 // CHECK-SAME:          %[[ARG0:.*]]: !torch.vtensor<[1,56,56,96],bf16>, %[[ARG1:.*]]: !torch.list<int>, %[[ARG2:.*]]: !torch.vtensor<[96],bf16>, %[[ARG3:.*]]: !torch.vtensor<[96],bf16>, %[[ARG4:.*]]: !torch.float) -> (!torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,1],f32>, !torch.vtensor<[1,56,56,1],f32>) {
-// CHECK-DAG:      %[[INT96:.*]] = torch.constant.int 96
-// CHECK-DAG:      %[[INT56:.*]] = torch.constant.int 56
+// CHECK-DAG:      %[[INT6:.*]] = torch.constant.int 6
 // CHECK-DAG:      %[[INT15:.*]] = torch.constant.int 15
-// CHECK-DAG:      %[[FALSE:.*]] = torch.constant.bool false
-// CHECK-DAG:      %[[NONE:.*]] = torch.constant.none
-// CHECK-DAG:      %[[TRUE:.*]] = torch.constant.bool true
-// CHECK-DAG:      %[[INT1:.*]] = torch.constant.int 1
-// CHECK:          %[[VAR0:.*]] = torch.prim.ListConstruct  : () -> !torch.list<int>
-// CHECK:          %[[VAR1:.*]] = torch.aten.sum.dim_IntList %[[ARG0]], %[[VAR0]], %[[TRUE]], %[[NONE]] : !torch.vtensor<[1,56,56,96],bf16>, !torch.list<int>, !torch.bool, !torch.none -> !torch.vtensor<[1,56,56,1],f32>
-// CHECK:          %[[VAR2:.*]] = torch.aten.numel %[[ARG0]] : !torch.vtensor<[1,56,56,96],bf16> -> !torch.int
-// CHECK:          %[[VAR3:.*]] = torch.aten.div.Scalar %[[VAR1]], %[[VAR2]] : !torch.vtensor<[1,56,56,1],f32>, !torch.int -> !torch.vtensor<[1,56,56,1],f32>
-// CHECK:          %[[VAR4:.*]] = torch.aten.to.dtype %[[VAR3]], %[[INT15]], %[[FALSE]], %[[FALSE]], %[[NONE]] : !torch.vtensor<[1,56,56,1],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,56,56,1],bf16>
-// CHECK:          %[[VAR5:.*]] = torch.prim.ListConstruct %int1, %int56, %int56, %int96 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
-// CHECK:          %[[VAR6:.*]] = torch.aten.broadcast_to %[[VAR4]], %[[VAR5]] : !torch.vtensor<[1,56,56,1],bf16>, !torch.list<int> -> !torch.vtensor<[1,56,56,96],bf16>
-// CHECK:          %[[VAR7:.*]] = torch.aten.sub.Tensor %[[ARG0]], %[[VAR6]], %int1 : !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,96],bf16>, !torch.int -> !torch.vtensor<[1,56,56,96],bf16>
-// CHECK:          %[[VAR8:.*]] = torch.aten.mul.Tensor %[[VAR7]], %[[VAR7]] : !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,96],bf16> -> !torch.vtensor<[1,56,56,96],bf16>
-// CHECK:          %[[VAR9:.*]] = torch.aten.sum.dim_IntList %[[VAR8]], %0, %true, %none : !torch.vtensor<[1,56,56,96],bf16>, !torch.list<int>, !torch.bool, !torch.none -> !torch.vtensor<[1,56,56,1],f32>
-// CHECK:          %[[VAR10:.*]] = torch.aten.numel %8 : !torch.vtensor<[1,56,56,96],bf16> -> !torch.int
-// CHECK:          %[[VAR11:.*]] = torch.aten.div.Scalar %[[VAR9]], %[[VAR10]] : !torch.vtensor<[1,56,56,1],f32>, !torch.int -> !torch.vtensor<[1,56,56,1],f32>
-// CHECK:          %[[VAR12:.*]] = torch.aten.add.Scalar %[[VAR11]], %[[ARG4]], %int1 : !torch.vtensor<[1,56,56,1],f32>, !torch.float, !torch.int -> !torch.vtensor<[1,56,56,1],f32>
-// CHECK:          %[[VAR13:.*]] = torch.aten.rsqrt %[[VAR12]] : !torch.vtensor<[1,56,56,1],f32> -> !torch.vtensor<[1,56,56,1],f32>
-// CHECK:          %[[VAR14:.*]] = torch.aten.to.dtype %[[VAR13]], %[[INT15]], %[[FALSE]], %[[FALSE]], %[[NONE]] : !torch.vtensor<[1,56,56,1],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,56,56,1],bf16>
-// CHECK:          %[[VAR15:.*]] = torch.prim.ListConstruct %int1, %int56, %int56, %int96 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
-// CHECK:          %[[VAR16:.*]] = torch.aten.broadcast_to %[[VAR14]], %[[VAR15]] : !torch.vtensor<[1,56,56,1],bf16>, !torch.list<int> -> !torch.vtensor<[1,56,56,96],bf16>
-// CHECK:          %[[VAR17:.*]] = torch.aten.mul.Tensor %[[VAR7]], %[[VAR16]] : !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,96],bf16> -> !torch.vtensor<[1,56,56,96],bf16>
-// CHECK:          %[[VAR18:.*]] = torch.aten.mul.Tensor %[[VAR17]], %[[ARG2]] : !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[96],bf16> -> !torch.vtensor<[1,56,56,96],bf16>
-// CHECK:          %[[VAR19:.*]] = torch.aten.add.Tensor %[[VAR18]], %[[ARG3]], %int1 : !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[96],bf16>, !torch.int -> !torch.vtensor<[1,56,56,96],bf16>
-// CHECK:          return %[[VAR19]], %[[VAR3]], %[[VAR13]] : !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,1],f32>, !torch.vtensor<[1,56,56,1],f32>
+// CHECK:          %[[X:.*]] = torch.aten.to.dtype %[[ARG0]], %[[INT6]], {{.*}} : !torch.vtensor<[1,56,56,96],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,56,56,96],f32>
+// CHECK:          %[[SUM:.*]] = torch.aten.sum.dim_IntList %[[X]], {{.*}} : !torch.vtensor<[1,56,56,96],f32>, !torch.list<int>, !torch.bool, !torch.none -> !torch.vtensor<[1,56,56,1],f32>
+// CHECK:          %[[MEAN:.*]] = torch.aten.div.Scalar %[[SUM]], {{.*}} -> !torch.vtensor<[1,56,56,1],f32>
+// CHECK:          %[[ZM:.*]] = torch.aten.sub.Tensor %[[X]], {{.*}} -> !torch.vtensor<[1,56,56,96],f32>
+// CHECK:          %[[SQ:.*]] = torch.aten.mul.Tensor %[[ZM]], %[[ZM]] : {{.*}} -> !torch.vtensor<[1,56,56,96],f32>
+// CHECK:          %[[RSTD:.*]] = torch.aten.rsqrt {{.*}} : !torch.vtensor<[1,56,56,1],f32> -> !torch.vtensor<[1,56,56,1],f32>
+// CHECK:          %[[NORM:.*]] = torch.aten.mul.Tensor %[[ZM]], {{.*}} -> !torch.vtensor<[1,56,56,96],f32>
+// CHECK:          %[[W:.*]] = torch.aten.to.dtype %[[ARG2]], %[[INT6]], {{.*}} -> !torch.vtensor<[96],f32>
+// CHECK:          %[[B:.*]] = torch.aten.to.dtype %[[ARG3]], %[[INT6]], {{.*}} -> !torch.vtensor<[96],f32>
+// CHECK:          %[[SCALED:.*]] = torch.aten.mul.Tensor %[[NORM]], %[[W]] : !torch.vtensor<[1,56,56,96],f32>, !torch.vtensor<[96],f32> -> !torch.vtensor<[1,56,56,96],f32>
+// CHECK:          %[[SHIFTED:.*]] = torch.aten.add.Tensor %[[SCALED]], %[[B]], {{.*}} -> !torch.vtensor<[1,56,56,96],f32>
+// CHECK:          %[[OUT:.*]] = torch.aten.to.dtype %[[SHIFTED]], %[[INT15]], {{.*}} -> !torch.vtensor<[1,56,56,96],bf16>
+// CHECK:          return %[[OUT]], %[[MEAN]], %[[RSTD]] : !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,1],f32>, !torch.vtensor<[1,56,56,1],f32>
 func.func @native_layer_norm_mixed_dtypes(%input: !torch.vtensor<[1,56,56,96],bf16>, %normalized_shape: !torch.list<int>, %weight: !torch.vtensor<[96],bf16>, %bias: !torch.vtensor<[96],bf16>, %eps: !torch.float) -> (!torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,1],f32>, !torch.vtensor<[1,56,56,1],f32>) {
   %result, %mean, %rstd = torch.aten.native_layer_norm %input, %normalized_shape, %weight, %bias, %eps : !torch.vtensor<[1,56,56,96],bf16>, !torch.list<int>, !torch.vtensor<[96],bf16>, !torch.vtensor<[96],bf16>, !torch.float -> !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,1],f32>, !torch.vtensor<[1,56,56,1],f32>
   return %result, %mean, %rstd : !torch.vtensor<[1,56,56,96],bf16>, !torch.vtensor<[1,56,56,1],f32>, !torch.vtensor<[1,56,56,1],f32>
+}
+
+// -----
+
+// f16 mean/rstd results (the dtype function's default) are computed in f32
+// and rounded back to f16.
+// CHECK-LABEL:  func.func @native_layer_norm_f16(
+// CHECK-SAME:          %[[ARG0:.*]]: !torch.vtensor<[2,8],f16>, %[[ARG1:.*]]: !torch.vtensor<[8],f16>, %[[ARG2:.*]]: !torch.vtensor<[8],f16>, %[[ARG3:.*]]: !torch.float)
+// CHECK-DAG:      %[[INT5:.*]] = torch.constant.int 5
+// CHECK-DAG:      %[[INT6:.*]] = torch.constant.int 6
+// CHECK:          %[[X:.*]] = torch.aten.to.dtype %[[ARG0]], %[[INT6]], {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK:          %[[SUM:.*]] = torch.aten.sum.dim_IntList %[[X]], {{.*}} -> !torch.vtensor<[2,1],f32>
+// CHECK:          %[[MEAN:.*]] = torch.aten.div.Scalar %[[SUM]], {{.*}} -> !torch.vtensor<[2,1],f32>
+// CHECK:          %[[RSTD:.*]] = torch.aten.rsqrt {{.*}} : !torch.vtensor<[2,1],f32> -> !torch.vtensor<[2,1],f32>
+// CHECK:          %[[W:.*]] = torch.aten.to.dtype %[[ARG1]], %[[INT6]], {{.*}} -> !torch.vtensor<[8],f32>
+// CHECK:          %[[B:.*]] = torch.aten.to.dtype %[[ARG2]], %[[INT6]], {{.*}} -> !torch.vtensor<[8],f32>
+// CHECK:          %[[SCALED:.*]] = torch.aten.mul.Tensor {{.*}}, %[[W]] : !torch.vtensor<[2,8],f32>, !torch.vtensor<[8],f32> -> !torch.vtensor<[2,8],f32>
+// CHECK:          %[[SHIFTED:.*]] = torch.aten.add.Tensor %[[SCALED]], %[[B]], {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK:          %[[OUT:.*]] = torch.aten.to.dtype %[[SHIFTED]], %[[INT5]], {{.*}} -> !torch.vtensor<[2,8],f16>
+// CHECK:          %[[MEAN16:.*]] = torch.aten.to.dtype %[[MEAN]], %[[INT5]], {{.*}} -> !torch.vtensor<[2,1],f16>
+// CHECK:          %[[RSTD16:.*]] = torch.aten.to.dtype %[[RSTD]], %[[INT5]], {{.*}} -> !torch.vtensor<[2,1],f16>
+// CHECK:          return %[[OUT]], %[[MEAN16]], %[[RSTD16]]
+func.func @native_layer_norm_f16(%input: !torch.vtensor<[2,8],f16>, %weight: !torch.vtensor<[8],f16>, %bias: !torch.vtensor<[8],f16>, %eps: !torch.float) -> (!torch.vtensor<[2,8],f16>, !torch.vtensor<[2,1],f16>, !torch.vtensor<[2,1],f16>) {
+  %int8 = torch.constant.int 8
+  %normalized_shape = torch.prim.ListConstruct %int8 : (!torch.int) -> !torch.list<int>
+  %result, %mean, %rstd = torch.aten.native_layer_norm %input, %normalized_shape, %weight, %bias, %eps : !torch.vtensor<[2,8],f16>, !torch.list<int>, !torch.vtensor<[8],f16>, !torch.vtensor<[8],f16>, !torch.float -> !torch.vtensor<[2,8],f16>, !torch.vtensor<[2,1],f16>, !torch.vtensor<[2,1],f16>
+  return %result, %mean, %rstd : !torch.vtensor<[2,8],f16>, !torch.vtensor<[2,1],f16>, !torch.vtensor<[2,1],f16>
+}
+
+// -----
+
+// Weight with an unknown dtype and unrefined mean/rstd results still
+// decompose: the weight is converted to f32, and mean/rstd are computed
+// unranked in f32.
+// CHECK-LABEL:  func.func @native_layer_norm_unknown_dtypes(
+// CHECK-SAME:          %[[ARG0:.*]]: !torch.vtensor<[2,8],f32>, %[[ARG1:.*]]: !torch.vtensor<[8],unk>, %[[ARG2:.*]]: !torch.float)
+// CHECK-DAG:      %[[INT6:.*]] = torch.constant.int 6
+// CHECK:          %[[RSTD:.*]] = torch.aten.rsqrt {{.*}} -> !torch.vtensor<*,f32>
+// CHECK:          %[[W:.*]] = torch.aten.to.dtype %[[ARG1]], %[[INT6]], {{.*}} : !torch.vtensor<[8],unk>, {{.*}} -> !torch.vtensor<[8],f32>
+// CHECK:          torch.aten.mul.Tensor {{.*}}, %[[W]] : !torch.vtensor<[2,8],f32>, !torch.vtensor<[8],f32> -> !torch.vtensor<[2,8],f32>
+// CHECK:          torch.tensor_static_info_cast {{.*}} : !torch.vtensor<*,f32> to !torch.vtensor
+// CHECK:          torch.tensor_static_info_cast %[[RSTD]] : !torch.vtensor<*,f32> to !torch.vtensor
+func.func @native_layer_norm_unknown_dtypes(%input: !torch.vtensor<[2,8],f32>, %weight: !torch.vtensor<[8],unk>, %eps: !torch.float) -> (!torch.vtensor<[2,8],f32>, !torch.vtensor, !torch.vtensor) {
+  %none = torch.constant.none
+  %int8 = torch.constant.int 8
+  %normalized_shape = torch.prim.ListConstruct %int8 : (!torch.int) -> !torch.list<int>
+  %result, %mean, %rstd = torch.aten.native_layer_norm %input, %normalized_shape, %weight, %none, %eps : !torch.vtensor<[2,8],f32>, !torch.list<int>, !torch.vtensor<[8],unk>, !torch.none, !torch.float -> !torch.vtensor<[2,8],f32>, !torch.vtensor, !torch.vtensor
+  return %result, %mean, %rstd : !torch.vtensor<[2,8],f32>, !torch.vtensor, !torch.vtensor
 }
 
 // -----
