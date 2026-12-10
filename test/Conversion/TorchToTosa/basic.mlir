@@ -3030,6 +3030,23 @@ func.func @torch.aten.fmod.Tensor(%arg0: !torch.vtensor<[2, 4],f32>, %arg1: !tor
 
 // -----
 
+// CHECK-LABEL:   func.func @torch.aten.fmod.Scalar.i64(
+// CHECK:           %[[INPUT:.*]] = torch_c.to_builtin_tensor {{.*}} -> tensor<3xi64>
+// CHECK:           %[[SCALAR:.*]] = tosa.const values(dense<56> : tensor<i64>) : () -> tensor<i64>
+// CHECK:           %[[DIVISOR:.*]] = tosa.reshape %[[SCALAR]], {{.*}} -> tensor<1xi64>
+// CHECK:           %[[QUOTIENT:.*]] = tosa.intdiv %[[INPUT]], %[[DIVISOR]] : (tensor<3xi64>, tensor<1xi64>) -> tensor<3xi64>
+// CHECK:           %[[PRODUCT:.*]] = tosa.mul %[[DIVISOR]], %[[QUOTIENT]], {{.*}} -> tensor<3xi64>
+// CHECK:           %[[DIFFERENCE:.*]] = tosa.sub %[[INPUT]], %[[PRODUCT]] : (tensor<3xi64>, tensor<3xi64>) -> tensor<3xi64>
+// CHECK:           %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[DIFFERENCE]] : tensor<3xi64> -> !torch.vtensor<[3],si64>
+// CHECK:           return %[[RESULT]] : !torch.vtensor<[3],si64>
+func.func @torch.aten.fmod.Scalar.i64(%arg0: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3],si64> {
+  %divisor = torch.constant.int 56
+  %0 = torch.aten.fmod.Scalar %arg0, %divisor : !torch.vtensor<[3],si64>, !torch.int -> !torch.vtensor<[3],si64>
+  return %0 : !torch.vtensor<[3],si64>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @torch.aten.logical_not(
 // CHECK-SAME:                                      %[[VAL_0:.*]]: !torch.vtensor<[4,5],i1>) -> !torch.vtensor<[4,5],i1> {
 // CHECK:           %[[VAL_1:.*]] = torch_c.to_builtin_tensor %[[VAL_0]] : !torch.vtensor<[4,5],i1> -> tensor<4x5xi1>
