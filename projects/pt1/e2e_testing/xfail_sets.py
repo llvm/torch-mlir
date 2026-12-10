@@ -16,9 +16,6 @@ from torch_mlir_e2e_test.test_suite import COMMON_TORCH_MLIR_LOWERING_XFAILS
 print(f"TORCH_VERSION_FOR_COMPARISON =", torch_version_for_comparison())
 
 LINALG_XFAIL_SET = COMMON_TORCH_MLIR_LOWERING_XFAILS | {
-    # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
-    "AtenMmInt8Types_basic",
-    "AtenMmInt8ZeroK_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # TorchScript importer fails: required keyword attribute 'unused' is undefined
@@ -83,6 +80,10 @@ LINALG_CRASHING_SET = {
     "GridSamplerBasic4_basic",
     # Crashes due to copy to a smaller destination buffer than the source buffer.
     "SliceCopyStartGreaterThanDimSize_Module_basic",
+    # TorchToLinalg rejects the int8 matmul cleanly (torch-mlir-opt reports the
+    # legalization failure), but the linalg e2e config still segfaults on these.
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
     # Hanging tests:
     "ConvolutionBackwardModule2DDilated_basic",
     "ConvolutionBackwardModule2DStridedPaddedDilatedGrouped_basic",
@@ -538,6 +539,12 @@ FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
     "Aten_TrilinearModuleSumdims_basic",
     "SliceOutOfLowerBoundEndIndexModule_basic",
     "RollModule_basic",
+}
+
+# Inherited from LINALG_CRASHING_SET, but fail cleanly through the fx_importer path.
+FX_IMPORTER_CRASHING_SET -= {
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
 }
 
 FX_IMPORTER_STABLEHLO_XFAIL_SET = {
@@ -3490,6 +3497,12 @@ ONNX_CRASHING_SET -= {
     "GridSamplerBasic2_basic",
     "GridSamplerBasic3_basic",
     "GridSamplerBasic4_basic",
+}
+
+# Inherited from LINALG_CRASHING_SET, but fail cleanly through the ONNX path.
+ONNX_CRASHING_SET -= {
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
 }
 
 FX_IMPORTER_TOSA_XFAIL_SET = {
