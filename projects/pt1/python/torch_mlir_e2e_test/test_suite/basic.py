@@ -647,6 +647,28 @@ def ConstantPadNdNegativeModule_positiveAmount(module, tu: TestUtils):
     module.forward(tu.rand(4, 5))
 
 
+class ConstantPadNdEmptyDimModule(torch.nn.Module):
+    # An empty dim padded by a runtime amount, as an empty KV cache grown by the
+    # sequence length.
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.constant_pad_nd(x[:, :0], (0, x.shape[-1]), 0.5)
+
+
+@register_test_case(module_factory=lambda: ConstantPadNdEmptyDimModule())
+def ConstantPadNdEmptyDimModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(3, 5))
+
+
 # ==============================================================================
 class ReflectionPad1dModule3dInput(torch.nn.Module):
     def __init__(self):
@@ -6760,6 +6782,66 @@ def ScaledDotProductAttentionGQAModule_basic(module, tu: TestUtils):
     key = torch.randn(4, 8, 3, 8, dtype=torch.float32)
     value = torch.randn(4, 8, 3, 8, dtype=torch.float32)
     module.forward(query, key, value)
+
+
+class ScaledDotProductAttentionGQAKeyValueHeadsMaskModule(torch.nn.Module):
+    # Key and value have different head counts, and the mask broadcasts over
+    # the query heads.
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 8, 3, 8], torch.float32, True),
+            ([2, 4, 5, 8], torch.float32, True),
+            ([2, 2, 5, 8], torch.float32, True),
+            ([2, 1, 3, 5], torch.float32, True),
+        ]
+    )
+    def forward(self, query, key, value, mask):
+        return torch.ops.aten.scaled_dot_product_attention(
+            query, key, value, attn_mask=mask, enable_gqa=True
+        )
+
+
+@register_test_case(
+    module_factory=lambda: ScaledDotProductAttentionGQAKeyValueHeadsMaskModule()
+)
+def ScaledDotProductAttentionGQAKeyValueHeadsMaskModule_basic(module, tu: TestUtils):
+    module.forward(
+        tu.rand(2, 8, 3, 8),
+        tu.rand(2, 4, 5, 8),
+        tu.rand(2, 2, 5, 8),
+        tu.rand(2, 1, 3, 5),
+    )
+
+
+class ScaledDotProductAttentionKeyValueHeadBroadcastModule(torch.nn.Module):
+    # Without enable_gqa, a single key and value head broadcasts over the query
+    # heads.
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 4, 3, 16], torch.float32, True),
+            ([2, 1, 5, 16], torch.float32, True),
+            ([2, 1, 5, 16], torch.float32, True),
+        ]
+    )
+    def forward(self, query, key, value):
+        return torch.ops.aten.scaled_dot_product_attention(query, key, value)
+
+
+@register_test_case(
+    module_factory=lambda: ScaledDotProductAttentionKeyValueHeadBroadcastModule()
+)
+def ScaledDotProductAttentionKeyValueHeadBroadcastModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 4, 3, 16), tu.rand(2, 1, 5, 16), tu.rand(2, 1, 5, 16))
 
 
 # ==============================================================================

@@ -10,6 +10,7 @@
 #include "torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorOps.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -104,34 +105,41 @@ LogicalResult AttentionOp::verify() {
   ArrayRef<int64_t> maskShape =
       optionalMaskType ? maskType.getShape() : ArrayRef<int64_t>();
 
+  // A dynamic size matches any other size.
+  auto isMismatch = [](int64_t a, int64_t b) {
+    return failed(verifyCompatibleDims({a, b}));
+  };
   for (int i = 0, s = queryShape.size() - 2; i < s; ++i) {
-    if (keyShape[i] != queryShape[i]) {
+    if (isMismatch(keyShape[i], queryShape[i])) {
       return op->emitOpError("query and key batch mismatch");
     }
   }
-  if (keyShape.back() != queryShape.back()) {
+  if (isMismatch(keyShape.back(), queryShape.back())) {
     return op->emitOpError("query and key head dimension mismatch");
   }
 
   for (int i = 0, s = queryShape.size() - 2; i < s; ++i) {
-    if (valueShape[i] != queryShape[i]) {
+    if (isMismatch(valueShape[i], queryShape[i])) {
       return op->emitOpError("query and value batch dimension mismatch");
     }
   }
-  if (keyShape[keyShape.size() - 2] != valueShape[valueShape.size() - 2]) {
+  if (isMismatch(keyShape[keyShape.size() - 2],
+                 valueShape[valueShape.size() - 2])) {
     return op->emitOpError("key and value sequence length dimension mismatch");
   }
   if (optionalMaskType) {
     for (int i = 0, s = maskShape.size() - 2; i < s; ++i) {
-      if (maskShape[i] != queryShape[i]) {
+      if (isMismatch(maskShape[i], queryShape[i])) {
         return op->emitOpError("query and mask batch dimension mismatch");
       }
     }
-    if (maskShape[maskShape.size() - 2] != queryShape[queryShape.size() - 2]) {
+    if (isMismatch(maskShape[maskShape.size() - 2],
+                   queryShape[queryShape.size() - 2])) {
       return op->emitOpError(
           "mask sequence length and query sequence length mismatch");
     }
-    if (maskShape[maskShape.size() - 1] != keyShape[keyShape.size() - 2]) {
+    if (isMismatch(maskShape[maskShape.size() - 1],
+                   keyShape[keyShape.size() - 2])) {
       return op->emitOpError(
           "mask sequence lengt and key sequence length mismatch");
     }
@@ -154,12 +162,12 @@ bool AttentionOp::payloadUsesValueFromOperand(OpOperand *opOperand) {
   return operand == getQuery() || operand == getKey() || operand == getValue();
 }
 
-// Performs a matmul between lhs and rhs
-// Note that "transposed" means the last two dims of rhs are swapped
+/// Performs a matmul between lhs and rhs, accumulating in `accType`. Note that
+/// "transposed" means the last two dims of rhs are swapped.
 static void matmul(OpBuilder &b, Location loc, Value lhs, ValueRange lhsSizes,
                    Value rhs, ValueRange rhsSizes, Value output,
-                   ValueRange outputSizes, bool transposed = false) {
-  auto elementType = cast<MemRefType>(lhs.getType()).getElementType();
+                   ValueRange outputSizes, Type accType, bool transposed) {
+  Type outputElementType = cast<MemRefType>(output.getType()).getElementType();
   Value one = arith::ConstantIndexOp::create(b, loc, 1);
   Value zero = arith::ConstantIndexOp::create(b, loc, 0);
   auto rank = outputSizes.size();
@@ -170,8 +178,8 @@ static void matmul(OpBuilder &b, Location loc, Value lhs, ValueRange lhsSizes,
       b, loc, SmallVector<Value>(rank, zero), outputSizes,
       SmallVector<Value>(rank, one),
       [&](OpBuilder &b, Location loc, ValueRange localIVs) {
-        Value acc = arith::ConstantOp::create(b, loc, elementType,
-                                              b.getFloatAttr(elementType, 0.0));
+        Value acc = arith::ConstantOp::create(b, loc, accType,
+                                              b.getFloatAttr(accType, 0.0));
         Value sum =
             scf::ForOp::create(
                 b, loc, zero, reductionDimSize, one, SmallVector<Value>{acc},
@@ -184,14 +192,20 @@ static void matmul(OpBuilder &b, Location loc, Value lhs, ValueRange lhsSizes,
                               rhsIVs[rhsIVs.size() - 2]);
 
                   Value acc = accs[0];
-                  Value rElem = memref::LoadOp::create(b, loc, lhs, lhsIVs);
-                  Value cElem = memref::LoadOp::create(b, loc, rhs, rhsIVs);
+                  Value rElem = convertScalarToDtype(
+                      b, loc, memref::LoadOp::create(b, loc, lhs, lhsIVs),
+                      accType, /*isUnsignedCast=*/false);
+                  Value cElem = convertScalarToDtype(
+                      b, loc, memref::LoadOp::create(b, loc, rhs, rhsIVs),
+                      accType, /*isUnsignedCast=*/false);
                   Value x = arith::MulFOp::create(b, loc, rElem, cElem);
                   x = arith::AddFOp::create(b, loc, x, acc);
 
                   scf::YieldOp::create(b, loc, x);
                 })
                 ->getResult(0);
+        sum = convertScalarToDtype(b, loc, sum, outputElementType,
+                                   /*isUnsignedCast=*/false);
         memref::StoreOp::create(b, loc, sum, output, localIVs);
       });
 }
@@ -216,13 +230,18 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
   auto keyRank = keyType.getRank();
   auto valueRank = valueType.getRank();
   auto keySizes = keyType.getShape();
+  // The scores, the softmax and both matmuls accumulate in at least f32, as
+  // eager PyTorch does for f16 and bf16: f16 scores overflow, and sums in
+  // either type lose precision.
   Type elementType = queryType.getElementType();
+  Type accType =
+      elementType.getIntOrFloatBitWidth() < 32 ? b.getF32Type() : elementType;
 
-  Value zeroF = arith::ConstantOp::create(b, loc, elementType,
-                                          b.getFloatAttr(elementType, 0.0));
+  Value zeroF =
+      arith::ConstantOp::create(b, loc, accType, b.getFloatAttr(accType, 0.0));
   Value negInfF = arith::ConstantOp::create(
-      b, loc, elementType,
-      b.getFloatAttr(elementType, -std::numeric_limits<double>::infinity()));
+      b, loc, accType,
+      b.getFloatAttr(accType, -std::numeric_limits<double>::infinity()));
 
   // TODO: This needs to be fixed, it assumes everything is dynamic however if
   // any shapes are static the `memref.alloc` generated is illegal.
@@ -240,7 +259,7 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
   auto weightRank = queryRank;
   auto weightSizes = SmallVector<int64_t>(queryType.getShape());
   weightSizes[weightRank - 1] = keySizes[keyRank - 2];
-  auto weightType = MemRefType::get(weightSizes, queryType.getElementType());
+  auto weightType = MemRefType::get(weightSizes, accType);
 
   // Setup the weight dynamic sizes:
   SmallVector<Value> weightDynSizes(queryDynSizes);
@@ -254,18 +273,22 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
   Value weight =
       memref::AllocOp::create(b, loc, weightType, weightFilteredDynSizes);
   matmul(b, loc, query, queryDynSizes, key, keyDynSizes, weight, weightDynSizes,
-         /*transposed=*/true);
+         accType, /*transposed=*/true);
 
-  // weight = softmax(weight)
-  Value dim = weightDynSizes[weightRank - 1];
-  Value scaleFactor = math::SqrtOp::create(
-      b, loc,
-      arith::UIToFPOp::create(
-          b, loc, elementType,
-          arith::IndexCastUIOp::create(b, loc, b.getI32Type(),
-                                       queryDynSizes[queryRank - 1])));
+  // weight = weight * scale, by default 1 / sqrt(querySizes[-1]) as in
+  // PyTorch.
+  Value scaleFactor;
+  if (std::optional<APFloat> scale = getScale())
+    scaleFactor = arith::ConstantOp::create(
+        b, loc, accType, b.getFloatAttr(accType, scale->convertToDouble()));
+  else
+    scaleFactor = math::RsqrtOp::create(
+        b, loc,
+        arith::UIToFPOp::create(
+            b, loc, accType,
+            arith::IndexCastUIOp::create(b, loc, b.getI32Type(),
+                                         queryDynSizes[queryRank - 1])));
 
-  // weight = (weight - max(weight)) / math.sqrt(querySizes[-1])
   Value one = arith::ConstantIndexOp::create(b, loc, 1);
   Value zero = arith::ConstantIndexOp::create(b, loc, 0);
   scf::ParallelOp::create(
@@ -273,7 +296,7 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
       SmallVector<Value>(weightRank, one),
       [&](OpBuilder &b, Location loc, ValueRange localIVs) {
         Value x = memref::LoadOp::create(b, loc, weight, localIVs);
-        x = arith::DivFOp::create(b, loc, x, scaleFactor);
+        x = arith::MulFOp::create(b, loc, x, scaleFactor);
         memref::StoreOp::create(b, loc, x, weight, localIVs);
       });
 
@@ -288,6 +311,9 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
           if (maskType.getElementType().isInteger(1)) {
             maskValue =
                 arith::SelectOp::create(b, loc, maskValue, zeroF, negInfF);
+          } else {
+            maskValue = convertScalarToDtype(b, loc, maskValue, accType,
+                                             /*isUnsignedCast=*/false);
           }
           Value maskedWeight =
               arith::AddFOp::create(b, loc, weightValue, maskValue);
@@ -295,108 +321,81 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
         });
   }
 
-  // calculate max(weight)
-  Value init = memref::LoadOp::create(b, loc, weight,
-                                      SmallVector<Value>(weightRank, zero));
-  Value globalMax =
-      scf::ParallelOp::create(
-          b, loc, SmallVector<Value>(weightRank, zero), weightDynSizes,
-          SmallVector<Value>(weightRank, one), init,
-          [&](OpBuilder &b, Location loc, ValueRange localIVs,
-              ValueRange accs) {
-            auto reduceOp = scf::ReduceOp::create(b, loc, init);
-            // Build reduce body.
-            Block &reductionBody = reduceOp.getReductions()[0].front();
-            auto bodyBuilder = OpBuilder::atBlockEnd(&reductionBody);
-            Value acc = reductionBody.getArgument(0);
-            Value x =
-                memref::LoadOp::create(bodyBuilder, loc, weight, localIVs);
-            Value max = arith::MaximumFOp::create(bodyBuilder, loc, x, acc);
-            scf::ReduceReturnOp::create(bodyBuilder, loc, max);
-          })
-          .getResult(0);
-  // weight = (weight - max(weight)) / math.sqrt(querySizes[-1])
-  scf::ParallelOp::create(
-      b, loc, SmallVector<Value>(weightRank, zero), weightDynSizes,
-      SmallVector<Value>(weightRank, one),
-      [&](OpBuilder &b, Location loc, ValueRange localIVs) {
-        Value x = memref::LoadOp::create(b, loc, weight, localIVs);
-        x = arith::SubFOp::create(b, loc, x, globalMax);
-        memref::StoreOp::create(b, loc, x, weight, localIVs);
-      });
-  // calculate exp(weight)
-  SmallVector<Value> min(weightRank, zero),
-      max(weightDynSizes.begin(), weightDynSizes.end()), steps(weightRank, one);
-  scf::ParallelOp::create(
-      b, loc, min, max, steps,
-      [&](OpBuilder &b, Location loc, ValueRange localIVs) {
-        Value x = memref::LoadOp::create(b, loc, weight, localIVs);
-        x = math::ExpOp::create(b, loc, x);
-        memref::StoreOp::create(b, loc, x, weight, localIVs);
-      });
-
-  llvm::SmallVector<Value> expWeightDynDims(weightFilteredDynSizes);
-  if (weightSizes.back() == ShapedType::kDynamic)
-    expWeightDynDims.resize(expWeightDynDims.size() - 1);
-
-  Value expWeightSum = memref::AllocOp::create(
-      b, loc,
-      MemRefType::get(
-          SmallVector<int64_t>(weightSizes.begin(), weightSizes.end() - 1),
-          elementType),
-      expWeightDynDims);
+  // weight = softmax(weight) of each row: exp(weight - max(weight)) divided by
+  // its sum. A fully masked row subtracts 0 instead of its max, so that its
+  // weights stay -inf and sum to 0, and becomes zeros.
+  Value dim = weightDynSizes[weightRank - 1];
   scf::ParallelOp::create(
       b, loc, SmallVector<Value>(weightRank - 1, zero),
-      SmallVector<Value>{weightDynSizes.begin(), weightDynSizes.end() - 1},
+      ArrayRef<Value>(weightDynSizes).drop_back(),
       SmallVector<Value>(weightRank - 1, one),
-      [&](OpBuilder &b, Location loc, ValueRange localIVs) {
-        memref::StoreOp::create(b, loc, zeroF, expWeightSum, localIVs);
-      });
-  // Loop over all dims but -1
-  scf::ParallelOp::create(
-      b, loc, SmallVector<Value>(weightRank - 1, zero),
-      SmallVector<Value>(weightDynSizes.begin(), weightDynSizes.end() - 1),
-      SmallVector<Value>(weightRank - 1, one),
-      [&](OpBuilder &b, Location loc, ValueRange outsideDims) {
-        // Sum over last dim
+      [&](OpBuilder &b, Location loc, ValueRange rowIVs) {
+        auto getCoords = [&](Value col) {
+          SmallVector<Value> coords(rowIVs);
+          coords.push_back(col);
+          return coords;
+        };
+        // Reduces `getElement(col)` over the columns of the row with
+        // `combine`, starting from `init`.
+        auto reduceRow =
+            [&](Value init, function_ref<Value(OpBuilder &, Value)> getElement,
+                function_ref<Value(OpBuilder &, Value, Value)> combine) {
+              return scf::ParallelOp::create(
+                         b, loc, ValueRange{zero}, ValueRange{dim},
+                         ValueRange{one}, ValueRange{init},
+                         [&](OpBuilder &b, Location loc, ValueRange localIVs,
+                             ValueRange) {
+                           auto reduceOp = scf::ReduceOp::create(
+                               b, loc, getElement(b, localIVs[0]));
+                           Block &body = reduceOp.getReductions()[0].front();
+                           auto bodyBuilder = OpBuilder::atBlockEnd(&body);
+                           scf::ReduceReturnOp::create(
+                               bodyBuilder, loc,
+                               combine(bodyBuilder, body.getArgument(0),
+                                       body.getArgument(1)));
+                         })
+                  .getResult(0);
+            };
+        Value rowMax = reduceRow(
+            negInfF,
+            [&](OpBuilder &b, Value col) -> Value {
+              return memref::LoadOp::create(b, loc, weight, getCoords(col));
+            },
+            [&](OpBuilder &b, Value lhs, Value rhs) -> Value {
+              return arith::MaximumFOp::create(b, loc, lhs, rhs);
+            });
+        Value isMasked = arith::CmpFOp::create(
+            b, loc, arith::CmpFPredicate::OEQ, rowMax, negInfF);
+        rowMax = arith::SelectOp::create(b, loc, isMasked, zeroF, rowMax);
+        Value rowSum = reduceRow(
+            zeroF,
+            [&](OpBuilder &b, Value col) -> Value {
+              SmallVector<Value> coords = getCoords(col);
+              Value x = memref::LoadOp::create(b, loc, weight, coords);
+              x = arith::SubFOp::create(b, loc, x, rowMax);
+              x = math::ExpOp::create(b, loc, x);
+              memref::StoreOp::create(b, loc, x, weight, coords);
+              return x;
+            },
+            [&](OpBuilder &b, Value lhs, Value rhs) -> Value {
+              return arith::AddFOp::create(b, loc, lhs, rhs);
+            });
+        Value isSumZero = arith::CmpFOp::create(
+            b, loc, arith::CmpFPredicate::OEQ, rowSum, zeroF);
         scf::ParallelOp::create(
             b, loc, zero, dim, one,
             [&](OpBuilder &b, Location loc, ValueRange localIVs) {
-              SmallVector<Value> coords(outsideDims);
-              coords.push_back(localIVs[0]);
-              Value x =
-                  memref::LoadOp::create(b, loc, expWeightSum, outsideDims);
-              Value y = memref::LoadOp::create(b, loc, weight, coords);
-              Value sum = arith::AddFOp::create(b, loc, x, y);
-              memref::StoreOp::create(b, loc, sum, expWeightSum, outsideDims);
+              SmallVector<Value> coords = getCoords(localIVs[0]);
+              Value x = memref::LoadOp::create(b, loc, weight, coords);
+              x = arith::DivFOp::create(b, loc, x, rowSum);
+              x = arith::SelectOp::create(b, loc, isSumZero, zeroF, x);
+              memref::StoreOp::create(b, loc, x, weight, coords);
             });
-      });
-  // calculate exp(weight) / sum(exp(weight))
-  scf::ParallelOp::create(
-      b, loc, SmallVector<Value>(weightRank, zero),
-      SmallVector<Value>(weightDynSizes.begin(), weightDynSizes.end()),
-      SmallVector<Value>(weightRank, one),
-      [&](OpBuilder &b, Location loc, ValueRange localIVs) {
-        SmallVector<Value> sumIVs(localIVs);
-        sumIVs.pop_back();
-
-        Value x = memref::LoadOp::create(b, loc, weight, localIVs);
-        Value sum = memref::LoadOp::create(b, loc, expWeightSum, sumIVs);
-        Value divResult = arith::DivFOp::create(b, loc, x, sum);
-
-        // Set to 0 if sum is 0 (can occur during boolean mask / large negative
-        // QK)
-        Value isSumZero = arith::CmpFOp::create(
-            b, loc, arith::CmpFPredicate::OEQ, sum, zeroF);
-        Value result =
-            arith::SelectOp::create(b, loc, isSumZero, zeroF, divResult);
-
-        memref::StoreOp::create(b, loc, result, weight, localIVs);
       });
 
   // output = weight @ value
   matmul(b, loc, weight, weightDynSizes, value, valueDynSizes, output,
-         outputDynSizes, /*transposed=*/false);
+         outputDynSizes, accType, /*transposed=*/false);
 
   return success();
 }

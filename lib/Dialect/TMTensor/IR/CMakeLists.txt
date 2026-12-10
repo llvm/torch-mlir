@@ -12,6 +12,7 @@ add_mlir_library(TorchMLIRTMTensorDialect
 
   LINK_LIBS PUBLIC
   MLIRAffineDialect
+  MLIRArithUtils
   MLIRDialectUtils
   MLIRIR
   MLIRLinalgDialect

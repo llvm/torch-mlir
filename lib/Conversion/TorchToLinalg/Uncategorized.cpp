@@ -5476,11 +5476,15 @@ static FailureOr<RotaryParameters> getRotaryParameters(
 
   auto cosCacheType = cast<RankedTensorType>(cosCache.getType());
   auto sinCacheType = cast<RankedTensorType>(sinCache.getType());
-  if (!cosCacheType.hasStaticShape() || cosCacheType.getRank() != 2 ||
-      cosCacheType.getShape() != sinCacheType.getShape())
+  // The cache length may be known only at runtime, as for caches that a model
+  // selects by sequence length. The cos_cache width gives the rotary dim.
+  if (cosCacheType.getRank() != 2 ||
+      failed(verifyCompatibleShape(cosCacheType.getShape(),
+                                   sinCacheType.getShape())) ||
+      cosCacheType.isDynamicDim(1))
     return rewriter.notifyMatchFailure(
-        op, "expected static cos_cache and sin_cache of rank 2 and the same "
-            "shape");
+        op, "expected cos_cache and sin_cache of rank 2 and the same shape, "
+            "with a static cos_cache width");
 
   Type elementType = inputType.getElementType();
   if (!isa<mlir::FloatType>(elementType) ||

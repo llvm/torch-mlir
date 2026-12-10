@@ -715,6 +715,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "BroadcastDynamicDimModule_basic",
     "CeilFloatModule_basic",
     "ConstantBoolParameterModule_basic",
+    "ConstantPadNdEmptyDimModule_basic",
     "ContainsIntList_False",
     "ContainsIntList_True",
     "Conv2dFP16NoBiasModule_basic",
@@ -767,6 +768,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "IndexPutBoolMask4DModule_basic",
     "IndexPutBoolMaskAccumulateModule_basic",
     "IndexPutBoolMaskDynamicModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutNegativeIndexModule_basic",
     "IndexPutHackedTwin1DFloatAccumulateModule_basic",
@@ -3089,6 +3091,7 @@ ONNX_XFAIL_SET = {
     "HstackBasicFloatModule_basic",
     "HstackBasicIntFloatModule_basic",
     "HstackBasicIntModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutImpl1DFloatAccumulateModule_basic",
     "IndexPutImpl1DFloatNonAccumulateModule_basic",
@@ -3383,6 +3386,9 @@ ONNX_XFAIL_SET = {
     "ScaledDotProductAttentionSameDynamicModule_basic",
     "ScaledDotProductAttentionSameModule_basic",
     "ScatterValueIntModule_basic",
+    # PyTorch's ONNX exporter requires as many key as value heads with
+    # enable_gqa.
+    "ScaledDotProductAttentionGQAKeyValueHeadsMaskModule_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.
     "AddbmmBetaZeroNonFiniteInputModule_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.
@@ -3619,6 +3625,7 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "BoolIntTrueModule_basic",
     "BroadcastDynamicDimModule_basic",
     "CeilFloatModule_basic",
+    "ConstantPadNdEmptyDimModule_basic",
     "ContainsIntList_False",
     "ContainsIntList_True",
     "Conv2dQInt8PerChannelModule_basic",
@@ -3690,6 +3697,7 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "IndexPutBoolMask4DModule_basic",
     "IndexPutBoolMaskAccumulateModule_basic",
     "IndexPutBoolMaskDynamicModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutHackedTwin1DFloatAccumulateModule_basic",
     "IndexPutHackedTwin1DIntAccumulateModule_basic",

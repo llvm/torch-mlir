@@ -39,14 +39,26 @@ ONNX_E2E_LINALG_CRASHING_SET = set()
 # TOSA has different op coverage than linalg; tests unsupported on the
 # torch -> tosa path go here.
 ONNX_E2E_TOSA_XFAIL_SET = {
-    # GroupQueryAttention: torch -> tosa cannot legalize the zero-sized
-    # torch.vtensor.literal used for an empty past KV cache, nor
-    # aten.scaled_dot_product_attention with a boolean mask.
+    # GroupQueryAttention: torch -> tosa cannot legalize
+    # torch.onnx.rotary_embedding, nor the aten.unflatten.int that views the
+    # si64 index ranges of the masks and caches.
     "OnnxGroupQueryAttention_packedQkvRotary",
+    "OnnxGroupQueryAttention_f16LargeScores",
     "OnnxGroupQueryAttention_packedQkvTrailingNone",
     "OnnxGroupQueryAttention_packedQkvNoRotary",
     "OnnxGroupQueryAttention_packedQkvPastKv",
     "OnnxGroupQueryAttention_separateQkvRotary",
+    "OnnxGroupQueryAttention_fixedCapacityDecode",
+    "OnnxGroupQueryAttention_rightPaddedPrompt",
+    "OnnxGroupQueryAttention_slidingWindowCache",
+    "OnnxGroupQueryAttention_int8KvCache",
+    "OnnxGroupQueryAttention_int4KvCache",
+    "OnnxGroupQueryAttention_int4SlidingWindowCache",
+    "OnnxGroupQueryAttention_scoreFeatures",
+    "OnnxGroupQueryAttention_smoothSoftmaxInterleavedRotary",
+    "OnnxGroupQueryAttention_bidirectionalPositionIds",
+    "OnnxGroupQueryAttention_noPastOutputOnly",
+    "OnnxGroupQueryAttention_sharedKvDecode",
     # TOSA lowers uint8 matmul operands to a signed i8 tosa.matmul, which
     # gives incorrect numerical results for inputs above 127.
     "OnnxMatMulInteger_ui8_basic",
@@ -140,6 +152,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     # OnnxRotaryEmbedding_*: RotaryEmbedding has no torch -> tosa lowering.
     "OnnxRotaryEmbedding_3d_dynamic",
     "OnnxRotaryEmbedding_4d",
+    "OnnxRotaryEmbedding_dynamicCacheLength",
     "OnnxRotaryEmbedding_interleaved",
     "OnnxRotaryEmbedding_partialRotaryDim",
     "OnnxRotaryEmbedding_positionOffset",
