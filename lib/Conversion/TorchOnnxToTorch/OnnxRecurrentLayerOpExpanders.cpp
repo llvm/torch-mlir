@@ -975,12 +975,17 @@ LogicalResult OnnxLstmExpander(OpBinder binder,
 
   auto sliceIOFC = [&](std::function<Value(Value, Value, Value)> slicerFunction,
                        Value WoB) {
-    // slice into 4 components and return tuple
-    return std::make_tuple(
-        slicerFunction(cstZero, inputGateWeightsEndIdx, WoB),
-        slicerFunction(inputGateWeightsEndIdx, outputGateWeightsEndIdx, WoB),
-        slicerFunction(outputGateWeightsEndIdx, forgetGateWeightsEndIdx, WoB),
-        slicerFunction(forgetGateWeightsEndIdx, cellGateWeightsEndIdx, WoB));
+    // slice into 4 components and return tuple. The slices are created in
+    // separate statements so that the ops are emitted in gate order:
+    // function arguments have no specified evaluation order.
+    Value i = slicerFunction(cstZero, inputGateWeightsEndIdx, WoB);
+    Value o =
+        slicerFunction(inputGateWeightsEndIdx, outputGateWeightsEndIdx, WoB);
+    Value f =
+        slicerFunction(outputGateWeightsEndIdx, forgetGateWeightsEndIdx, WoB);
+    Value c =
+        slicerFunction(forgetGateWeightsEndIdx, cellGateWeightsEndIdx, WoB);
+    return std::make_tuple(i, o, f, c);
   };
   auto sliceGateBias = [&](Value startIdx, Value endIdx, Value WoB) {
     return AtenSliceTensorOp::create(b, gateBiasType, WoB, cstZero, startIdx,
