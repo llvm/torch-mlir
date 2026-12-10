@@ -3032,3 +3032,17 @@ func.func @_embedding_bag_padding(%weight: !torch.vtensor<[10,4],f32>, %indices:
   %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %int2 : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
   return %0#0 : !torch.vtensor<[3,4],f32>
 }
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_non_const_padding(
+// CHECK-NOT:      torch.aten.embedding_bag.padding_idx
+// CHECK:          torch.aten._embedding_bag
+// CHECK-NOT:      torch.aten.embedding_bag.padding_idx
+func.func @_embedding_bag_non_const_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>, %padding_idx: !torch.int) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %padding_idx : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
+}
