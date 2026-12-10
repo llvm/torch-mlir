@@ -104,6 +104,11 @@ LogicalResult AttentionOp::verify() {
   ArrayRef<int64_t> maskShape =
       optionalMaskType ? maskType.getShape() : ArrayRef<int64_t>();
 
+  // The checks below index the last two dims of every operand.
+  if (getQueryRank() < 2) {
+    return op->emitOpError("expected operands to be at least rank 2");
+  }
+
   for (int i = 0, s = queryShape.size() - 2; i < s; ++i) {
     if (keyShape[i] != queryShape[i]) {
       return op->emitOpError("query and key batch mismatch");

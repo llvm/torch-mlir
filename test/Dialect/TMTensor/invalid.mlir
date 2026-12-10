@@ -326,3 +326,19 @@ func.func @scatter_original_rank_mismatch(
     } -> tensor<?x?xi64>
   return %0 : tensor<?x?xi64>
 }
+
+// -----
+
+func.func @attention_rank_mismatch(%query: memref<1x1x1x4x8xf32>, %key: memref<1x1xf32>, %value: memref<1x1xf32>, %output: memref<1x1x1x4x8xf32>) {
+  // expected-error @+1 {{'tm_tensor.attention' op operands don't have matching ranks}}
+  tm_tensor.attention ins(%query, %key, %value : memref<1x1x1x4x8xf32>, memref<1x1xf32>, memref<1x1xf32>) outs(%output : memref<1x1x1x4x8xf32>)
+  return
+}
+
+// -----
+
+func.func @attention_rank_too_small(%query: memref<8xf32>, %key: memref<8xf32>, %value: memref<8xf32>, %output: memref<8xf32>) {
+  // expected-error @+1 {{'tm_tensor.attention' op expected operands to be at least rank 2}}
+  tm_tensor.attention ins(%query, %key, %value : memref<8xf32>, memref<8xf32>, memref<8xf32>) outs(%output : memref<8xf32>)
+  return
+}
