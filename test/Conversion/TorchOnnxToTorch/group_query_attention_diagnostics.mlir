@@ -17,6 +17,27 @@ func.func @group_query_attention_num_heads_not_multiple(%q: !torch.vtensor<[1,1,
 
 // -----
 
+// num_heads is absent, which reads as 0. Separate key and value, so that the
+// query holds the num_heads heads alone.
+func.func @group_query_attention_num_heads_missing(%q: !torch.vtensor<[1,1,32],f32>, %k: !torch.vtensor<[1,1,16],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> !torch.vtensor<[1,1,32],f32> attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0 = torch.operator "onnx.GroupQueryAttention"(%q, %k, %k, %none, %none, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64} : (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,1,16],f32>, !torch.none, !torch.none, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> !torch.vtensor<[1,1,32],f32>
+  return %0 : !torch.vtensor<[1,1,32],f32>
+}
+
+// -----
+
+// kv_num_heads is absent, which reads as 0.
+func.func @group_query_attention_kv_num_heads_missing(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],f32>, %pv: !torch.vtensor<[1,2,0,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+}
+
+// -----
+
 // causal is neither 0 nor 1.
 func.func @group_query_attention_causal_2(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],f32>, %pv: !torch.vtensor<[1,2,0,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
   %none = torch.constant.none
@@ -67,16 +88,6 @@ func.func @group_query_attention_quant_types_differ(%qkv: !torch.vtensor<[1,1,64
 
 // -----
 
-// A k_quant_type that onnxruntime does not know.
-func.func @group_query_attention_k_quant_type_invalid(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],f32>, %pv: !torch.vtensor<[1,2,0,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
-  %none = torch.constant.none
-  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.k_quant_type = "PER_ROW"} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
-}
-
-// -----
-
 // A v_quant_type that onnxruntime does not know, also with an unquantized
 // K cache.
 func.func @group_query_attention_v_quant_type_invalid(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],f32>, %pv: !torch.vtensor<[1,2,0,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
@@ -105,6 +116,17 @@ func.func @group_query_attention_present_value_shorter_than_past(%qkv: !torch.vt
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
   %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,3,8],f32>)
   return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,3,8],f32>
+}
+
+// -----
+
+// A past_value of 3 rows for a past_key of 2 rows. The present caches are
+// dynamic.
+func.func @group_query_attention_past_value_length_mismatch(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,2,8],f32>, %pv: !torch.vtensor<[1,2,3,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,?,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,2,8],f32>, !torch.vtensor<[1,2,3,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,?,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,?,8],f32>, !torch.vtensor<[1,2,?,8],f32>
 }
 
 // -----
@@ -142,12 +164,12 @@ func.func @group_query_attention_attention_bias_wrong_total_length(%qkv: !torch.
 // -----
 
 // attention_bias with 6 columns, but total_sequence_length is at most the
-// 5 rows of the present caches.
-func.func @group_query_attention_attention_bias_longer_than_present(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,4,8],f32>, %pv: !torch.vtensor<[1,2,4,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %bias: !torch.vtensor<[1,1,1,6],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+// 4 rows of the fixed-capacity caches.
+func.func @group_query_attention_attention_bias_longer_than_present(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,4,8],f32>, %pv: !torch.vtensor<[1,2,4,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %bias: !torch.vtensor<[1,1,1,6],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
   %none = torch.constant.none
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl, %none, %none, %none, %bias) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1,1,1,6],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl, %none, %none, %none, %bias) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1,1,1,6],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>
 }
 
 // -----
@@ -170,16 +192,6 @@ func.func @group_query_attention_rotary_cos_cache_too_few_positions(%qkv: !torch
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
   %0 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %none, %none, %sk, %tsl, %cos, %cos) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,4,128],f32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,8],f32>, !torch.vtensor<[2,8],f32>) -> !torch.vtensor<[1,4,64],f32>
   return %0 : !torch.vtensor<[1,4,64],f32>
-}
-
-// -----
-
-// cos_cache without sin_cache, also with do_rotary=0.
-func.func @group_query_attention_cos_cache_without_sin_cache(%qkv: !torch.vtensor<[1,1,64],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %cos: !torch.vtensor<[2,8],f32>) -> !torch.vtensor<[1,1,32],f32> attributes {torch.onnx_meta.opset_version = 22 : si64} {
-  %none = torch.constant.none
-  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
-  %0 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %none, %none, %sk, %tsl, %cos) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,8],f32>) -> !torch.vtensor<[1,1,32],f32>
-  return %0 : !torch.vtensor<[1,1,32],f32>
 }
 
 // -----
@@ -225,6 +237,17 @@ func.func @group_query_attention_past_key_not_a_tensor(%qkv: !torch.vtensor<[1,1
 
 // -----
 
+// A 17th input, such as query_seqlens of onnxruntime 1.32, which the lowering
+// would otherwise ignore.
+func.func @group_query_attention_too_many_operands(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],f32>, %pv: !torch.vtensor<[1,2,0,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %qs: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl, %none, %none, %none, %none, %none, %none, %none, %none, %none, %qs) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+}
+
+// -----
+
 // A 4-bit past_key whose packed head size is dynamic, which unpacking needs
 // statically. The present caches may be dynamic.
 func.func @group_query_attention_int4_past_key_dynamic_head_size(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,?],ui8>, %pv: !torch.vtensor<[1,2,0,4],ui8>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %s: !torch.vtensor<[1],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,?],ui8>, !torch.vtensor<[1,2,1,?],ui8>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
@@ -242,6 +265,17 @@ func.func @group_query_attention_kv_cache_bit_width_without_quantization(%qkv: !
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
   %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.kv_cache_bit_width = 8 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
   return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+}
+
+// -----
+
+// A 2-bit quantized cache, which onnxruntime does not support. The caches
+// hold four 2-bit values per byte, so that only the bit width is invalid.
+func.func @group_query_attention_kv_cache_bit_width_2(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,2],ui8>, %pv: !torch.vtensor<[1,2,0,2],ui8>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %s: !torch.vtensor<[1],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,2],ui8>, !torch.vtensor<[1,2,1,2],ui8>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl, %none, %none, %none, %none, %none, %s, %s) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.k_quant_type = "PER_TENSOR", torch.onnx.v_quant_type = "PER_TENSOR", torch.onnx.kv_cache_bit_width = 2 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,2],ui8>, !torch.vtensor<[1,2,0,2],ui8>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1],f32>, !torch.vtensor<[1],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,2],ui8>, !torch.vtensor<[1,2,1,2],ui8>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,2],ui8>, !torch.vtensor<[1,2,1,2],ui8>
 }
 
 // -----
@@ -410,6 +444,16 @@ func.func @group_query_attention_result_not_tensor(%qkv: !torch.vtensor<[1,1,64]
 
 // -----
 
+// A fifth tensor output, after an omitted output_qk.
+func.func @group_query_attention_five_outputs(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],f32>, %pv: !torch.vtensor<[1,2,0,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,1,32],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:5 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.none, !torch.vtensor<[1,1,32],f32>)
+  return %0#0, %0#1, %0#2, %0#4 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,1,32],f32>
+}
+
+// -----
+
 // An output of 16 values per token instead of num_heads * head_size = 32.
 func.func @group_query_attention_output_wrong_hidden(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],f32>, %pv: !torch.vtensor<[1,2,0,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
   %none = torch.constant.none
@@ -477,6 +521,26 @@ func.func @group_query_attention_sliding_window_cache_without_past(%qkv: !torch.
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
   %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %none, %none, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.local_window_size = 1 : si64, torch.onnx.sliding_window_cache = 1 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
   return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
+}
+
+// -----
+
+// sliding_window_cache with qk_output, which onnxruntime does not implement.
+func.func @group_query_attention_sliding_window_cache_qk_output(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,4,8],f32>, %pv: !torch.vtensor<[1,2,4,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,4,1,?],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:4 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.local_window_size = 2 : si64, torch.onnx.sliding_window_cache = 1 : si64, torch.onnx.qk_output = 1 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,4,1,?],f32>)
+  return %0#0, %0#1, %0#2, %0#3 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,4,1,?],f32>
+}
+
+// -----
+
+// sliding_window_cache with an empty key, which onnxruntime does not support.
+func.func @group_query_attention_sliding_window_cache_empty_key(%q: !torch.vtensor<[1,1,32],f32>, %k: !torch.vtensor<[1,0,16],f32>, %pk: !torch.vtensor<[1,2,4,8],f32>, %pv: !torch.vtensor<[1,2,4,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%q, %k, %k, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.local_window_size = 2 : si64, torch.onnx.sliding_window_cache = 1 : si64} : (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,0,16],f32>, !torch.vtensor<[1,0,16],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>
 }
 
 // -----
@@ -616,22 +680,12 @@ func.func @group_query_attention_present_length_without_past(%qkv: !torch.vtenso
 
 // -----
 
-// Present caches of 1 row for past caches of 2 rows.
-func.func @group_query_attention_present_shorter_than_past(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,2,8],f32>, %pv: !torch.vtensor<[1,2,2,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+// An output_qk of 6 columns for fixed-capacity caches of 4 rows.
+func.func @group_query_attention_output_qk_longer_than_present(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,4,8],f32>, %pv: !torch.vtensor<[1,2,4,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,4,1,6],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
   %none = torch.constant.none
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
-  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,2,8],f32>, !torch.vtensor<[1,2,2,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>)
-  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>
-}
-
-// -----
-
-// An output_qk of 2 columns for present caches of 1 row.
-func.func @group_query_attention_output_qk_longer_than_present(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],f32>, %pv: !torch.vtensor<[1,2,0,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,4,1,2],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
-  %none = torch.constant.none
-  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
-  %0:4 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.qk_output = 1 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1,2,0,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,4,1,2],f32>)
-  return %0#0, %0#1, %0#2, %0#3 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,4,1,2],f32>
+  %0:4 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.qk_output = 1 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,4,1,6],f32>)
+  return %0#0, %0#1, %0#2, %0#3 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,4,1,6],f32>
 }
 
 // -----

@@ -375,72 +375,68 @@ func.func @attention_scale(%query: memref<1x2x4xf32>, %key: memref<1x3x4xf32>, %
   return
 }
 // CHECK-LABEL: func.func @attention_scale
-// CHECK-NOT:     math.sqrt
 // CHECK:         %[[SCALE:.+]] = arith.constant 3.000000e-01 : f32
-// CHECK-NOT:     math.sqrt
 // CHECK:         %[[WEIGHT:.+]] = memref.alloc() : memref<1x2x3xf32>
 // CHECK:         memref.store %{{.+}}, %[[WEIGHT]]
 // CHECK:         scf.parallel (%[[B:.+]], %[[I:.+]], %[[J:.+]]) =
 // CHECK-NEXT:      %[[X:.+]] = memref.load %[[WEIGHT]][%[[B]], %[[I]], %[[J]]]
 // CHECK-NEXT:      %[[SCALED:.+]] = arith.mulf %[[X]], %[[SCALE]] : f32
 // CHECK-NEXT:      memref.store %[[SCALED]], %[[WEIGHT]][%[[B]], %[[I]], %[[J]]]
-// CHECK-NOT:     math.sqrt
 
 // -----
 
-// Softmax subtracts the max of each row before exp, in the same row loop, so
-// that a row far below the others does not underflow to zeros. A fully masked
-// row subtracts 0, so that its weights stay -inf.
-func.func @attention_row_max(%query: memref<1x2x4xf32>, %key: memref<1x3x4xf32>, %value: memref<1x3x4xf32>, %output: memref<1x2x4xf32>) {
-  tm_tensor.attention ins(%query, %key, %value : memref<1x2x4xf32>, memref<1x3x4xf32>, memref<1x3x4xf32>) outs(%output : memref<1x2x4xf32>)
+// Softmax subtracts the max of each row before exp, so that a row far below the
+// others does not underflow to zeros, and sums and divides in the same row
+// loop. A fully masked row subtracts 0, so that its weights stay -inf, sum to 0
+// and become zeros. The row loop runs over the batch and query sequence sizes,
+// and its inner loops over the key sequence size. Without a scale attribute,
+// the scores are scaled by 1 / sqrt(head_dim).
+func.func @attention_row_max(%query: memref<?x?x?xf32>, %key: memref<?x?x?xf32>, %value: memref<?x?x?xf32>, %output: memref<?x?x?xf32>) {
+  tm_tensor.attention ins(%query, %key, %value : memref<?x?x?xf32>, memref<?x?x?xf32>, memref<?x?x?xf32>) outs(%output : memref<?x?x?xf32>)
   return
 }
 // CHECK-LABEL: func.func @attention_row_max
+// CHECK-SAME:    %[[QUERY:[a-zA-Z0-9]+]]
+// CHECK-SAME:    %[[KEY:[a-zA-Z0-9]+]]
+// CHECK-DAG:     %[[C0:.+]] = arith.constant 0 : index
+// CHECK-DAG:     %[[C1:.+]] = arith.constant 1 : index
+// CHECK-DAG:     %[[C2:.+]] = arith.constant 2 : index
 // CHECK-DAG:     %[[ZERO:.+]] = arith.constant 0.000000e+00 : f32
 // CHECK-DAG:     %[[NEG_INF:.+]] = arith.constant 0xFF800000 : f32
-// CHECK:         %[[WEIGHT:.+]] = memref.alloc() : memref<1x2x3xf32>
-// CHECK-NOT:     memref.alloc() : memref<1x2xf32>
-// CHECK:         scf.parallel (%[[B:[a-z0-9]+]], %[[I:[a-z0-9]+]]) =
-// CHECK-NEXT:      %[[ROW_MAX:.+]] = scf.parallel (%[[J:[a-z0-9]+]]) = {{.+}} init (%[[NEG_INF]]) -> f32
+// CHECK-DAG:     %[[BATCH:.+]] = memref.dim %[[QUERY]], %[[C0]]
+// CHECK-DAG:     %[[SEQ:.+]] = memref.dim %[[QUERY]], %[[C1]]
+// CHECK-DAG:     %[[HEAD_DIM:.+]] = memref.dim %[[QUERY]], %[[C2]]
+// CHECK-DAG:     %[[KV_SEQ:.+]] = memref.dim %[[KEY]], %[[C1]]
+// CHECK:         %[[WEIGHT:.+]] = memref.alloc(%[[BATCH]], %[[SEQ]], %[[KV_SEQ]]) : memref<?x?x?xf32>
+// CHECK:         %[[HEAD_DIM_I32:.+]] = arith.index_castui %[[HEAD_DIM]] : index to i32
+// CHECK-NEXT:    %[[HEAD_DIM_F32:.+]] = arith.uitofp %[[HEAD_DIM_I32]] : i32 to f32
+// CHECK-NEXT:    %[[SCALE:.+]] = math.rsqrt %[[HEAD_DIM_F32]] : f32
+// CHECK-NEXT:    scf.parallel
+// CHECK-NEXT:      %[[S:.+]] = memref.load %[[WEIGHT]]
+// CHECK-NEXT:      arith.mulf %[[S]], %[[SCALE]] : f32
+// CHECK:         scf.parallel (%[[B:[a-z0-9]+]], %[[I:[a-z0-9]+]]) = (%[[C0]], %[[C0]]) to (%[[BATCH]], %[[SEQ]])
+// CHECK-NEXT:      %[[ROW_MAX:.+]] = scf.parallel (%[[J:[a-z0-9]+]]) = (%[[C0]]) to (%[[KV_SEQ]]) {{.+}} init (%[[NEG_INF]]) -> f32
 // CHECK-NEXT:        %[[Y:.+]] = memref.load %[[WEIGHT]][%[[B]], %[[I]], %[[J]]]
 // CHECK-NEXT:        scf.reduce(%[[Y]] : f32)
 // CHECK:               arith.maximumf
 // CHECK:           %[[MASKED:.+]] = arith.cmpf oeq, %[[ROW_MAX]], %[[NEG_INF]] : f32
 // CHECK-NEXT:      %[[KEPT:.+]] = arith.select %[[MASKED]], %[[ZERO]], %[[ROW_MAX]] : f32
-// CHECK-NEXT:      scf.parallel (%[[J2:[a-z0-9]+]]) =
+// CHECK-NEXT:      %[[SUM:.+]] = scf.parallel (%[[J2:[a-z0-9]+]]) = (%[[C0]]) to (%[[KV_SEQ]]) {{.+}} init (%[[ZERO]]) -> f32
 // CHECK-NEXT:        %[[X:.+]] = memref.load %[[WEIGHT]][%[[B]], %[[I]], %[[J2]]]
 // CHECK-NEXT:        %[[SHIFTED:.+]] = arith.subf %[[X]], %[[KEPT]] : f32
 // CHECK-NEXT:        %[[EXP:.+]] = math.exp %[[SHIFTED]] : f32
 // CHECK-NEXT:        memref.store %[[EXP]], %[[WEIGHT]][%[[B]], %[[I]], %[[J2]]]
+// CHECK-NEXT:        scf.reduce(%[[EXP]] : f32)
+// CHECK:               arith.addf
+// CHECK:           %[[SUM_ZERO:.+]] = arith.cmpf oeq, %[[SUM]], %[[ZERO]] : f32
+// CHECK-NEXT:      scf.parallel (%[[J3:[a-z0-9]+]]) = (%[[C0]]) to (%[[KV_SEQ]])
+// CHECK-NEXT:        %[[E:.+]] = memref.load %[[WEIGHT]][%[[B]], %[[I]], %[[J3]]]
+// CHECK-NEXT:        %[[P:.+]] = arith.divf %[[E]], %[[SUM]] : f32
+// CHECK-NEXT:        %[[P0:.+]] = arith.select %[[SUM_ZERO]], %[[ZERO]], %[[P]] : f32
+// CHECK-NEXT:        memref.store %[[P0]], %[[WEIGHT]][%[[B]], %[[I]], %[[J3]]]
 // CHECK-NOT:     math.exp
-// CHECK:         memref.alloc() : memref<1x2xf32>
-// CHECK-NOT:     math.exp
+// CHECK-NOT:     memref.alloc
 // CHECK:         return
-
-// -----
-
-// With dynamic shapes, the row max loops over the batch and query sequence
-// sizes, and reduces and subtracts over the key sequence size.
-func.func @attention_dynamic(%query: memref<?x?x?xf32>, %key: memref<?x?x?xf32>, %value: memref<?x?x?xf32>, %output: memref<?x?x?xf32>) {
-  tm_tensor.attention ins(%query, %key, %value : memref<?x?x?xf32>, memref<?x?x?xf32>, memref<?x?x?xf32>) outs(%output : memref<?x?x?xf32>)
-  return
-}
-// CHECK-LABEL: func.func @attention_dynamic
-// CHECK-SAME:    %[[QUERY:[a-zA-Z0-9]+]]
-// CHECK-SAME:    %[[KEY:[a-zA-Z0-9]+]]
-// CHECK-DAG:     %[[C0:.+]] = arith.constant 0 : index
-// CHECK-DAG:     %[[C1:.+]] = arith.constant 1 : index
-// CHECK-DAG:     %[[NEG_INF:.+]] = arith.constant 0xFF800000 : f32
-// CHECK-DAG:     %[[BATCH:.+]] = memref.dim %[[QUERY]], %[[C0]]
-// CHECK-DAG:     %[[SEQ:.+]] = memref.dim %[[QUERY]], %[[C1]]
-// CHECK-DAG:     %[[KV_SEQ:.+]] = memref.dim %[[KEY]], %[[C1]]
-// CHECK:         %[[WEIGHT:.+]] = memref.alloc(%[[BATCH]], %[[SEQ]], %[[KV_SEQ]]) : memref<?x?x?xf32>
-// CHECK:         scf.parallel (%[[B:[a-z0-9]+]], %[[I:[a-z0-9]+]]) = (%{{.+}}, %{{.+}}) to (%[[BATCH]], %[[SEQ]])
-// CHECK-NEXT:      scf.parallel (%[[J:[a-z0-9]+]]) = (%{{.+}}) to (%[[KV_SEQ]]) {{.+}} init (%[[NEG_INF]]) -> f32
-// CHECK-NEXT:        memref.load %[[WEIGHT]][%[[B]], %[[I]], %[[J]]]
-// CHECK:           scf.parallel (%[[J2:[a-z0-9]+]]) = (%{{.+}}) to (%[[KV_SEQ]])
-// CHECK-NEXT:        memref.load %[[WEIGHT]][%[[B]], %[[I]], %[[J2]]]
-// CHECK:         memref.alloc(%[[BATCH]], %[[SEQ]]) : memref<?x?xf32>
 
 // -----
 
@@ -470,6 +466,7 @@ func.func @attention_f16(%query: memref<1x2x4xf16>, %key: memref<1x3x4xf16>, %va
 // CHECK-SAME:    %[[MASK:[a-zA-Z0-9]+]]
 // CHECK-SAME:    %[[OUTPUT:[a-zA-Z0-9]+]]
 // CHECK-DAG:     %[[ZERO:.+]] = arith.constant 0.000000e+00 : f32
+// CHECK-DAG:     %[[SCALE:.+]] = arith.constant 5.000000e-01 : f32
 // CHECK:         %[[WEIGHT:.+]] = memref.alloc() : memref<1x2x3xf32>
 // CHECK:         scf.for %{{.+}} = {{.+}} iter_args(%[[QK_ACC:.+]] = %[[ZERO]]) -> (f32)
 // CHECK-NEXT:      %[[Q:.+]] = memref.load %[[QUERY]]
@@ -478,13 +475,12 @@ func.func @attention_f16(%query: memref<1x2x4xf16>, %key: memref<1x3x4xf16>, %va
 // CHECK-NEXT:      %[[K32:.+]] = arith.extf %[[K]] : f16 to f32
 // CHECK-NEXT:      %[[QK:.+]] = arith.mulf %[[Q32]], %[[K32]] : f32
 // CHECK-NEXT:      arith.addf %[[QK]], %[[QK_ACC]] : f32
-// CHECK:         arith.divf
+// CHECK:         arith.mulf %{{.+}}, %[[SCALE]] : f32
 // CHECK:         %[[W:.+]] = memref.load %[[WEIGHT]]
 // CHECK-NEXT:    %[[M:.+]] = memref.load %[[MASK]]
 // CHECK-NEXT:    %[[M32:.+]] = arith.extf %[[M]] : f16 to f32
 // CHECK-NEXT:    %[[MASKED:.+]] = arith.addf %[[W]], %[[M32]] : f32
 // CHECK-NEXT:    memref.store %[[MASKED]], %[[WEIGHT]]
-// CHECK:         memref.alloc() : memref<1x2xf32>
 // CHECK:         %[[PV:.+]] = scf.for %{{.+}} = {{.+}} iter_args(%[[PV_ACC:.+]] = %[[ZERO]]) -> (f32)
 // CHECK-NEXT:      %[[P:.+]] = memref.load %[[WEIGHT]]
 // CHECK-NEXT:      %[[V:.+]] = memref.load %[[VALUE]]

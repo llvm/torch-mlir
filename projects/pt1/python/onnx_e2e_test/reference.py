@@ -88,7 +88,7 @@ def _get_shared_buffers(model):
     return {}
 
 
-def _run_with_shared_buffers(session, model, feed, shared_buffers):
+def _run_with_shared_buffers(session, feed, shared_buffers):
     import onnxruntime as ort
 
     binding = session.io_binding()
@@ -102,7 +102,7 @@ def _run_with_shared_buffers(session, model, feed, shared_buffers):
             binding.bind_ortvalue_input(name, shared_values[name])
         else:
             binding.bind_cpu_input(name, array)
-    output_names = [info.name for info in model.graph.output]
+    output_names = [info.name for info in session.get_outputs()]
     for name in output_names:
         if name in shared_buffers:
             binding.bind_ortvalue_output(name, shared_values[shared_buffers[name]])
@@ -156,7 +156,7 @@ def run_reference(model, feed):
     evaluator = create_reference_evaluator(model)
     shared_buffers = _get_shared_buffers(model)
     if shared_buffers:
-        outputs = _run_with_shared_buffers(evaluator, model, feed, shared_buffers)
+        outputs = _run_with_shared_buffers(evaluator, feed, shared_buffers)
     else:
         outputs = evaluator.run(None, feed)
     missing = [

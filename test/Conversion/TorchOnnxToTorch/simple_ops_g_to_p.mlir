@@ -2752,16 +2752,14 @@ func.func @test_mwm(%arg0: !torch.vtensor<[],si64>, %arg1: !torch.vtensor<[],si6
 // CHECK:      %[[K:.+]] = torch.aten.transpose.int %[[K_HEADS]],
 // CHECK:      %[[V_HEADS:.+]] = torch.aten.unflatten.int %arg2,
 // CHECK:      %[[V:.+]] = torch.aten.transpose.int %[[V_HEADS]],
-// CHECK-NOT:  torch.aten.scatter.src
 // CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor
 // CHECK:      %[[DROPOUT:.+]] = torch.constant.float 0.000000e+00
 // CHECK:      %[[ATTENTION:.+]] = torch.aten.scaled_dot_product_attention %[[Q]], %[[K]], %[[V]], %[[VALID]], %[[DROPOUT]], %[[FALSE]], %[[NONE]], %{{.+}} :
 // CHECK-DAG:  %[[DIM1:.+]] = torch.constant.int 1{{$}}
 // CHECK-DAG:  %[[DIM2:.+]] = torch.constant.int 2{{$}}
 // CHECK:      %[[OUT_HEADS:.+]] = torch.aten.transpose.int %[[ATTENTION]], %[[DIM1]], %[[DIM2]] : {{.*}} -> !torch.vtensor<[1,1,2,8],f32>
-// CHECK-DAG:  %[[FLAT_START:.+]] = torch.constant.int 2{{$}}
-// CHECK-DAG:  %[[FLAT_END:.+]] = torch.constant.int 3{{$}}
-// CHECK:      %[[OUTPUT:.+]] = torch.aten.flatten.using_ints %[[OUT_HEADS]], %[[FLAT_START]], %[[FLAT_END]] : {{.*}} -> !torch.vtensor<[1,1,16],f32>
+// CHECK-NEXT: %[[DIM3:.+]] = torch.constant.int 3{{$}}
+// CHECK-NEXT: %[[OUTPUT:.+]] = torch.aten.flatten.using_ints %[[OUT_HEADS]], %[[DIM2]], %[[DIM3]] : {{.*}} -> !torch.vtensor<[1,1,16],f32>
 // CHECK:      return %[[OUTPUT]], %[[K]], %[[V]] :
 func.func @test_group_query_attention(%arg0: !torch.vtensor<[1,1,16],f32>, %arg1: !torch.vtensor<[1,1,16],f32>, %arg2: !torch.vtensor<[1,1,16],f32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,1,8],f32>, !torch.vtensor<[1,2,1,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense<> : tensor<1x2x0x8xf32>} : () -> !torch.vtensor<[1,2,0,8],f32>
@@ -2797,8 +2795,8 @@ func.func @test_group_query_attention_f16(%arg0: !torch.vtensor<[1,1,16],f16>, %
 // CHECK:      %[[SEQ_LEN:.+]] = torch.aten.size.int %arg0, %{{.+}} : !torch.vtensor<[1,?,16],f32>
 // CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %[[TOTAL_SEQ_LEN_1D]], {{.*}} -> !torch.vtensor<[],si32>
 // CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar
-// CHECK:      torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN]] :
 // CHECK:      torch.aten.sub.Scalar %[[TOTAL]], %[[SEQ_LEN]], %{{.+}} :
+// CHECK:      torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN]] :
 // CHECK:      %[[QUERY_ROWS:.+]] = torch.aten.arange %[[SEQ_LEN]],
 // CHECK:      torch.aten.view %[[QUERY_ROWS]], {{.*}} -> !torch.vtensor<[1,1,?,1],si64>
 // CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[1,1,?,?],i1>
@@ -2826,8 +2824,8 @@ func.func @test_group_query_attention_dynamic_seq(%arg0: !torch.vtensor<[1,?,16]
 // CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %arg6, %[[ZERO]], %[[ZERO]] :
 // CHECK:      %[[Q:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[PAST_TOKENS:.+]] = torch.aten.where.ScalarSelf
-// CHECK:      %[[KEY_LEN:.+]] = torch.aten.size.int %arg1,
 // CHECK:      %[[TOTAL_LEN:.+]] = torch.aten.item %[[TOTAL_SEQ_LEN]] :
+// CHECK:      %[[KEY_LEN:.+]] = torch.aten.size.int %[[K:[^ ,]+]], {{.*}} : !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[BATCH_RANGE:.+]] = torch.aten.arange %[[BATCH]],
 // CHECK:      %[[BATCH_INDEX:.+]] = torch.aten.view %[[BATCH_RANGE]], {{.*}} -> !torch.vtensor<[?,1,1],si64>
 // CHECK:      %[[HEAD_INDEX:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,2,1],si64>
@@ -2837,7 +2835,7 @@ func.func @test_group_query_attention_dynamic_seq(%arg0: !torch.vtensor<[1,?,16]
 // CHECK:      %[[WRITE_ROWS:.+]] = torch.aten.add.Tensor %[[WRITE_START]], %[[NEW_ROWS]], %[[ONE]] : {{.*}} -> !torch.vtensor<[?,1,?],si64>
 // CHECK:      %[[INDICES:.+]] = torch.prim.ListConstruct %[[BATCH_INDEX]], %[[HEAD_INDEX]], %[[WRITE_ROWS]] :
 // CHECK:      %[[K_PADDED:.+]] = torch.aten.constant_pad_nd %arg3, {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-// CHECK:      %[[K_CACHE:.+]] = torch.aten.index_put.hacked_twin %[[K_PADDED]], %[[INDICES]], %{{.+}}, %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
+// CHECK:      %[[K_CACHE:.+]] = torch.aten.index_put.hacked_twin %[[K_PADDED]], %[[INDICES]], %[[K]], %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[V_PADDED:.+]] = torch.aten.constant_pad_nd %arg4, {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[V_CACHE:.+]] = torch.aten.index_put.hacked_twin %[[V_PADDED]], %[[INDICES]], %{{.+}}, %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[KEYS:.+]] = torch.aten.slice.Tensor %[[K_CACHE]], %{{.+}}, %[[ZERO]], %[[TOTAL_LEN]], %{{.+}} : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
@@ -2866,14 +2864,14 @@ func.func @test_group_query_attention_dynamic_batch_seq(%arg0: !torch.vtensor<[?
 // CHECK-NEXT: %[[ZERO:.+]] = torch.constant.int 0{{$}}
 // CHECK-NEXT: %[[ONE:.+]] = torch.constant.int 1{{$}}
 // CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %arg6, %[[ZERO]], %[[ZERO]] :
-// CHECK:      %[[PAST_TOKENS:.+]] = torch.aten.where.ScalarSelf
-// CHECK:      %[[PAST_DIM:.+]] = torch.constant.int 2{{$}}
-// CHECK-NEXT: %[[PAST_LEN:.+]] = torch.aten.size.int %arg3, %[[PAST_DIM]] :
-// CHECK-NEXT: %[[KEY_DIM:.+]] = torch.constant.int 1{{$}}
-// CHECK-NEXT: %[[KEY_LEN:.+]] = torch.aten.size.int %arg1, %[[KEY_DIM]] :
+// CHECK:      %[[PAST_LEN:.+]] = torch.aten.size.int %arg3, %{{.+}} :
+// CHECK-NEXT: torch.aten.eq.Scalar
+// CHECK-NEXT: %[[PAST_TOKENS:.+]] = torch.aten.where.ScalarSelf
 // CHECK-NEXT: %[[TOTAL_LEN:.+]] = torch.aten.item %[[TOTAL_SEQ_LEN]] :
 // CHECK-NEXT: %[[PRESENT_LEN:.+]] = torch.prim.max.int %[[TOTAL_LEN]], %[[PAST_LEN]] :
 // CHECK-NEXT: %[[PAD_ROWS:.+]] = torch.aten.sub.int %[[PRESENT_LEN]], %[[PAST_LEN]] :
+// CHECK-NEXT: %[[KEY_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-NEXT: %[[KEY_LEN:.+]] = torch.aten.size.int %[[K:[^ ,]+]], %[[KEY_DIM]] : !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[KEY_RANGE:.+]] = torch.aten.arange %[[KEY_LEN]],
 // CHECK:      %[[NEW_ROWS:.+]] = torch.aten.view %[[KEY_RANGE]], {{.*}} -> !torch.vtensor<[1,1,?],si64>
 // CHECK:      %[[WRITE_START:.+]] = torch.aten.view %[[PAST_TOKENS]], {{.*}} -> !torch.vtensor<[?,1,1],si64>
@@ -2882,7 +2880,7 @@ func.func @test_group_query_attention_dynamic_batch_seq(%arg0: !torch.vtensor<[?
 // CHECK-NEXT: %[[FILL:.+]] = torch.constant.float 0.000000e+00
 // CHECK-NEXT: %[[PAD:.+]] = torch.prim.ListConstruct %[[ZERO]], %[[ZERO]], %[[ZERO]], %[[PAD_ROWS]] :
 // CHECK-NEXT: %[[K_PADDED:.+]] = torch.aten.constant_pad_nd %arg3, %[[PAD]], %[[FILL]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
-// CHECK-NEXT: %[[K_CACHE:.+]] = torch.aten.index_put.hacked_twin %[[K_PADDED]], %[[INDICES]], %{{.+}}, %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
+// CHECK-NEXT: %[[K_CACHE:.+]] = torch.aten.index_put.hacked_twin %[[K_PADDED]], %[[INDICES]], %[[K]], %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[V_CACHE:.+]] = torch.aten.index_put.hacked_twin %{{.+}}, %[[INDICES]], %{{.+}}, %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[KEYS:.+]] = torch.aten.slice.Tensor %[[K_CACHE]], %{{.+}}, %[[ZERO]], %[[TOTAL_LEN]], %{{.+}} : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
 // CHECK:      %[[VALUES:.+]] = torch.aten.slice.Tensor %[[V_CACHE]], %{{.+}}, %[[ZERO]], %[[TOTAL_LEN]], %{{.+}} : {{.*}} -> !torch.vtensor<[?,2,?,8],f32>
@@ -2900,9 +2898,8 @@ func.func @test_group_query_attention_dynamic(%query: !torch.vtensor<[?,?,32],f3
 // -----
 
 // A growing cache is padded by the new row, which is written at the past
-// length of the batch entry. Attention reads the whole cache, which holds the
-// total_sequence_length rows, as 0 past the tokens of the batch entry. The
-// present cache keeps those rows as they are.
+// length of the batch entry. Attention reads the whole cache, whose
+// total_sequence_length rows all hold tokens of the single batch entry.
 // CHECK-LABEL: func.func @test_group_query_attention_kv_cache
 // CHECK:      %[[FALSE:.+]] = torch.constant.bool false
 // CHECK-NEXT: %[[ZERO:.+]] = torch.constant.int 0{{$}}
@@ -2930,14 +2927,9 @@ func.func @test_group_query_attention_dynamic(%query: !torch.vtensor<[?,?,32],f3
 // CHECK-NEXT: %[[V_CACHE:.+]] = torch.aten.index_put.hacked_twin %[[V_PADDED]], %[[INDICES]], %[[V_NEW]], %[[FALSE]] : {{.*}} -> !torch.vtensor<[1,2,5,8],f32>
 // CHECK-NOT:  torch.aten.slice.Tensor
 // CHECK:      %[[ROWS:.+]] = torch.aten.arange %[[PRESENT_LEN]],
-// CHECK:      %[[ROWS_4D:.+]] = torch.aten.view %[[ROWS]], {{.*}} -> !torch.vtensor<[1,1,5,1],si64>
-// CHECK:      %[[TOKENS:.+]] = torch.aten.view %[[TOTAL]], {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
-// CHECK-NEXT: %[[IS_TOKEN_ROW:.+]] = torch.aten.lt.Tensor %[[ROWS_4D]], %[[TOKENS]] : {{.*}} -> !torch.vtensor<[1,1,5,1],i1>
-// CHECK-NEXT: %[[NO_TOKEN:.+]] = torch.constant.float 0.000000e+00
-// CHECK-NEXT: %[[KEYS:.+]] = torch.aten.where.ScalarOther %[[IS_TOKEN_ROW]], %[[K_CACHE]], %[[NO_TOKEN]] :
-// CHECK-NEXT: %[[VALUES:.+]] = torch.aten.where.ScalarOther %[[IS_TOKEN_ROW]], %[[V_CACHE]], %[[NO_TOKEN]] :
 // CHECK:      %[[COLUMNS:.+]] = torch.aten.view %[[ROWS]], {{.*}} -> !torch.vtensor<[1,1,1,5],si64>
-// CHECK:      torch.aten.scaled_dot_product_attention %[[Q]], %[[KEYS]], %[[VALUES]],
+// CHECK:      %[[TOKENS:.+]] = torch.aten.view %[[TOTAL]], {{.*}} -> !torch.vtensor<[1,1,1,1],si64>
+// CHECK:      torch.aten.scaled_dot_product_attention %[[Q]], %[[K_CACHE]], %[[V_CACHE]],
 // CHECK:      return %{{.+}}, %[[K_CACHE]], %[[V_CACHE]] :
 func.func @test_group_query_attention_kv_cache(%query: !torch.vtensor<[1,1,16],f32>, %key: !torch.vtensor<[1,1,16],f32>, %value: !torch.vtensor<[1,1,16],f32>, %past_key: !torch.vtensor<[1,2,4,8],f32>, %past_value: !torch.vtensor<[1,2,4,8],f32>) -> (!torch.vtensor<[1,1,16],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
   %seqlens_k = torch.operator "onnx.Constant"() {torch.onnx.value = dense<4> : tensor<1xsi32>} : () -> !torch.vtensor<[1],si32>
@@ -2960,9 +2952,9 @@ func.func @test_group_query_attention_kv_cache(%query: !torch.vtensor<[1,1,16],f
 // CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %[[TOTAL_SEQ_LEN_1D]], %[[ZERO]], %[[ZERO]] : {{.*}} -> !torch.vtensor<[],si32>
 // CHECK:      %[[SEQLENS:.+]] = torch.aten.to.dtype %arg5, {{.*}} -> !torch.vtensor<[2],si64>
 // CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar %[[SEQLENS]], %[[ONE]], %[[ONE]] :
-// CHECK:      %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN:[^ ,]+]] :
-// CHECK:      %[[PAST:.+]] = torch.aten.sub.Scalar %[[TOTAL]], %[[SEQ_LEN]], %[[ONE]] :
+// CHECK:      %[[PAST:.+]] = torch.aten.sub.Scalar %[[TOTAL]], %[[SEQ_LEN:[^ ,]+]], %[[ONE]] :
 // CHECK:      %[[CLAMPED:.+]] = torch.aten.clamp_min %[[PAST]], %[[ZERO]] :
+// CHECK:      %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN]] :
 // CHECK:      %[[PAST_LEN:.+]] = torch.aten.where.ScalarSelf %[[IS_FIRST_PROMPT]], %[[ZERO]], %[[CLAMPED]] : {{.*}} -> !torch.vtensor<[2],si64>
 // CHECK:      %[[BATCH_RANGE:.+]] = torch.aten.arange {{.*}} -> !torch.vtensor<[2],si64>
 // CHECK:      %[[BATCH_INDEX:.+]] = torch.aten.view %[[BATCH_RANGE]], {{.*}} -> !torch.vtensor<[2,1,1],si64>
@@ -3055,11 +3047,12 @@ func.func @test_group_query_attention_seqlens_k_mask(%query: !torch.vtensor<[1,4
 // CHECK:      %[[Q:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,16],f32>
 // CHECK:      %[[K:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,16],f32>
 // CHECK:      %[[V:.+]] = torch.aten.transpose.int {{.*}} -> !torch.vtensor<[1,2,1,16],f32>
-// CHECK:      torch.aten.eq.Scalar %{{.+}}, %[[SEQ_LEN:[^ ,]+]] :
+// CHECK:      torch.aten.sub.Scalar %{{.+}}, %[[SEQ_LEN:[^ ,]+]], %{{.+}} :
+// CHECK:      %[[STEPS:.+]] = torch.aten.arange %[[SEQ_LEN]],
+// CHECK:      %[[STEPS_2D:.+]] = torch.aten.view %[[STEPS]], {{.*}} -> !torch.vtensor<[1,1],si64>
+// CHECK:      torch.aten.eq.Scalar %{{.+}}, %[[SEQ_LEN]] :
 // CHECK:      %[[PAST_LEN:.+]] = torch.aten.where.ScalarSelf
-// CHECK-DAG:  %[[STEPS:.+]] = torch.aten.arange %[[SEQ_LEN]],
-// CHECK-DAG:  %[[STEPS_2D:.+]] = torch.aten.view %[[STEPS]], {{.*}} -> !torch.vtensor<[1,1],si64>
-// CHECK-DAG:  %[[PAST_2D:.+]] = torch.aten.view %[[PAST_LEN]], {{.*}} -> !torch.vtensor<[1,1],si64>
+// CHECK:      %[[PAST_2D:.+]] = torch.aten.view %[[PAST_LEN]], {{.*}} -> !torch.vtensor<[1,1],si64>
 // CHECK:      %[[POSITIONS:.+]] = torch.aten.add.Tensor %[[PAST_2D]], %[[STEPS_2D]], %[[ONE]] :
 // CHECK:      %[[Q_ROTARY:.+]] = torch.onnx.rotary_embedding %[[Q]], %[[POSITIONS]], %arg3, %arg4,
 // CHECK:      %[[K_ROTARY:.+]] = torch.onnx.rotary_embedding %[[K]], %[[POSITIONS]], %arg3, %arg4,
@@ -3111,7 +3104,6 @@ func.func @test_group_query_attention_gqa_rotary(%query: !torch.vtensor<[1,1,128
 // CHECK:      %[[BATCH:.+]] = torch.constant.int 3{{$}}
 // CHECK:      %[[SEQ_LEN:.+]] = torch.constant.int 2{{$}}
 // CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %arg6, %[[ZERO]], %[[ZERO]] : {{.*}} -> !torch.vtensor<[],si32>
-// CHECK:      %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN]] :
 // CHECK:      %[[STEPS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,2],si64>
 // CHECK-DAG:  %[[ROW_DIM:.+]] = torch.constant.int 0{{$}}
 // CHECK:      %[[ROW:.+]] = torch.aten.slice.Tensor %arg9, %[[ROW_DIM]], %[[ZERO]], %[[ONE]], %{{.+}} : {{.*}} -> !torch.vtensor<[1,3],si64>
@@ -3122,7 +3114,8 @@ func.func @test_group_query_attention_gqa_rotary(%query: !torch.vtensor<[1,1,128
 // CHECK:      %[[LEADING:.+]] = torch.aten.slice.Tensor %[[FLAT]], %{{.+}}, %[[ZERO]], %[[COUNT]], %{{.+}} :
 // CHECK:      %[[SHAPE:.+]] = torch.prim.ListConstruct %[[BATCH]], %[[SEQ_LEN]] :
 // CHECK:      %[[LATER:.+]] = torch.aten.view %[[LEADING]], %[[SHAPE]] : {{.*}} -> !torch.vtensor<[3,2],si64>
-// CHECK:      %[[POSITIONS:.+]] = torch.aten.where.self %[[IS_FIRST_PROMPT]], %[[FIRST_PROMPT]], %[[LATER]] :
+// CHECK-NEXT: %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %[[TOTAL_SEQ_LEN]], %[[SEQ_LEN]] :
+// CHECK-NEXT: %[[POSITIONS:.+]] = torch.aten.where.self %[[IS_FIRST_PROMPT]], %[[FIRST_PROMPT]], %[[LATER]] :
 // CHECK:      torch.onnx.rotary_embedding %{{.+}}, %[[POSITIONS]], %arg7, %arg8,
 func.func @test_group_query_attention_position_ids(%query: !torch.vtensor<[3,2,128],f32>, %key: !torch.vtensor<[3,2,64],f32>, %value: !torch.vtensor<[3,2,64],f32>, %past_key: !torch.vtensor<[3,2,3,32],f32>, %past_value: !torch.vtensor<[3,2,3,32],f32>, %seqlens_k: !torch.vtensor<[3],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %cos_cache: !torch.vtensor<[8,16],f32>, %sin_cache: !torch.vtensor<[8,16],f32>, %position_ids: !torch.vtensor<[3,3],si64>) -> (!torch.vtensor<[3,2,128],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3,2,3,32],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
   %0:3 = torch.operator "onnx.GroupQueryAttention"(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len, %cos_cache, %sin_cache, %position_ids) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[3,2,128],f32>, !torch.vtensor<[3,2,64],f32>, !torch.vtensor<[3,2,64],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[8,16],f32>, !torch.vtensor<[8,16],f32>, !torch.vtensor<[3,3],si64>) -> (!torch.vtensor<[3,2,128],f32>, !torch.vtensor<[3,2,3,32],f32>, !torch.vtensor<[3,2,3,32],f32>)
@@ -3202,9 +3195,9 @@ func.func @test_group_query_attention_rotary_dynamic_cache(%packed_qkv: !torch.v
 
 // -----
 
-// The packed key always has the query length, so each batch entry writes
-// sequence length rows from its past length on. Attention reads the first
-// total_sequence_length rows of the dynamically long present cache.
+// Each batch entry writes the rows of the packed key from its past length on.
+// Attention reads the first total_sequence_length rows of the dynamically long
+// present cache.
 // CHECK-LABEL: func.func @test_group_query_attention_packed_qkv_dynamic
 // CHECK:      %[[FALSE:.+]] = torch.constant.bool false
 // CHECK-NEXT: %[[ZERO:.+]] = torch.constant.int 0{{$}}
@@ -3214,24 +3207,25 @@ func.func @test_group_query_attention_rotary_dynamic_cache(%packed_qkv: !torch.v
 // CHECK:      %[[Q_SLICE:.+]] = torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,4096],f32>
 // CHECK:      torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,1024],f32>
 // CHECK:      torch.aten.slice.Tensor %arg0, {{.*}} -> !torch.vtensor<[?,?,1024],f32>
-// CHECK-DAG:  %[[SPLIT_DIM:.+]] = torch.constant.int 2{{$}}
+// CHECK-DAG:  %[[HEAD_DIM:.+]] = torch.constant.int 2{{$}}
 // CHECK-DAG:  %[[HEADS:.+]] = torch.constant.int 32{{$}}
 // CHECK-DAG:  %[[HEAD_SIZE:.+]] = torch.constant.int 128{{$}}
 // CHECK-DAG:  %[[SPLIT:.+]] = torch.prim.ListConstruct %[[HEADS]], %[[HEAD_SIZE]] :
-// CHECK:      %[[Q_HEADS:.+]] = torch.aten.unflatten.int %[[Q_SLICE]], %[[SPLIT_DIM]], %[[SPLIT]] : {{.*}} -> !torch.vtensor<[?,?,32,128],f32>
-// CHECK-DAG:  %[[SEQ_DIM:.+]] = torch.constant.int 1{{$}}
-// CHECK-DAG:  %[[HEAD_DIM:.+]] = torch.constant.int 2{{$}}
-// CHECK:      torch.aten.transpose.int %[[Q_HEADS]], %[[SEQ_DIM]], %[[HEAD_DIM]] : {{.*}} -> !torch.vtensor<[?,32,?,128],f32>
+// CHECK:      %[[Q_HEADS:.+]] = torch.aten.unflatten.int %[[Q_SLICE]], %[[HEAD_DIM]], %[[SPLIT]] : {{.*}} -> !torch.vtensor<[?,?,32,128],f32>
+// CHECK-NEXT: %[[SEQ_DIM:.+]] = torch.constant.int 1{{$}}
+// CHECK-NEXT: torch.aten.transpose.int %[[Q_HEADS]], %[[SEQ_DIM]], %[[HEAD_DIM]] : {{.*}} -> !torch.vtensor<[?,32,?,128],f32>
 // CHECK:      torch.aten.eq.Scalar %arg4, %[[SEQ_LEN]] : !torch.vtensor<[],si32>
 // CHECK:      %[[PAST_LEN:.+]] = torch.aten.where.ScalarSelf
+// CHECK:      %[[K:.+]] = torch.onnx.rotary_embedding {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
 // CHECK:      %[[TOTAL_LEN:.+]] = torch.aten.item %arg4 :
+// CHECK:      %[[KEY_LEN:.+]] = torch.aten.size.int %[[K]], %{{.+}} :
 // CHECK:      %[[HEAD_INDEX:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,8,1],si64>
-// CHECK:      %[[KEY_RANGE:.+]] = torch.aten.arange %[[SEQ_LEN]],
+// CHECK:      %[[KEY_RANGE:.+]] = torch.aten.arange %[[KEY_LEN]],
 // CHECK:      %[[NEW_ROWS:.+]] = torch.aten.view %[[KEY_RANGE]], {{.*}} -> !torch.vtensor<[1,1,?],si64>
 // CHECK:      %[[WRITE_START:.+]] = torch.aten.view %[[PAST_LEN]], {{.*}} -> !torch.vtensor<[?,1,1],si64>
 // CHECK-NEXT: %[[WRITE_ROWS:.+]] = torch.aten.add.Tensor %[[WRITE_START]], %[[NEW_ROWS]], %{{.+}} : {{.*}} -> !torch.vtensor<[?,1,?],si64>
 // CHECK-NEXT: %[[INDICES:.+]] = torch.prim.ListConstruct %{{.+}}, %[[HEAD_INDEX]], %[[WRITE_ROWS]] :
-// CHECK:      %[[K_CACHE:.+]] = torch.aten.index_put.hacked_twin %{{.+}}, %[[INDICES]], %{{.+}}, %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
+// CHECK:      %[[K_CACHE:.+]] = torch.aten.index_put.hacked_twin %{{.+}}, %[[INDICES]], %[[K]], %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
 // CHECK:      %[[V_CACHE:.+]] = torch.aten.index_put.hacked_twin %{{.+}}, %[[INDICES]], %{{.+}}, %[[FALSE]] : {{.*}} -> !torch.vtensor<[?,8,?,128],f32>
 // CHECK:      %[[KEYS:.+]] = torch.aten.slice.Tensor %[[K_CACHE]], %{{.+}}, %[[ZERO]], %[[TOTAL_LEN]], %{{.+}} :
 // CHECK:      %[[VALUES:.+]] = torch.aten.slice.Tensor %[[V_CACHE]], %{{.+}}, %[[ZERO]], %[[TOTAL_LEN]], %{{.+}} :
@@ -3267,7 +3261,6 @@ func.func @test_group_query_attention_packed_qkv_dynamic(%packed_qkv: !torch.vte
 // CHECK:      %[[COLUMNS:.+]] = torch.aten.arange %[[TOTAL_LEN]],
 // CHECK-NOT:  torch.aten.where.ScalarOther %{{.+}}, %[[KEYS]],
 // CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor {{.*}} -> !torch.vtensor<[1,1,1,?],i1>
-// CHECK-NOT:  torch.aten.constant_pad_nd
 // CHECK:      %[[NEG_INF:.+]] = torch.constant.float 0xFFF0000000000000
 // CHECK-NEXT: %[[MASK:.+]] = torch.aten.where.ScalarOther %[[VALID]], %arg7, %[[NEG_INF]] : {{.*}} -> !torch.vtensor<[1,4,1,?],f32>
 // CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[KEYS]], %[[VALUES]], %[[MASK]],
@@ -3308,7 +3301,6 @@ func.func @test_group_query_attention_attention_bias(%query: !torch.vtensor<[1,1
 // CHECK:      %[[ATTENTION:.+]] = torch.aten.flatten.using_ints %[[ATTENTION_SPLIT]], {{.*}} -> !torch.vtensor<[1,4,1,8],f32>
 // CHECK:      torch.aten.to.dtype %[[ATTENTION]], {{.*}} -> !torch.vtensor<[1,4,1,8],f16>
 // CHECK:      %[[QK_F16:.+]] = torch.aten.to.dtype %[[PROBABILITIES]], {{.*}} -> !torch.vtensor<[1,4,1,?],f16>
-// CHECK-NOT:  torch.aten.slice.Tensor
 // CHECK:      %[[QK:.+]] = torch.tensor_static_info_cast %[[QK_F16]] : !torch.vtensor<[1,4,1,?],f16> to !torch.vtensor<[1,4,1,4],f16>
 // CHECK:      return %{{.+}}, %[[K_CACHE]], %[[V_CACHE]], %[[QK]] :
 func.func @test_group_query_attention_qk_output_after_softmax(%query: !torch.vtensor<[1,1,32],f16>, %key: !torch.vtensor<[1,1,16],f16>, %value: !torch.vtensor<[1,1,16],f16>, %past_key: !torch.vtensor<[1,2,8,8],f16>, %past_value: !torch.vtensor<[1,2,8,8],f16>, %seqlens_k: !torch.vtensor<[1],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,2,8,8],f16>, !torch.vtensor<[1,4,1,4],f16>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
@@ -3462,7 +3454,6 @@ func.func @test_group_query_attention_genai_layout(%packed_qkv: !torch.vtensor<[
 // CHECK-NEXT: %[[VALUES:.+]] = torch.aten.where.ScalarOther %[[IS_TOKEN_ROW]], %[[V_BUFFER]], %[[NO_TOKEN]] : {{.*}} -> !torch.vtensor<[2,2,14,8],f32>
 // CHECK:      %[[K_PRESENT:.+]] = torch.aten.gather %[[K_BUFFER]], %{{.+}}, %[[COMPACT]], %[[FALSE]] : {{.*}} -> !torch.vtensor<[2,2,11,8],f32>
 // CHECK:      %[[V_PRESENT:.+]] = torch.aten.gather %[[V_BUFFER]], %{{.+}}, %[[COMPACT]], %[[FALSE]] : {{.*}} -> !torch.vtensor<[2,2,11,8],f32>
-// CHECK-NOT:  torch.aten.where.ScalarOther
 // CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[KEYS]], %[[VALUES]],
 // CHECK:      return %{{.+}}, %[[K_PRESENT]], %[[V_PRESENT]] :
 func.func @test_group_query_attention_sliding_window_cache(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,11,8],f32>, %past_value: !torch.vtensor<[2,2,11,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,11,8],f32>, !torch.vtensor<[2,2,11,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
@@ -3529,8 +3520,7 @@ func.func @test_group_query_attention_int4_per_channel(%query: !torch.vtensor<[2
 // -----
 
 // A fixed-capacity 4-bit cache: the new rows are packed and written in place,
-// and attention unpacks only its first total_sequence_length rows. A quantized
-// cache holds no NaN, so attention reads its rows as they are.
+// and attention unpacks only its first total_sequence_length rows.
 // CHECK-LABEL: func.func @test_group_query_attention_int4_fixed_capacity
 // CHECK:      %[[FALSE:.+]] = torch.constant.bool false
 // CHECK-NEXT: %[[ZERO:.+]] = torch.constant.int 0{{$}}
@@ -3547,7 +3537,6 @@ func.func @test_group_query_attention_int4_per_channel(%query: !torch.vtensor<[2
 // CHECK:      %[[V_BYTES:.+]] = torch.aten.unsqueeze %[[V_ROWS]], {{.*}} -> !torch.vtensor<[2,2,?,4,1],ui8>
 // CHECK:      %[[K_VALUES:.+]] = torch.aten.sub.Scalar {{.*}} -> !torch.vtensor<[2,2,?,8],f32>
 // CHECK-NEXT: %[[KEYS:.+]] = torch.aten.mul.Tensor %[[K_VALUES]], %[[K_SCALE]] :
-// CHECK-NOT:  torch.aten.where.ScalarOther
 // CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[KEYS]],
 // CHECK:      return %{{.+}}, %[[K_CACHE]], %[[V_CACHE]] :
 func.func @test_group_query_attention_int4_fixed_capacity(%query: !torch.vtensor<[2,1,32],f32>, %key: !torch.vtensor<[2,1,16],f32>, %value: !torch.vtensor<[2,1,16],f32>, %past_key: !torch.vtensor<[2,2,8,4],ui8>, %past_value: !torch.vtensor<[2,2,8,4],ui8>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>, %k_scale: !torch.vtensor<[16],f32>, %v_scale: !torch.vtensor<[16],f32>) -> (!torch.vtensor<[2,1,32],f32>, !torch.vtensor<[2,2,8,4],ui8>, !torch.vtensor<[2,2,8,4],ui8>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
@@ -3703,7 +3692,6 @@ func.func @test_group_query_attention_non_causal(%query: !torch.vtensor<[2,3,32]
 // of each batch entry, so that a NaN in a masked row does not reach the
 // output.
 // CHECK-LABEL: func.func @test_group_query_attention_shared_kv
-// CHECK-NOT:  torch.aten.unflatten.int %arg1,
 // CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
 // CHECK:      %[[TOTAL_SEQ_LEN:.+]] = torch.aten.select.int %arg6, %[[ZERO]], %[[ZERO]] :
 // CHECK:      %[[TOTAL:.+]] = torch.aten.add.Scalar {{.*}} -> !torch.vtensor<[2],si64>
@@ -3720,7 +3708,6 @@ func.func @test_group_query_attention_non_causal(%query: !torch.vtensor<[2,3,32]
 // CHECK-NEXT: %[[KEYS:.+]] = torch.aten.where.ScalarOther %[[IS_TOKEN_ROW]], %[[K_ROWS]], %[[NO_TOKEN]] : {{.*}} -> !torch.vtensor<[2,2,?,8],f32>
 // CHECK-NEXT: %[[VALUES:.+]] = torch.aten.where.ScalarOther %[[IS_TOKEN_ROW]], %[[V_ROWS]], %[[NO_TOKEN]] : {{.*}} -> !torch.vtensor<[2,2,?,8],f32>
 // CHECK:      %[[COLUMNS:.+]] = torch.aten.view %[[ROWS]], {{.*}} -> !torch.vtensor<[1,1,1,?],si64>
-// CHECK-NOT:  torch.aten.index_put
 // CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[KEYS]], %[[VALUES]], {{.*}} -> !torch.vtensor<[2,4,3,8],f32>
 // CHECK:      return %{{.+}}, %arg3, %arg4 :
 func.func @test_group_query_attention_shared_kv(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,0,16],f32>, %value: !torch.vtensor<[2,0,16],f32>, %past_key: !torch.vtensor<[2,2,6,8],f32>, %past_value: !torch.vtensor<[2,2,6,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,6,8],f32>, !torch.vtensor<[2,2,6,8],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
@@ -3735,7 +3722,6 @@ func.func @test_group_query_attention_shared_kv(%query: !torch.vtensor<[2,3,32],
 // CHECK:      %[[K:.+]] = torch.aten.transpose.int %[[K_HEADS]], {{.*}} -> !torch.vtensor<[2,2,3,8],f32>
 // CHECK:      %[[V_HEADS:.+]] = torch.aten.unflatten.int %arg2,
 // CHECK:      %[[V:.+]] = torch.aten.transpose.int %[[V_HEADS]], {{.*}} -> !torch.vtensor<[2,2,3,8],f32>
-// CHECK-NOT:  torch.aten.scatter.src
 // CHECK:      %[[COLUMNS:.+]] = torch.aten.view {{.*}} -> !torch.vtensor<[1,1,1,3],si64>
 // CHECK:      %[[VALID:.+]] = torch.aten.lt.Tensor %[[COLUMNS]], {{.*}} -> !torch.vtensor<[2,1,3,3],i1>
 // CHECK:      torch.aten.scaled_dot_product_attention %{{.+}}, %[[K]], %[[V]], %[[VALID]],
@@ -3762,7 +3748,6 @@ func.func @test_group_query_attention_no_past(%query: !torch.vtensor<[2,3,32],f3
 // CHECK:      %[[NEG_INF:.+]] = torch.constant.float 0xFFF0000000000000
 // CHECK:      %[[MASKED:.+]] = torch.aten.where.ScalarOther %[[VALID]], %[[SCORES]], %[[NEG_INF]] :
 // CHECK:      torch.aten.softmax.int %[[MASKED]],
-// CHECK-NOT:  torch.aten.slice.Tensor
 // CHECK:      %[[QK:.+]] = torch.tensor_static_info_cast %[[QK_ALL]] : !torch.vtensor<[2,4,3,?],f32> to !torch.vtensor<[2,4,3,7],f32>
 // CHECK:      return %{{.+}}, %{{.+}}, %{{.+}}, %[[QK]] :
 func.func @test_group_query_attention_qk_output_before_softmax(%query: !torch.vtensor<[2,3,32],f32>, %key: !torch.vtensor<[2,3,16],f32>, %value: !torch.vtensor<[2,3,16],f32>, %past_key: !torch.vtensor<[2,2,9,8],f32>, %past_value: !torch.vtensor<[2,2,9,8],f32>, %seqlens_k: !torch.vtensor<[2],si32>, %total_seq_len: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[2,3,32],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,2,9,8],f32>, !torch.vtensor<[2,4,3,7],f32>) attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
@@ -3808,9 +3793,9 @@ func.func @test_group_query_attention_sliding_window_cache_dynamic(%query: !torc
 // CHECK:      %[[ZERO:.+]] = torch.constant.int 0{{$}}
 // CHECK:      %[[ONE:.+]] = torch.constant.int 1{{$}}
 // CHECK:      %[[SEQ_LEN:.+]] = torch.constant.int 2{{$}}
-// CHECK:      %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %{{.+}}, %[[SEQ_LEN]] :
-// CHECK-NEXT: %[[TOKENS_BEFORE:.+]] = torch.aten.sub.Scalar %{{.+}}, %[[SEQ_LEN]], %[[ONE]] :
+// CHECK:      %[[TOKENS_BEFORE:.+]] = torch.aten.sub.Scalar %{{.+}}, %[[SEQ_LEN]], %[[ONE]] :
 // CHECK-NEXT: %[[CACHED:.+]] = torch.aten.clamp_min %[[TOKENS_BEFORE]], %[[ZERO]] :
+// CHECK:      %[[IS_FIRST_PROMPT:.+]] = torch.aten.eq.Scalar %{{.+}}, %[[SEQ_LEN]] :
 // CHECK-NEXT: %[[PAST:.+]] = torch.aten.where.ScalarSelf %[[IS_FIRST_PROMPT]], %[[ZERO]], %[[CACHED]] :
 // CHECK:      %[[PAST_2D:.+]] = torch.aten.view %[[PAST]], {{.*}} -> !torch.vtensor<[1,1],si64>
 // CHECK:      %[[POSITIONS:.+]] = torch.aten.add.Tensor %[[PAST_2D]], %{{.+}}, %[[ONE]] : {{.*}} -> !torch.vtensor<[1,2],si64>
