@@ -1689,6 +1689,67 @@ func.func @torch.aten.broadcast_tensors(%arg0: !torch.vtensor<[1,3],f32>, %arg1:
 
 // -----
 
+// A size of 1 broadcasts to 0.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$empty
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[1,3],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[0,1],f32>
+// CHECK-DAG: %[[INT0:.*]] = torch.constant.int 0
+// CHECK-DAG: %[[INT3:.*]] = torch.constant.int 3
+// CHECK-DAG: %[[TRUE:.*]] = torch.constant.bool true
+// CHECK: torch.runtime.assert %[[TRUE]], "tensors are not broadcast compatible"
+// CHECK: torch.runtime.assert %[[TRUE]], "tensors are not broadcast compatible"
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[INT0]], %[[INT3]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: %[[B0:.*]] = torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[1,3],f32>, !torch.list<int> -> !torch.vtensor<[0,3],f32>
+// CHECK: %[[B1:.*]] = torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[0,1],f32>, !torch.list<int> -> !torch.vtensor<[0,3],f32>
+func.func @torch.aten.broadcast_tensors$empty(%arg0: !torch.vtensor<[1,3],f32>, %arg1: !torch.vtensor<[0,1],f32>) -> !torch.list<vtensor<[0,3], f32>>  {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[1,3],f32>, !torch.vtensor<[0,1],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[0,3],f32>>
+  return %1 : !torch.list<vtensor<[0,3],f32>>
+}
+
+// -----
+
+// A known size other than 1 gives the broadcast size, also after a dynamic size,
+// which must then be that size or 1.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$dynamic_then_static
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[?,3],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[5,1],f32>
+// CHECK-DAG: %[[INT5:.*]] = torch.constant.int 5
+// CHECK-DAG: %[[INT1:.*]] = torch.constant.int 1
+// CHECK-DAG: %[[INT3:.*]] = torch.constant.int 3
+// CHECK: %[[SIZE:.*]] = torch.aten.size.int %[[ARG0]]
+// CHECK: torch.aten.eq.int %[[SIZE]], %[[INT5]]
+// CHECK: torch.aten.eq.int %[[SIZE]], %[[INT1]]
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[INT5]], %[[INT3]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[?,3],f32>, !torch.list<int> -> !torch.vtensor<[5,3],f32>
+// CHECK: torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[5,1],f32>, !torch.list<int> -> !torch.vtensor<[5,3],f32>
+func.func @torch.aten.broadcast_tensors$dynamic_then_static(%arg0: !torch.vtensor<[?,3],f32>, %arg1: !torch.vtensor<[5,1],f32>) -> !torch.list<vtensor<[5,3],f32>> {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[?,3],f32>, !torch.vtensor<[5,1],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[5,3],f32>>
+  return %1 : !torch.list<vtensor<[5,3],f32>>
+}
+
+// -----
+
+// A known size of 1 gives way to a later dynamic size, and a known size other
+// than 1 gives the broadcast size, which the dynamic size must then be or 1.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$static_then_dynamic
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[1,5],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[?,?],f32>
+// CHECK-DAG: %[[INT0:.*]] = torch.constant.int 0
+// CHECK-DAG: %[[INT5:.*]] = torch.constant.int 5
+// CHECK: %[[SIZE:.*]] = torch.aten.size.int %[[ARG1]], %[[INT0]]
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[SIZE]], %[[INT5]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[1,5],f32>, !torch.list<int> -> !torch.vtensor<[?,5],f32>
+// CHECK: torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[?,?],f32>, !torch.list<int> -> !torch.vtensor<[?,5],f32>
+func.func @torch.aten.broadcast_tensors$static_then_dynamic(%arg0: !torch.vtensor<[1,5],f32>, %arg1: !torch.vtensor<[?,?],f32>) -> !torch.list<vtensor<[?,5],f32>> {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[1,5],f32>, !torch.vtensor<[?,?],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[?,5],f32>>
+  return %1 : !torch.list<vtensor<[?,5],f32>>
+}
+
+// -----
+
 // CHECK-LABEL: func @channel_shuffle
 func.func @channel_shuffle(%arg0: !torch.vtensor<[1,8,4,4],f32>) -> !torch.vtensor<[1,8,4,4],f32> attributes {torch.assume_strict_symbolic_shapes} {
   %int4 = torch.constant.int 4
@@ -1914,13 +1975,20 @@ func.func @bool_mask_dim_mismatch(%input: !torch.vtensor<[4,4],f32>,
 // -----
 
 // Mixed integer and bool indices: the bool slot is expanded to an integer index
-// tensor; the integer slot is passed through unchanged.
+// tensor, which broadcasts against the integer index, so that a single true
+// element repeats. The integer slot is passed through unchanged.
 // CHECK-LABEL: func.func @mixed_int_and_bool(
 // CHECK:         torch.aten.cumsum
 // CHECK:         torch.aten.scatter_add
 // CHECK:         torch.aten.slice.Tensor
-// CHECK:         [[EXPANDED:%.*]] = torch.aten.view
-// CHECK:         [[LIST:%.*]] = torch.prim.ListConstruct %arg1, [[EXPANDED]] : (!torch.vtensor<[3],si64>, !torch.vtensor<[?],si64>)
+// CHECK:         [[EXPANDED:%.*]] = torch.aten.squeeze.dim
+// CHECK:         torch.runtime.assert {{.*}}, "tensors are not broadcast compatible"
+// CHECK:         [[POSITIONS:%.*]] = torch.aten.arange.start_step %int0, %int3, %int1
+// CHECK:         [[IS_NOT_ONE:%.*]] = torch.aten.ne.int {{.*}}, %int1
+// CHECK:         [[SCALE:%.*]] = torch.aten.Int.bool [[IS_NOT_ONE]]
+// CHECK:         [[COLUMN_POSITIONS:%.*]] = torch.aten.mul.Scalar [[POSITIONS]], [[SCALE]]
+// CHECK:         [[BROADCAST:%.*]] = torch.aten.index_select [[EXPANDED]], %int0, [[COLUMN_POSITIONS]] : {{.*}} -> !torch.vtensor<[3],si64>
+// CHECK:         [[LIST:%.*]] = torch.prim.ListConstruct %arg1, [[BROADCAST]] : (!torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>)
 // CHECK-NOT:     torch.aten.index_put
 // CHECK:         torch.aten.index_put.hacked_twin {{.*}}, [[LIST]]
 func.func @mixed_int_and_bool(%input: !torch.vtensor<[5,5],f32>,
@@ -1934,6 +2002,114 @@ func.func @mixed_int_and_bool(%input: !torch.vtensor<[5,5],f32>,
       : !torch.vtensor<[5,5],f32>, !torch.list<optional<vtensor>>, !torch.vtensor<[3],f32>, !torch.bool
       -> !torch.vtensor<[5,5],f32>
   return %result : !torch.vtensor<[5,5],f32>
+}
+
+// -----
+
+// With dynamic sizes, the mask coordinates broadcast to the size other than 1.
+// CHECK-LABEL: func.func @index_tensor_bool_mask_and_dynamic_index(
+// CHECK:         [[COL:%.*]] = torch.aten.squeeze.dim
+// CHECK:         [[IDX_SIZE:%.*]] = torch.aten.size.int %arg2, %int0
+// CHECK:         [[COL_SIZE:%.*]] = torch.aten.size.int [[COL]], %int0
+// CHECK:         [[IDX_IS_ONE:%.*]] = torch.aten.eq.int [[IDX_SIZE]], %int1
+// CHECK:         [[DELTA:%.*]] = torch.aten.sub.int [[COL_SIZE]], [[IDX_SIZE]]
+// CHECK:         [[SCALE:%.*]] = torch.aten.Int.bool [[IDX_IS_ONE]]
+// CHECK:         [[OFFSET:%.*]] = torch.aten.mul.int [[DELTA]], [[SCALE]]
+// CHECK:         [[SIZE:%.*]] = torch.aten.add.int [[IDX_SIZE]], [[OFFSET]]
+// CHECK:         torch.aten.arange.start_step %int0, [[SIZE]], %int1
+// CHECK:         [[BROADCAST:%.*]] = torch.aten.index_select [[COL]]
+// CHECK:         [[LIST:%.*]] = torch.prim.ListConstruct [[BROADCAST]], %arg2
+// CHECK:         torch.aten.index.Tensor_hacked_twin %arg0, [[LIST]] {{.*}} -> !torch.vtensor<[?],f32>
+func.func @index_tensor_bool_mask_and_dynamic_index(%input: !torch.vtensor<[4,5],f32>,
+                                                    %mask: !torch.vtensor<[4],i1>,
+                                                    %idx: !torch.vtensor<[?],si64>) -> !torch.vtensor<[?],f32> {
+  %indices = torch.prim.ListConstruct %mask, %idx
+      : (!torch.vtensor<[4],i1>, !torch.vtensor<[?],si64>) -> !torch.list<optional<vtensor>>
+  %result = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[4,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[?],f32>
+  return %result : !torch.vtensor<[?],f32>
+}
+
+// -----
+
+// No indices, which PyTorch rejects.
+// CHECK-LABEL: func.func @index_tensor_no_decompose_no_indices(
+// CHECK:         torch.aten.index.Tensor %arg0
+func.func @index_tensor_no_decompose_no_indices(%input: !torch.vtensor<[6,5],f32>) -> !torch.vtensor<[6,5],f32> {
+  %indices = torch.prim.ListConstruct : () -> !torch.list<optional<vtensor>>
+  %result = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[6,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[6,5],f32>
+  return %result : !torch.vtensor<[6,5],f32>
+}
+
+// -----
+
+// More indices than input dims, which PyTorch rejects.
+// CHECK-LABEL: func.func @index_tensor_no_decompose_too_many_indices(
+// CHECK:         torch.aten.index.Tensor %arg0
+func.func @index_tensor_no_decompose_too_many_indices(%input: !torch.vtensor<[6,5],f32>,
+                                                      %idx: !torch.vtensor<[3],si64>) -> !torch.vtensor<[6,3],f32> {
+  %none = torch.constant.none
+  %indices = torch.prim.ListConstruct %none, %idx, %idx
+      : (!torch.none, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>) -> !torch.list<optional<vtensor>>
+  %result = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[6,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[6,3],f32>
+  return %result : !torch.vtensor<[6,3],f32>
+}
+
+// -----
+
+// A full-rank bool mask expands into one integer index per mask dim.
+// CHECK-LABEL: func.func @index_tensor_bool_mask(
+// CHECK:         torch.aten.cumsum
+// CHECK:         [[COL0:%.*]] = torch.aten.squeeze.dim
+// CHECK:         [[COL1:%.*]] = torch.aten.squeeze.dim
+// CHECK:         [[LIST:%.*]] = torch.prim.ListConstruct [[COL0]], [[COL1]]
+// CHECK:         torch.aten.index.Tensor_hacked_twin %arg0, [[LIST]] {{.*}} -> !torch.vtensor<[?],f32>
+func.func @index_tensor_bool_mask(%input: !torch.vtensor<[4,5],f32>,
+                                  %mask: !torch.vtensor<[4,5],i1>) -> !torch.vtensor<[?],f32> {
+  %indices = torch.prim.ListConstruct %mask
+      : (!torch.vtensor<[4,5],i1>) -> !torch.list<optional<vtensor>>
+  %result = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[4,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[?],f32>
+  return %result : !torch.vtensor<[?],f32>
+}
+
+// -----
+
+// A bool mask after a None index covers the input dims from its position on.
+// CHECK-LABEL: func.func @index_tensor_bool_mask_after_none(
+// CHECK:         torch.aten.cumsum
+// CHECK:         [[COL0:%.*]] = torch.aten.squeeze.dim
+// CHECK:         [[COL1:%.*]] = torch.aten.squeeze.dim
+// CHECK:         [[DIM0:%.*]] = torch.aten.unsqueeze {{.*}} -> !torch.vtensor<[2,1],si64>
+// CHECK:         [[LIST:%.*]] = torch.prim.ListConstruct [[DIM0]], [[COL0]], [[COL1]]
+// CHECK:         torch.aten.index.Tensor_hacked_twin %arg0, [[LIST]] {{.*}} -> !torch.vtensor<[2,?],f32>
+func.func @index_tensor_bool_mask_after_none(%input: !torch.vtensor<[2,4,5],f32>,
+                                             %mask: !torch.vtensor<[4,5],i1>) -> !torch.vtensor<[2,?],f32> {
+  %none = torch.constant.none
+  %indices = torch.prim.ListConstruct %none, %mask
+      : (!torch.none, !torch.vtensor<[4,5],i1>) -> !torch.list<optional<vtensor>>
+  %result = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[2,4,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[2,?],f32>
+  return %result : !torch.vtensor<[2,?],f32>
+}
+
+// -----
+
+// An unranked index leaves the op undecomposed.
+// CHECK-LABEL: func.func @index_tensor_no_decompose_unranked_index_after_mask(
+// CHECK-NOT:     torch.aten.nonzero
+// CHECK:         torch.aten.index.Tensor %arg0
+func.func @index_tensor_no_decompose_unranked_index_after_mask(%input: !torch.vtensor<[2,4,5],f32>,
+                                                           %mask: !torch.vtensor<[4],i1>,
+                                                           %idx: !torch.vtensor<*,si64>) -> !torch.vtensor<*,f32> {
+  %none = torch.constant.none
+  %indices = torch.prim.ListConstruct %none, %mask, %idx
+      : (!torch.none, !torch.vtensor<[4],i1>, !torch.vtensor<*,si64>) -> !torch.list<optional<vtensor>>
+  %result = torch.aten.index.Tensor %input, %indices
+      : !torch.vtensor<[2,4,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<*,f32>
+  return %result : !torch.vtensor<*,f32>
 }
 
 // -----

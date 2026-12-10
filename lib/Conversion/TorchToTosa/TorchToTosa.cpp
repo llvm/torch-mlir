@@ -319,6 +319,14 @@ static Type getCommonIndexElementType(ValueRange indices) {
   return elementType;
 }
 
+/// Returns whether every index is a ranked tensor with a static shape.
+static bool areStaticallyShaped(ValueRange indices) {
+  return llvm::all_of(indices, [](Value index) {
+    auto indexType = dyn_cast<RankedTensorType>(index.getType());
+    return indexType && indexType.hasStaticShape();
+  });
+}
+
 // Cast tensor indices to an i32 or i64 target type.
 // Returns a null Value for non-tensor input.
 static Value castTosaIndexToType(PatternRewriter &rewriter, Value index,
@@ -7194,13 +7202,19 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
   if (static_cast<int64_t>(tensorsTorchType.size()) > selfType.getRank())
     return rewriter.notifyMatchFailure(
         op, "indices list size should not be greater than the input rank");
+  // A bool or uint8 mask here would be read as integer indices.
+  if (llvm::any_of(tensorsTorchType, [](Value index) {
+        return isMaskIndexType(index.getType());
+      }))
+    return rewriter.notifyMatchFailure(op, "unimplemented: mask indices");
   auto indexTensors = getTypeConvertedValues(
       rewriter, op->getLoc(), getTypeConverter(), tensorsTorchType);
   Type indexElementType = getCommonIndexElementType(indexTensors);
-  if (!indexElementType || llvm::any_of(indexTensors, [](Value index) {
-        return !isa<RankedTensorType>(index.getType());
-      }))
-    return rewriter.notifyMatchFailure(op, "expected ranked tensor indices");
+  if (!indexElementType)
+    return rewriter.notifyMatchFailure(op, "expected tensor indices");
+  if (!areStaticallyShaped(indexTensors))
+    return rewriter.notifyMatchFailure(op,
+                                       "unimplemented: dynamic index shapes");
 
   auto outType = getTypeConverter()->convertType(op.getType());
 
@@ -7318,13 +7332,19 @@ LogicalResult ConvertAtenOp<AtenIndexTensorHackedTwinOp>::matchAndRewriteImpl(
   if (!getListConstructElements(tensorList, tensorsTorchType))
     return op.emitError(
         "unimplemented: the tensor list is not from list construct");
+  // A bool or uint8 mask here would be read as integer indices.
+  if (llvm::any_of(tensorsTorchType, [](Value index) {
+        return isMaskIndexType(index.getType());
+      }))
+    return rewriter.notifyMatchFailure(op, "unimplemented: mask indices");
   auto indexTensors = getTypeConvertedValues(
       rewriter, op->getLoc(), getTypeConverter(), tensorsTorchType);
   Type indexElementType = getCommonIndexElementType(indexTensors);
-  if (!indexElementType || llvm::any_of(indexTensors, [](Value index) {
-        return !isa<RankedTensorType>(index.getType());
-      }))
-    return rewriter.notifyMatchFailure(op, "expected ranked tensor indices");
+  if (!indexElementType)
+    return rewriter.notifyMatchFailure(op, "expected tensor indices");
+  if (!areStaticallyShaped(indexTensors))
+    return rewriter.notifyMatchFailure(op,
+                                       "unimplemented: dynamic index shapes");
 
   auto outType = getTypeConverter()->convertType(op.getType());
 

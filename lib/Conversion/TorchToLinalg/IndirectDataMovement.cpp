@@ -501,8 +501,11 @@ public:
 };
 } // namespace
 
+/// Sign-extends `index` to i64 and wraps a negative value around the size of
+/// `input` along `dim`.
 static Value makeIndexValuePositive(OpBuilder &b, Location loc, Value index,
                                     Value input, int64_t dim) {
+  index = convertScalarToDtype(b, loc, index, b.getI64Type());
   Value cstZero = arith::ConstantOp::create(b, loc, b.getI64IntegerAttr(0));
   Value isIndexNegative =
       arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, index, cstZero);
@@ -547,6 +550,11 @@ public:
       return rewriter.notifyMatchFailure(
           op, "unimplemented: the indices list is not from a list construct");
     }
+    // As in PyTorch, the indices cover at most the input dimensions.
+    if (static_cast<int64_t>(indicesTuple.size()) >
+        cast<RankedTensorType>(input.getType()).getRank())
+      return rewriter.notifyMatchFailure(
+          op, "expected at most one index per input dimension");
 
     SmallVector<Value> indicesVal =
         getTypeConvertedValues(rewriter, loc, getTypeConverter(), indicesTuple);
@@ -560,6 +568,13 @@ public:
       Value index = indicesVal[i];
       if (!index || failed(checkNotNone(rewriter, op, index)))
         continue;
+      // PyTorch indexes with int32 and int64 index tensors and with bool and
+      // uint8 masks, which the decomposition expands or rejects.
+      Type indexDtype =
+          cast<BaseTensorType>(indicesTuple[i].getType()).getDtype();
+      if (!indexDtype.isSignedInteger(32) && !indexDtype.isSignedInteger(64))
+        return rewriter.notifyMatchFailure(
+            op, "unimplemented: index tensors without an si32 or si64 dtype");
       if (!indexTensorDims.empty() && indexTensorDims.back() != i - 1)
         contiguous = false;
       indexTensorDims.push_back(i);
@@ -581,11 +596,10 @@ public:
     int replacedIndexCount = indexTensorDims.size();
     int64_t startIndex = contiguous ? firstIndexDim : 0;
 
-    // Currently we only support statically sized index tensors or dynamic size
-    // index tensors without overlapping dynamic dims when there is more than
-    // one index tensor.
-    // TODO: Add support for dynamic size index tensors with overlapping
-    // dynamic dims.
+    // Broadcast the index tensors. As in PyTorch, a static size other than 1
+    // gives the broadcast size. A dynamic size is assumed not to be 1, so it
+    // must equal the broadcast size. The decomposition broadcasts the indices
+    // it expands from bool masks itself.
     SmallVector<Value> broadcastedIndexShape;
     if (indexTensors.size() > 1) {
       int maxRank = -1;
@@ -595,47 +609,69 @@ public:
         maxRank = std::max(maxRank, (int)indexTensorType.getRank());
       }
 
-      // Because we are assuming static shapes, we can get the shape of the
-      // broadcasted index tensors from the shape refinement pass
-      auto refinedResultShape = resultType.getShape();
+      // For each broadcast dim, the static size other than 1, if any, and the
+      // index tensors with a dynamic size there. Two different static sizes
+      // other than 1 do not broadcast, which PyTorch rejects.
+      SmallVector<int64_t> staticDimSizes;
+      SmallVector<SmallVector<std::pair<Value, int64_t>>> dynamicDims;
       for (auto i : llvm::seq(startIndex, startIndex + maxRank)) {
-        auto resultDimSize = refinedResultShape[i];
-        if (ShapedType::isDynamic(resultDimSize)) {
-          SmallVector<Value> dynamicDims;
-          int64_t staticDimSize = -1;
-          for (auto indexTensor : indexTensors) {
-            RankedTensorType indexTensorType =
-                cast<RankedTensorType>(indexTensor.getType());
-            int64_t indexTensorRank = indexTensorType.getRank();
-            if ((maxRank - indexTensorRank) > (i - startIndex))
-              continue;
-            int64_t dim = i - startIndex - maxRank + indexTensorRank;
-            if (ShapedType::isDynamic(indexTensorType.getShape()[dim]))
-              dynamicDims.push_back(getDimOp(rewriter, loc, indexTensor, dim));
-            else
-              staticDimSize =
-                  std::max(staticDimSize, indexTensorType.getShape()[dim]);
+        int64_t staticDimSize = 1;
+        SmallVector<std::pair<Value, int64_t>> dimsOfI;
+        for (auto indexTensor : indexTensors) {
+          RankedTensorType indexTensorType =
+              cast<RankedTensorType>(indexTensor.getType());
+          int64_t indexTensorRank = indexTensorType.getRank();
+          if ((maxRank - indexTensorRank) > (i - startIndex))
+            continue;
+          int64_t dim = i - startIndex - maxRank + indexTensorRank;
+          int64_t size = indexTensorType.getShape()[dim];
+          if (ShapedType::isDynamic(size)) {
+            dimsOfI.emplace_back(indexTensor, dim);
+            continue;
           }
-          if (dynamicDims.size() >= 2)
+          if (size == 1)
+            continue;
+          if (staticDimSize != 1 && staticDimSize != size)
             return rewriter.notifyMatchFailure(
-                op,
-                "unimplemented: index tensors with overlapping dynamic dims");
-          if (!isAssumingStrictSymbolicShapes(rewriter)) {
-            if (staticDimSize > 1) {
-              Value cstStaticDimSize = getConstant(rewriter, loc, staticDimSize,
-                                                   rewriter.getIndexType());
-              auto equalToRunning =
-                  arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::eq,
-                                        cstStaticDimSize, dynamicDims[0]);
-              cf::AssertOp::create(rewriter, loc, equalToRunning,
-                                   "mismatched size for broadcast");
-            }
-          }
-          broadcastedIndexShape.push_back(dynamicDims[0]);
-        } else {
-          broadcastedIndexShape.push_back(getConstant(
-              rewriter, loc, resultDimSize, rewriter.getIndexType()));
+                op, "expected index tensors that broadcast");
+          staticDimSize = size;
         }
+        staticDimSizes.push_back(staticDimSize);
+        dynamicDims.push_back(std::move(dimsOfI));
+      }
+
+      auto refinedResultShape = resultType.getShape();
+      for (auto [k, i] :
+           llvm::enumerate(llvm::seq(startIndex, startIndex + maxRank))) {
+        // The broadcast size is static when the refined result type or a
+        // static index size other than 1 gives it.
+        Value broadcastSize;
+        if (!ShapedType::isDynamic(refinedResultShape[i]))
+          broadcastSize = getConstant(rewriter, loc, refinedResultShape[i],
+                                      rewriter.getIndexType());
+        else if (dynamicDims[k].empty() || staticDimSizes[k] != 1)
+          broadcastSize = getConstant(rewriter, loc, staticDimSizes[k],
+                                      rewriter.getIndexType());
+        else
+          broadcastSize = getDimOp(rewriter, loc, dynamicDims[k].front().first,
+                                   dynamicDims[k].front().second);
+
+        if (!isAssumingStrictSymbolicShapes(rewriter)) {
+          // The first dynamic size is the broadcast size when nothing static
+          // gives it.
+          bool isFromFirst = ShapedType::isDynamic(refinedResultShape[i]) &&
+                             !dynamicDims[k].empty() && staticDimSizes[k] == 1;
+          for (auto [indexTensor, dim] :
+               ArrayRef(dynamicDims[k]).drop_front(isFromFirst ? 1 : 0)) {
+            Value dynamicDim = getDimOp(rewriter, loc, indexTensor, dim);
+            auto isEqual =
+                arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::eq,
+                                      broadcastSize, dynamicDim);
+            cf::AssertOp::create(rewriter, loc, isEqual,
+                                 "mismatched size for broadcast");
+          }
+        }
+        broadcastedIndexShape.push_back(broadcastSize);
       }
     } else {
       // For a single indexing tensor we can simply use its (dynamic) sizes
@@ -643,8 +679,6 @@ public:
           getTensorSizes(rewriter, loc, indexTensors.front());
     }
 
-    // This result shape calculation assumes that there is only one
-    // index tensor, or all of the index tensors are statically shaped.
     int broadcastRank = broadcastedIndexShape.size();
 
     SmallVector<Value> resultShape;
@@ -669,15 +703,11 @@ public:
       }
     }
 
-    // Initialize the indexing maps for the generic op. Because we are assuming
-    // static shapes for the indexing tensors when there are more than 1, we can
-    // safely map all size 1 dims to 0 in the corresponding affine maps.
-    // TODO: For dynamic shapes, we have to either broadcast the index tensors
-    // to a common shape or introduce some form of control flow.
     Value initTensor = tensor::EmptyOp::create(
         rewriter, loc, getAsOpFoldResult(resultShape), elementType);
     SmallVector<AffineMap> indexingMaps;
 
+    // Static size-1 index dims broadcast and map to 0 in the indexing maps.
     for (auto indexTensor : indexTensors) {
       RankedTensorType indexTensorType =
           cast<RankedTensorType>(indexTensor.getType());

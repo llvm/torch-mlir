@@ -8582,3 +8582,47 @@ func.func @intermediate_user_attrs(%arg0: !torch.vtensor<[1,4],f32>, %arg1: !tor
   %1 = torch.aten.relu %0 : !torch.vtensor<[1,4],f32> -> !torch.vtensor<[1,4],f32>
   return %1 : !torch.vtensor<[1,4],f32>
 }
+
+// -----
+
+// TOSA needs index tensors with a static shape.
+func.func @torch.aten.index.Tensor_hacked_twin$dynamic_index(%arg0: !torch.vtensor<[6,5],f32>, %arg1: !torch.vtensor<[?],si64>) -> !torch.vtensor<[?,5],f32> {
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[?],si64>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index.Tensor_hacked_twin'}}
+  %1 = torch.aten.index.Tensor_hacked_twin %arg0, %0 : !torch.vtensor<[6,5],f32>, !torch.list<vtensor> -> !torch.vtensor<[?,5],f32>
+  return %1 : !torch.vtensor<[?,5],f32>
+}
+
+// -----
+
+// TOSA needs index tensors with a static shape.
+func.func @torch.aten.index_put.hacked_twin$dynamic_index(%arg0: !torch.vtensor<[6,5],f32>, %arg1: !torch.vtensor<[?],si64>, %arg2: !torch.vtensor<[?,5],f32>) -> !torch.vtensor<[6,5],f32> {
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[?],si64>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index_put.hacked_twin'}}
+  %1 = torch.aten.index_put.hacked_twin %arg0, %0, %arg2, %false : !torch.vtensor<[6,5],f32>, !torch.list<vtensor>, !torch.vtensor<[?,5],f32>, !torch.bool -> !torch.vtensor<[6,5],f32>
+  return %1 : !torch.vtensor<[6,5],f32>
+}
+
+// -----
+
+// A bool index is rejected: the decompositions of aten.index.Tensor and
+// aten.index_put expand masks into integer indices.
+func.func @torch.aten.index.Tensor_hacked_twin$bool_index(%arg0: !torch.vtensor<[6,5],f32>, %arg1: !torch.vtensor<[6],i1>) -> !torch.vtensor<[6,5],f32> {
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[6],i1>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index.Tensor_hacked_twin'}}
+  %1 = torch.aten.index.Tensor_hacked_twin %arg0, %0 : !torch.vtensor<[6,5],f32>, !torch.list<vtensor> -> !torch.vtensor<[6,5],f32>
+  return %1 : !torch.vtensor<[6,5],f32>
+}
+
+// -----
+
+// A bool index is rejected: the decompositions of aten.index.Tensor and
+// aten.index_put expand masks into integer indices.
+func.func @torch.aten.index_put.hacked_twin$bool_index(%arg0: !torch.vtensor<[6,5],f32>, %arg1: !torch.vtensor<[6],i1>, %arg2: !torch.vtensor<[],f32>) -> !torch.vtensor<[6,5],f32> {
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[6],i1>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index_put.hacked_twin'}}
+  %1 = torch.aten.index_put.hacked_twin %arg0, %0, %arg2, %false : !torch.vtensor<[6,5],f32>, !torch.list<vtensor>, !torch.vtensor<[],f32>, !torch.bool -> !torch.vtensor<[6,5],f32>
+  return %1 : !torch.vtensor<[6,5],f32>
+}

@@ -203,11 +203,13 @@ func.func @adjust_shape_function_arg$optional_tensor(%arg0: !torch.vtensor) -> !
 // -----
 
 // CHECK-LABEL:   func.func @adjust_shape_function_arg$list(
-// CHECK-SAME:                                       %[[ARG0:.*]]: !torch.vtensor,
-// CHECK-SAME:                                       %[[ARG1:.*]]: !torch.vtensor) -> !torch.vtensor {
+// CHECK-SAME:                                       %[[ARG0:[a-z0-9]+]]: !torch.vtensor,
+// CHECK-SAME:                                       %[[ARG1:[a-z0-9]+]]: !torch.vtensor,
+// CHECK-SAME:                                       %[[ARG2:[a-z0-9]+]]: !torch.vtensor) -> !torch.vtensor {
+// CHECK:           %[[FALSE:.*]] = torch.constant.bool false
 // CHECK:           %[[LIST:.*]] = torch.prim.ListConstruct %[[ARG1]] : (!torch.vtensor) -> !torch.list<vtensor>
 // CHECK:           %[[VAL_3:.*]] = torch.shape.calculate  {
-// CHECK:             %[[VAL_4:.*]] = torch.aten.index.Tensor %[[ARG0]], %[[LIST]] : !torch.vtensor, !torch.list<vtensor> -> !torch.vtensor
+// CHECK:             %[[VAL_4:.*]] = torch.aten.index_put %[[ARG0]], %[[LIST]], %[[ARG2]], %[[FALSE]] : !torch.vtensor, !torch.list<vtensor>, !torch.vtensor, !torch.bool -> !torch.vtensor
 // CHECK:             torch.shape.calculate.yield %[[VAL_4]] : !torch.vtensor
 // CHECK:           } shapes  {
 // CHECK:             %[[ARG0_SHAPE:.*]] = torch.aten.size %[[ARG0]] : !torch.vtensor -> !torch.list<int>
@@ -222,13 +224,15 @@ func.func @adjust_shape_function_arg$optional_tensor(%arg0: !torch.vtensor) -> !
 // CHECK:               %{{.*}} = torch.aten.append.t %[[ADJUSTED_LIST]], %[[ADJUSTED_ELEMENT]] : !torch.list<optional<list<int>>>, !torch.optional<list<int>> -> !torch.list<optional<list<int>>>
 // CHECK:               torch.prim.Loop.condition %[[CTRUE]], iter()
 // CHECK:             } : (!torch.int, !torch.bool) -> ()
-// CHECK:             %[[RESULT_SHAPE:.*]] = func.call @__torch_mlir_shape_fn.aten.index.Tensor(%[[ARG0_SHAPE]], %[[ADJUSTED_LIST]]) : (!torch.list<int>, !torch.list<optional<list<int>>>) -> !torch.list<int>
+// CHECK:             %[[ARG2_SHAPE:.*]] = torch.aten.size %[[ARG2]] : !torch.vtensor -> !torch.list<int>
+// CHECK:             %[[RESULT_SHAPE:.*]] = func.call @__torch_mlir_shape_fn.aten.index_put(%[[ARG0_SHAPE]], %[[ADJUSTED_LIST]], %[[ARG2_SHAPE]], %[[FALSE]]) : (!torch.list<int>, !torch.list<optional<list<int>>>, !torch.list<int>, !torch.bool) -> !torch.list<int>
 // CHECK:             torch.shape.calculate.yield.shapes %[[RESULT_SHAPE]] : !torch.list<int>
 // CHECK:           } : !torch.vtensor
-// CHECK:           return %[[VAL_15:.*]] : !torch.vtensor
-func.func @adjust_shape_function_arg$list(%arg0: !torch.vtensor, %arg1: !torch.vtensor) -> !torch.vtensor {
+// CHECK:           return %[[VAL_3]] : !torch.vtensor
+func.func @adjust_shape_function_arg$list(%arg0: !torch.vtensor, %arg1: !torch.vtensor, %arg2: !torch.vtensor) -> !torch.vtensor {
+  %false = torch.constant.bool false
   %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor) -> !torch.list<vtensor>
-  %1 = torch.aten.index.Tensor %arg0, %0 : !torch.vtensor, !torch.list<vtensor> -> !torch.vtensor
+  %1 = torch.aten.index_put %arg0, %0, %arg2, %false : !torch.vtensor, !torch.list<vtensor>, !torch.vtensor, !torch.bool -> !torch.vtensor
   return %1 : !torch.vtensor
 }
 
@@ -266,4 +270,29 @@ func.func @custom_onnx_rotary_embedding(%arg0: !torch.vtensor, %arg1: !torch.vte
   %float1.000000e00 = torch.constant.float 1.000000e+00
   %4 = torch.onnx.rotary_embedding %arg0, %arg1, %arg2, %arg3, %int0, %int0, %int0, %int0, %float1.000000e00 : !torch.vtensor, !torch.vtensor, !torch.vtensor, !torch.vtensor, !torch.int, !torch.int, !torch.int, !torch.int, !torch.float -> !torch.vtensor
   return %4 : !torch.vtensor
+}
+
+// -----
+
+// A mask selects a data-dependent number of elements, which the shape function
+// can't express, so the op is left unrefined.
+// CHECK-LABEL:   func.func @adjust_shape_function_arg$index_mask(
+// CHECK-NOT:       torch.shape.calculate
+// CHECK:           torch.aten.index.Tensor %arg0
+func.func @adjust_shape_function_arg$index_mask(%arg0: !torch.vtensor<[4,5],f32>, %arg1: !torch.vtensor<[4],i1>) -> !torch.vtensor {
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[4],i1>) -> !torch.list<optional<vtensor>>
+  %1 = torch.aten.index.Tensor %arg0, %0 : !torch.vtensor<[4,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor
+  return %1 : !torch.vtensor
+}
+
+// -----
+
+// An index of unknown dtype may be a mask, so the op is left unrefined.
+// CHECK-LABEL:   func.func @adjust_shape_function_arg$index_unknown_dtype(
+// CHECK-NOT:       torch.shape.calculate
+// CHECK:           torch.aten.index.Tensor %arg0
+func.func @adjust_shape_function_arg$index_unknown_dtype(%arg0: !torch.vtensor<[4,5],f32>, %arg1: !torch.vtensor<[4],unk>) -> !torch.vtensor {
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[4],unk>) -> !torch.list<optional<vtensor>>
+  %1 = torch.aten.index.Tensor %arg0, %0 : !torch.vtensor<[4,5],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor
+  return %1 : !torch.vtensor
 }
