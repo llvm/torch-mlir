@@ -637,47 +637,11 @@ static Value wrapNegativeIndices(OpBuilder &b, Location loc, Value input,
 
 namespace {
 
-// Determine the common broadcast shape of all the index tensors.
-std::pair<llvm::SmallVector<Value>, llvm::SmallVector<int64_t>>
-getBroadcastShape(Location loc, llvm::ArrayRef<Value> indices, OpBuilder b) {
-  int64_t indicesRank = 0;
-  for (auto index : indices) {
-    auto indexTy = cast<Torch::ValueTensorType>(index.getType());
-    int64_t rank = indexTy.getSizes().size();
-    indicesRank = std::max(rank, indicesRank);
-  }
-
-  auto maxDim = [](int64_t dim0, int64_t dim1) {
-    if (dim0 == Torch::kUnknownSize || dim1 == Torch::kUnknownSize)
-      return Torch::kUnknownSize;
-    return std::max(dim0, dim1);
-  };
-
-  Value torchCstOne =
-      Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(1));
-  llvm::SmallVector<Value> broadcastSizes(indicesRank, torchCstOne);
-  llvm::SmallVector<int64_t> broadcastShape(indicesRank, 0);
-  for (auto index : indices) {
-    auto indexTy = cast<Torch::ValueTensorType>(index.getType());
-    auto shape = indexTy.getSizes();
-    int32_t rank = shape.size();
-
-    for (int32_t j = 0; j < rank; ++j) {
-      Value dim = Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(j));
-      auto sizeOp = Torch::AtenSizeIntOp::create(b, loc, index, dim);
-      auto size = shape[j];
-
-      int32_t idx = broadcastShape.size() - rank + j;
-      broadcastSizes[idx] =
-          Torch::PrimMaxIntOp::create(b, loc, sizeOp, broadcastSizes[idx]);
-      broadcastShape[idx] = maxDim(size, broadcastShape[idx]);
-    }
-  }
-  return std::make_pair(broadcastSizes, broadcastShape);
-}
-
+// Broadcasts the index tensors to `broadcastShape` with the sizes
+// `broadcastSizes`, and concatenates them into a [batch, depth] tensor.
 Value combinePutIndices(Location loc, llvm::ArrayRef<Value> indicesRef,
-                        OpBuilder b) {
+                        ArrayRef<int64_t> broadcastShape,
+                        ArrayRef<Value> broadcastSizes, OpBuilder b) {
   llvm::SmallVector<Value> indices(indicesRef);
   // Declare commonly used constants up front:
   Value torchCstZero =
@@ -686,8 +650,6 @@ Value combinePutIndices(Location loc, llvm::ArrayRef<Value> indicesRef,
       Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(1));
   Value torchCstNegOne =
       Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(-1));
-
-  auto [broadcastSizes, broadcastShape] = getBroadcastShape(loc, indicesRef, b);
 
   auto mulDim = [](int64_t dim0, int64_t dim1) {
     if (dim0 == Torch::kUnknownSize || dim1 == Torch::kUnknownSize)
@@ -837,10 +799,13 @@ static Value collapseAndMoveBatchDims(Location loc, Value values, int64_t batch,
   return AtenViewOp::create(b, loc, valuesTy, values, outDimsList);
 }
 
-// Broadcast the `values` tensor to the slice size created by the list of index
-// tensors.
+// Broadcast the `values` tensor to the slice size created by the
+// `numIndices` index tensors, which broadcast to `indexShape` with the sizes
+// `indexSizes`.
 static Value broadcastValuesToSliceSize(Location loc, Value input, Value values,
-                                        llvm::ArrayRef<Value> indices,
+                                        size_t numIndices,
+                                        ArrayRef<int64_t> indexShape,
+                                        ArrayRef<Value> indexSizes,
                                         OpBuilder b) {
   auto inputType = cast<ValueTensorType>(input.getType());
   ArrayRef<int64_t> inputStaticShape = inputType.getSizes();
@@ -850,8 +815,9 @@ static Value broadcastValuesToSliceSize(Location loc, Value input, Value values,
   // tensors, the remaining dimensions of the input are indexed in their
   // entirety. Thus, we need to append the remaining dimensions to get the shape
   // of the indexed slice.
-  auto [resultShape, resultStaticShape] = getBroadcastShape(loc, indices, b);
-  for (size_t i = indices.size(); i < inputStaticShape.size(); i++) {
+  SmallVector<int64_t> resultStaticShape(indexShape);
+  SmallVector<Value> resultShape(indexSizes);
+  for (size_t i = numIndices; i < inputStaticShape.size(); i++) {
     Value dim = Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(i));
     resultShape.push_back(AtenSizeIntOp::create(b, loc, input, dim));
     resultStaticShape.push_back(inputStaticShape[i]);
@@ -911,8 +877,15 @@ public:
     if (optionalIndicesCount == 0)
       return rewriter.notifyMatchFailure(op, "Indices list must not be empty.");
 
-    values = broadcastValuesToSliceSize(loc, input, values, optionalIndicesList,
-                                        rewriter);
+    // The index tensors broadcast to one shape, which both the values and the
+    // combined indices use.
+    SmallVector<int64_t> indexShape;
+    SmallVector<Value> indexSizes;
+    Torch::computeBroadcastShape(rewriter, loc, optionalIndicesList, indexShape,
+                                 indexSizes);
+    values =
+        broadcastValuesToSliceSize(loc, input, values, optionalIndicesCount,
+                                   indexShape, indexSizes, rewriter);
     // Filter to available indices and get the indicesMap:
     SmallVector<Value> indicesList;
     SmallVector<int64_t> indicesMap;
@@ -947,7 +920,8 @@ public:
         batchDim = 0;
 
     // Indices are extended, catted, and collapsed into a [batch, depth] tensor:
-    Value indices = combinePutIndices(loc, indicesList, rewriter);
+    Value indices =
+        combinePutIndices(loc, indicesList, indexShape, indexSizes, rewriter);
 
     // Bove batch dimensions to the front and collapse into a single dim:
     values =
