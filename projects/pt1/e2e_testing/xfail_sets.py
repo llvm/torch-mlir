@@ -3386,6 +3386,9 @@ ONNX_XFAIL_SET = {
     "ScaledDotProductAttentionSameDynamicModule_basic",
     "ScaledDotProductAttentionSameModule_basic",
     "ScatterValueIntModule_basic",
+    # PyTorch's ONNX exporter requires as many key as value heads with
+    # enable_gqa.
+    "ScaledDotProductAttentionGQAKeyValueHeadsMaskModule_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.
     "AddbmmBetaZeroNonFiniteInputModule_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.

@@ -454,3 +454,42 @@ func.func @attention_mixed_static_dynamic(%query: memref<?x2x4xf32>, %key: memre
 // CHECK-SAME:    %[[QUERY:[a-zA-Z0-9]+]]
 // CHECK:         %[[BATCH:.+]] = memref.dim %[[QUERY]], %{{.+}} : memref<?x2x4xf32>
 // CHECK:         memref.alloc(%[[BATCH]]) : memref<?x2x3xf32>
+
+// -----
+
+// An f16 attention computes the scores, the softmax and both matmuls in f32,
+// and rounds the output once.
+func.func @attention_f16(%query: memref<1x2x4xf16>, %key: memref<1x3x4xf16>, %value: memref<1x3x4xf16>, %mask: memref<1x2x3xf16>, %output: memref<1x2x4xf16>) {
+  tm_tensor.attention ins(%query, %key, %value, %mask : memref<1x2x4xf16>, memref<1x3x4xf16>, memref<1x3x4xf16>, memref<1x2x3xf16>) outs(%output : memref<1x2x4xf16>)
+  return
+}
+// CHECK-LABEL: func.func @attention_f16
+// CHECK-SAME:    %[[QUERY:[a-zA-Z0-9]+]]
+// CHECK-SAME:    %[[KEY:[a-zA-Z0-9]+]]
+// CHECK-SAME:    %[[VALUE:[a-zA-Z0-9]+]]
+// CHECK-SAME:    %[[MASK:[a-zA-Z0-9]+]]
+// CHECK-SAME:    %[[OUTPUT:[a-zA-Z0-9]+]]
+// CHECK-DAG:     %[[ZERO:.+]] = arith.constant 0.000000e+00 : f32
+// CHECK:         %[[WEIGHT:.+]] = memref.alloc() : memref<1x2x3xf32>
+// CHECK:         scf.for %{{.+}} = {{.+}} iter_args(%[[QK_ACC:.+]] = %[[ZERO]]) -> (f32)
+// CHECK-NEXT:      %[[Q:.+]] = memref.load %[[QUERY]]
+// CHECK-NEXT:      %[[Q32:.+]] = arith.extf %[[Q]] : f16 to f32
+// CHECK-NEXT:      %[[K:.+]] = memref.load %[[KEY]]
+// CHECK-NEXT:      %[[K32:.+]] = arith.extf %[[K]] : f16 to f32
+// CHECK-NEXT:      %[[QK:.+]] = arith.mulf %[[Q32]], %[[K32]] : f32
+// CHECK-NEXT:      arith.addf %[[QK]], %[[QK_ACC]] : f32
+// CHECK:         arith.divf
+// CHECK:         %[[W:.+]] = memref.load %[[WEIGHT]]
+// CHECK-NEXT:    %[[M:.+]] = memref.load %[[MASK]]
+// CHECK-NEXT:    %[[M32:.+]] = arith.extf %[[M]] : f16 to f32
+// CHECK-NEXT:    %[[MASKED:.+]] = arith.addf %[[W]], %[[M32]] : f32
+// CHECK-NEXT:    memref.store %[[MASKED]], %[[WEIGHT]]
+// CHECK:         memref.alloc() : memref<1x2xf32>
+// CHECK:         %[[PV:.+]] = scf.for %{{.+}} = {{.+}} iter_args(%[[PV_ACC:.+]] = %[[ZERO]]) -> (f32)
+// CHECK-NEXT:      %[[P:.+]] = memref.load %[[WEIGHT]]
+// CHECK-NEXT:      %[[V:.+]] = memref.load %[[VALUE]]
+// CHECK-NEXT:      %[[V32:.+]] = arith.extf %[[V]] : f16 to f32
+// CHECK-NEXT:      %[[PROD:.+]] = arith.mulf %[[P]], %[[V32]] : f32
+// CHECK-NEXT:      arith.addf %[[PROD]], %[[PV_ACC]] : f32
+// CHECK:         %[[OUT:.+]] = arith.truncf %[[PV]] : f32 to f16
+// CHECK-NEXT:    memref.store %[[OUT]], %[[OUTPUT]]

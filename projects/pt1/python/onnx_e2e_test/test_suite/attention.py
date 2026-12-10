@@ -37,6 +37,9 @@ _KV_HIDDEN = _KV_NUM_HEADS * _HEAD_SIZE
 _PACKED_HIDDEN = _Q_HIDDEN + 2 * _KV_HIDDEN
 _PROMPT_LEN = 4
 _GQA_OUTPUTS = ["output", "present_key", "present_value"]
+# A fixed-capacity cache is run with the present written into the buffer of the
+# past, as onnxruntime-genai does with past_present_share_buffer.
+_SHARED_KV_BUFFERS = {"present_key": "past_key", "present_value": "past_value"}
 
 
 def _gqa_node(inputs, outputs=_GQA_OUTPUTS, **attributes):
@@ -69,18 +72,18 @@ def _seq_initializers(past_len, seq_len):
     return _length_initializers([total - 1], total)
 
 
-def _empty_past_initializers(batch=1):
-    empty = np.zeros((batch, _KV_NUM_HEADS, 0, _HEAD_SIZE), dtype=np.float32)
+def _empty_past_initializers(batch=1, dtype=np.float32):
+    empty = np.zeros((batch, _KV_NUM_HEADS, 0, _HEAD_SIZE), dtype=dtype)
     return [
         onnx.numpy_helper.from_array(empty, name="past_key"),
         onnx.numpy_helper.from_array(empty.copy(), name="past_value"),
     ]
 
 
-def _kv_scale_initializers(per_channel, k_scale, v_scale):
+def _kv_scale_initializers(per_channel, k_scale, v_scale, head_size=_HEAD_SIZE):
     # k_scale is filled with `k_scale`, which may be an array of the scale
     # shape. v_scale rises from `v_scale` to 2 * `v_scale` over the channels.
-    shape = (_KV_NUM_HEADS * _HEAD_SIZE,) if per_channel else (1,)
+    shape = (_KV_NUM_HEADS * head_size,) if per_channel else (1,)
     return [
         onnx.numpy_helper.from_array(
             np.full(shape, k_scale, dtype=np.float32), name="k_scale"
@@ -140,6 +143,39 @@ class OnnxGroupQueryAttention_packedQkvRotary(OnnxTestCase):
             do_rotary=1,
         )
         initializers = _empty_past_initializers() + _seq_initializers(0, _PROMPT_LEN)
+        return [node], _GQA_OUTPUTS, initializers
+
+
+@register_onnx_test
+class OnnxGroupQueryAttention_f16LargeScores(OnnxTestCase):
+    # An f16 model on the scaled_dot_product_attention path. Each query-key
+    # dot product is 16 * 100 * 100, beyond the f16 range, so the attention
+    # must accumulate in a wider type to average the values as ONNX Runtime
+    # does.
+    extra_opsets = {"com.microsoft": 1}
+
+    @annotate_inputs(
+        [
+            ("query", torch.float16, [1, _PROMPT_LEN, _Q_HIDDEN], (100.0, 100.0)),
+            ("key", torch.float16, [1, _PROMPT_LEN, _KV_HIDDEN], (100.0, 100.0)),
+            ("value", torch.float16, [1, _PROMPT_LEN, _KV_HIDDEN], (-1.0, 1.0)),
+        ]
+    )
+    def graph(self):
+        node = _gqa_node(
+            [
+                "query",
+                "key",
+                "value",
+                "past_key",
+                "past_value",
+                "seqlens_k",
+                "total_seq_len",
+            ]
+        )
+        initializers = _empty_past_initializers(dtype=np.float16) + _seq_initializers(
+            0, _PROMPT_LEN
+        )
         return [node], _GQA_OUTPUTS, initializers
 
 
@@ -271,9 +307,11 @@ class OnnxGroupQueryAttention_separateQkvRotary(OnnxTestCase):
 @register_onnx_test
 class OnnxGroupQueryAttention_fixedCapacityDecode(OnnxTestCase):
     # Decoding into a fixed-capacity cache: past and present keep 8 rows, rows
-    # 0-3 hold tokens and the new token goes to row 4. ONNX Runtime zeroes the
-    # rows that hold no token.
+    # 0-3 hold tokens and the new token goes to row 4. As in models with such
+    # a cache, the present shares the buffer of the past, so the rows that
+    # hold no token keep the past contents.
     extra_opsets = {"com.microsoft": 1}
+    onnxruntime_shared_buffers = _SHARED_KV_BUFFERS
 
     @annotate_inputs(
         [
@@ -447,6 +485,38 @@ class OnnxGroupQueryAttention_int4KvCache(OnnxTestCase):
 
 
 @register_onnx_test
+class OnnxGroupQueryAttention_int4SlidingWindowCache(OnnxTestCase):
+    # A per-channel int4 sliding-window cache of capacity 6 with a window of 4
+    # holds positions 3-8. Three new tokens make 12, so the cache drops its 3
+    # oldest packed rows as one block and keeps positions 6-11, all of them
+    # tokens. ONNX Runtime moves the rows of a quantized windowed cache in
+    # 16-byte vectors, so the head size is 32: a packed hidden size of
+    # 4*32 + 2*2*32 = 256 and 16 bytes per cache row.
+    extra_opsets = {"com.microsoft": 1}
+
+    @annotate_inputs(
+        [
+            ("packed_qkv", torch.float32, [1, 3, 256], (-1.0, 1.0)),
+            ("past_key", torch.uint8, [1, _KV_NUM_HEADS, 6, 16], (0, 256)),
+            ("past_value", torch.uint8, [1, _KV_NUM_HEADS, 6, 16], (0, 256)),
+        ]
+    )
+    def graph(self):
+        node = _gqa_node(
+            _QUANTIZED_INPUTS,
+            local_window_size=4,
+            sliding_window_cache=1,
+            k_quant_type="PER_CHANNEL",
+            v_quant_type="PER_CHANNEL",
+            kv_cache_bit_width=4,
+        )
+        initializers = _kv_scale_initializers(
+            per_channel=True, k_scale=0.1, v_scale=0.1, head_size=32
+        )
+        return [node], _GQA_OUTPUTS, initializers + _length_initializers([11], 12)
+
+
+@register_onnx_test
 class OnnxGroupQueryAttention_scoreFeatures(OnnxTestCase):
     # softcap, a per-head softmax sink and output_qk need the attention scores,
     # so the lowering computes them instead of using
@@ -598,6 +668,7 @@ class OnnxGroupQueryAttention_sharedKvDecode(OnnxTestCase):
     # An empty key and value reuse the past as a shared KV cache: the past
     # buffer of 8 rows holds all 5 tokens, and the query adds none.
     extra_opsets = {"com.microsoft": 1}
+    onnxruntime_shared_buffers = _SHARED_KV_BUFFERS
 
     @annotate_inputs(
         [

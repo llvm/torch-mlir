@@ -43,6 +43,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     # torch.onnx.rotary_embedding, nor the aten.unflatten.int that views the
     # si64 index ranges of the masks and caches.
     "OnnxGroupQueryAttention_packedQkvRotary",
+    "OnnxGroupQueryAttention_f16LargeScores",
     "OnnxGroupQueryAttention_packedQkvTrailingNone",
     "OnnxGroupQueryAttention_packedQkvNoRotary",
     "OnnxGroupQueryAttention_packedQkvPastKv",
@@ -52,6 +53,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxGroupQueryAttention_slidingWindowCache",
     "OnnxGroupQueryAttention_int8KvCache",
     "OnnxGroupQueryAttention_int4KvCache",
+    "OnnxGroupQueryAttention_int4SlidingWindowCache",
     "OnnxGroupQueryAttention_scoreFeatures",
     "OnnxGroupQueryAttention_smoothSoftmaxInterleavedRotary",
     "OnnxGroupQueryAttention_bidirectionalPositionIds",

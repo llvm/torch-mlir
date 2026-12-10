@@ -152,6 +152,17 @@ func.func @group_query_attention_attention_bias_longer_than_present(%qkv: !torch
 
 // -----
 
+// attention_bias with 4 columns for present caches that grow from 4 to 5
+// rows, which hold the total_sequence_length = 5 rows that the bias spans.
+func.func @group_query_attention_attention_bias_shorter_than_growing_present(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,4,8],f32>, %pv: !torch.vtensor<[1,2,4,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %bias: !torch.vtensor<[1,1,1,4],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl, %none, %none, %none, %bias) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.none, !torch.none, !torch.none, !torch.vtensor<[1,1,1,4],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>
+}
+
+// -----
+
 // do_rotary=1 with a cos_cache of 2 positions for the 4 positions of a
 // sequence without a past cache.
 func.func @group_query_attention_rotary_cos_cache_too_few_positions(%qkv: !torch.vtensor<[1,4,128],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %cos: !torch.vtensor<[2,8],f32>) -> !torch.vtensor<[1,4,64],f32> attributes {torch.onnx_meta.opset_version = 22 : si64} {
@@ -625,6 +636,17 @@ func.func @group_query_attention_output_qk_longer_than_present(%qkv: !torch.vten
 
 // -----
 
+// An output_qk of 4 columns for present caches that grow from 4 to 5 rows,
+// which hold the total_sequence_length = 5 rows that output_qk spans.
+func.func @group_query_attention_output_qk_shorter_than_growing_present(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,4,8],f32>, %pv: !torch.vtensor<[1,2,4,8],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,4,1,4],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:4 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.qk_output = 1 : si64} : (!torch.vtensor<[1,1,64],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,4,1,4],f32>)
+  return %0#0, %0#1, %0#2, %0#3 : !torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,2,5,8],f32>, !torch.vtensor<[1,4,1,4],f32>
+}
+
+// -----
+
 // A PER_TENSOR k_scale with two elements.
 func.func @group_query_attention_k_scale_wrong_size(%qkv: !torch.vtensor<[1,1,64],f32>, %pk: !torch.vtensor<[1,2,0,8],si8>, %pv: !torch.vtensor<[1,2,0,8],si8>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %ks: !torch.vtensor<[2],f32>, %vs: !torch.vtensor<[1],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,1,8],si8>, !torch.vtensor<[1,2,1,8],si8>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
   %none = torch.constant.none
@@ -771,6 +793,17 @@ func.func @group_query_attention_rotary_cos_cache_too_wide(%qkv: !torch.vtensor<
   %none = torch.constant.none
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
   %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl, %cos, %cos) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,128],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[2,16],f32>, !torch.vtensor<[2,16],f32>) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>)
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>
+}
+
+// -----
+
+// do_rotary=1 with a cos_cache of dynamic width, also passed as sin_cache. The
+// width gives the rotary dim.
+func.func @group_query_attention_rotary_cos_cache_dynamic_width(%qkv: !torch.vtensor<[1,1,128],f32>, %pk: !torch.vtensor<[1,2,0,16],f32>, %pv: !torch.vtensor<[1,2,0,16],f32>, %sk: !torch.vtensor<[1],si32>, %tsl: !torch.vtensor<[1],si32>, %cos: !torch.vtensor<[?,?],f32>) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0:3 = torch.operator "onnx.GroupQueryAttention"(%qkv, %none, %none, %pk, %pv, %sk, %tsl, %cos, %cos) {torch.onnx.kv_num_heads = 2 : si64, torch.onnx.num_heads = 4 : si64, torch.onnx.do_rotary = 1 : si64} : (!torch.vtensor<[1,1,128],f32>, !torch.none, !torch.none, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1,2,0,16],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si32>, !torch.vtensor<[?,?],f32>, !torch.vtensor<[?,?],f32>) -> (!torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>)
   return %0#0, %0#1, %0#2 : !torch.vtensor<[1,1,64],f32>, !torch.vtensor<[1,2,1,16],f32>, !torch.vtensor<[1,2,1,16],f32>
 }
 

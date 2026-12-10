@@ -46,11 +46,19 @@ func.func @sdpa_scale_rsqrt_head_dim_128(%query: !torch.vtensor<[1,4,8,128],f32>
 
 // Test GQA with different sequence lengths between query and key/value.
 // Query has 32 heads with seq_len=10, key/value have 8 heads with seq_len=20.
-// The repeated key/value should keep seq_len=20, not inherit seq_len=10 from query.
+// Key and value are not repeated: the 4 query heads of each KV head attend as
+// one head with 4 * 10 rows, and the result is viewed back as 32 heads.
 // CHECK-LABEL: @sdpa_gqa_different_seq_len
-// CHECK: tm_tensor.attention
-// CHECK-SAME: tensor<32x10x64xf32>, tensor<32x20x64xf32>, tensor<32x20x64xf32>
-// CHECK-SAME: outs({{.*}} : tensor<32x10x64xf32>)
+// CHECK-NOT:     torch.aten.broadcast_to
+// CHECK:         %[[Q_GROUPS:.+]] = tensor.expand_shape %{{.+}} {{\[\[}}0], [1, 2], [3], [4]] output_shape [1, 8, 4, 10, 64] : tensor<1x32x10x64xf32> into tensor<1x8x4x10x64xf32>
+// CHECK:         %[[Q_ROWS:.+]] = tensor.collapse_shape %[[Q_GROUPS]] {{\[\[}}0], [1], [2, 3], [4]] : tensor<1x8x4x10x64xf32> into tensor<1x8x40x64xf32>
+// CHECK:         %[[Q:.+]] = tensor.collapse_shape %[[Q_ROWS]] {{\[\[}}0, 1], [2], [3]] : tensor<1x8x40x64xf32> into tensor<8x40x64xf32>
+// CHECK:         %[[K:.+]] = tensor.collapse_shape %{{.+}} {{\[\[}}0, 1], [2], [3]] : tensor<1x8x20x64xf32> into tensor<8x20x64xf32>
+// CHECK:         %[[V:.+]] = tensor.collapse_shape %{{.+}} {{\[\[}}0, 1], [2], [3]] : tensor<1x8x20x64xf32> into tensor<8x20x64xf32>
+// CHECK:         %[[ATTN:.+]] = tm_tensor.attention ins(%[[Q]], %[[K]], %[[V]] : tensor<8x40x64xf32>, tensor<8x20x64xf32>, tensor<8x20x64xf32>) outs(%{{.+}} : tensor<8x40x64xf32>)
+// CHECK:         %[[OUT_ROWS:.+]] = tensor.expand_shape %[[ATTN]] {{\[\[}}0, 1], [2], [3]] output_shape [1, 8, 40, 64] : tensor<8x40x64xf32> into tensor<1x8x40x64xf32>
+// CHECK:         %[[OUT_GROUPS:.+]] = tensor.expand_shape %[[OUT_ROWS]] {{\[\[}}0], [1], [2, 3], [4]] output_shape [1, 8, 4, 10, 64] : tensor<1x8x40x64xf32> into tensor<1x8x4x10x64xf32>
+// CHECK:         tensor.collapse_shape %[[OUT_GROUPS]] {{\[\[}}0], [1, 2], [3], [4]] : tensor<1x8x4x10x64xf32> into tensor<1x32x10x64xf32>
 func.func @sdpa_gqa_different_seq_len(%query: !torch.vtensor<[1,32,10,64],f32>, %key: !torch.vtensor<[1,8,20,64],f32>, %value: !torch.vtensor<[1,8,20,64],f32>) -> !torch.vtensor<[1,32,10,64],f32> {
   %float0 = torch.constant.float 0.000000e+00
   %false = torch.constant.bool false
@@ -63,15 +71,18 @@ func.func @sdpa_gqa_different_seq_len(%query: !torch.vtensor<[1,32,10,64],f32>, 
 // -----
 
 // Test GQA with independent key/value head counts (H_k != H_v).
-// Q=8 heads, K=4 heads, V=2 heads. Key should be repeated 2x, value 4x.
-// Verifies the repeat factors are applied to the correct operands.
+// Q=8 heads, K=4 heads, V=2 heads. Key and value are repeated only up to the
+// 4 heads of their least common multiple: key not at all, value 2x. The 2
+// query heads of each of these heads attend as one head with 2 * 10 rows.
 // CHECK-LABEL: @sdpa_gqa_independent_kv_heads
-// key: 4 heads repeated 2x -> broadcast to [1,4,2,20,64]
-// CHECK: torch.aten.broadcast_to {{.*}} : !torch.vtensor<[1,4,1,20,64],f32>, !torch.list<int> -> !torch.vtensor<[1,4,2,20,64],f32>
-// value: 2 heads repeated 4x -> broadcast to [1,2,4,20,64]
-// CHECK: torch.aten.broadcast_to {{.*}} : !torch.vtensor<[1,2,1,20,64],f32>, !torch.list<int> -> !torch.vtensor<[1,2,4,20,64],f32>
-// CHECK: tm_tensor.attention
-// CHECK-SAME: tensor<8x10x64xf32>, tensor<8x20x64xf32>, tensor<8x20x64xf32>
+// CHECK-NOT:     torch.aten.broadcast_to {{.*}} !torch.vtensor<[1,4,1,20,64],f32>
+// CHECK:         torch.aten.broadcast_to {{.*}} : !torch.vtensor<[1,2,1,20,64],f32>, !torch.list<int> -> !torch.vtensor<[1,2,2,20,64],f32>
+// CHECK-NOT:     torch.aten.broadcast_to
+// CHECK:         tensor.collapse_shape %{{.+}} {{\[\[}}0], [1], [2, 3], [4]] : tensor<1x4x2x10x64xf32> into tensor<1x4x20x64xf32>
+// CHECK:         tm_tensor.attention
+// CHECK-SAME:      tensor<4x20x64xf32>, tensor<4x20x64xf32>, tensor<4x20x64xf32>
+// CHECK-SAME:      outs({{.*}} : tensor<4x20x64xf32>)
+// CHECK:         tensor.collapse_shape %{{.+}} {{\[\[}}0], [1, 2], [3], [4]] : tensor<1x4x2x10x64xf32> into tensor<1x8x10x64xf32>
 func.func @sdpa_gqa_independent_kv_heads(%query: !torch.vtensor<[1,8,10,64],f32>, %key: !torch.vtensor<[1,4,20,64],f32>, %value: !torch.vtensor<[1,2,20,64],f32>) -> !torch.vtensor<[1,8,10,64],f32> {
   %float0 = torch.constant.float 0.000000e+00
   %false = torch.constant.bool false
@@ -79,6 +90,83 @@ func.func @sdpa_gqa_independent_kv_heads(%query: !torch.vtensor<[1,8,10,64],f32>
   %none = torch.constant.none
   %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %none, %float0, %false, %none, %true : !torch.vtensor<[1,8,10,64],f32>, !torch.vtensor<[1,4,20,64],f32>, !torch.vtensor<[1,2,20,64],f32>, !torch.none, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[1,8,10,64],f32>
   return %0 : !torch.vtensor<[1,8,10,64],f32>
+}
+
+// -----
+
+// The mask rows follow the query rows of each KV head, also with dynamic
+// sequence lengths: the broadcast mask is viewed as 2 heads of 4 * S rows, and
+// the result rows as 8 heads of S rows.
+// CHECK-LABEL: @sdpa_gqa_mask_dynamic_seq
+// CHECK-NOT:     torch.aten.broadcast_to
+// CHECK:         %[[MASK:.+]] = linalg.generic {{.+}} ins(%{{.+}} : tensor<1x1x?x?xi1>) outs(%{{.+}} : tensor<1x8x?x?xi1>)
+// CHECK:         %[[Q_GROUPS:.+]] = tensor.expand_shape %{{.+}} {{\[\[}}0], [1, 2], [3], [4]] output_shape [1, 2, 4, %{{.+}}, 16] : tensor<1x8x?x16xf32> into tensor<1x2x4x?x16xf32>
+// CHECK:         %[[Q_ROWS:.+]] = tensor.collapse_shape %[[Q_GROUPS]] {{\[\[}}0], [1], [2, 3], [4]] : tensor<1x2x4x?x16xf32> into tensor<1x2x?x16xf32>
+// CHECK:         %[[MASK_GROUPS:.+]] = tensor.expand_shape %[[MASK]] {{\[\[}}0], [1, 2], [3], [4]] output_shape [1, 2, 4, %{{.+}}, %{{.+}}] : tensor<1x8x?x?xi1> into tensor<1x2x4x?x?xi1>
+// CHECK:         %[[MASK_ROWS:.+]] = tensor.collapse_shape %[[MASK_GROUPS]] {{\[\[}}0], [1], [2, 3], [4]] : tensor<1x2x4x?x?xi1> into tensor<1x2x?x?xi1>
+// CHECK:         %[[Q:.+]] = tensor.collapse_shape %[[Q_ROWS]] {{\[\[}}0, 1], [2], [3]] : tensor<1x2x?x16xf32> into tensor<2x?x16xf32>
+// CHECK:         %[[M:.+]] = tensor.collapse_shape %[[MASK_ROWS]] {{\[\[}}0, 1], [2], [3]] : tensor<1x2x?x?xi1> into tensor<2x?x?xi1>
+// CHECK:         %[[ATTN:.+]] = tm_tensor.attention ins(%[[Q]], %{{.+}}, %{{.+}}, %[[M]] : tensor<2x?x16xf32>, tensor<2x?x16xf32>, tensor<2x?x16xf32>, tensor<2x?x?xi1>)
+// CHECK:         %[[OUT_ROWS:.+]] = tensor.expand_shape %[[ATTN]] {{\[\[}}0, 1], [2], [3]] output_shape [1, 2, %{{.+}}, 16] : tensor<2x?x16xf32> into tensor<1x2x?x16xf32>
+// CHECK:         %[[ROWS:.+]] = tensor.dim %[[OUT_ROWS]], %{{.+}} : tensor<1x2x?x16xf32>
+// CHECK:         %[[C4:.+]] = arith.constant 4 : index
+// CHECK-NEXT:    %[[SEQ:.+]] = arith.divsi %[[ROWS]], %[[C4]] : index
+// CHECK:         %[[OUT_GROUPS:.+]] = tensor.expand_shape %[[OUT_ROWS]] {{\[\[}}0], [1], [2, 3], [4]] output_shape [1, 2, 4, %[[SEQ]], 16] : tensor<1x2x?x16xf32> into tensor<1x2x4x?x16xf32>
+// CHECK:         tensor.collapse_shape %[[OUT_GROUPS]] {{\[\[}}0], [1, 2], [3], [4]] : tensor<1x2x4x?x16xf32> into tensor<1x8x?x16xf32>
+func.func @sdpa_gqa_mask_dynamic_seq(%query: !torch.vtensor<[1,8,?,16],f32>, %key: !torch.vtensor<[1,2,?,16],f32>, %value: !torch.vtensor<[1,2,?,16],f32>, %mask: !torch.vtensor<[1,1,?,?],i1>) -> !torch.vtensor<[1,8,?,16],f32> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %mask, %float0, %false, %none, %true : !torch.vtensor<[1,8,?,16],f32>, !torch.vtensor<[1,2,?,16],f32>, !torch.vtensor<[1,2,?,16],f32>, !torch.vtensor<[1,1,?,?],i1>, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[1,8,?,16],f32>
+  return %0 : !torch.vtensor<[1,8,?,16],f32>
+}
+
+// -----
+
+// Without enable_gqa, a single key/value head broadcasts over the query heads,
+// so all 4 query heads attend as one head with 4 * 3 rows.
+// CHECK-LABEL: @sdpa_kv_head_broadcast
+// CHECK-NOT:     torch.aten.broadcast_to
+// CHECK:         tensor.collapse_shape %{{.+}} {{\[\[}}0], [1], [2, 3], [4]] : tensor<2x1x4x3x16xf32> into tensor<2x1x12x16xf32>
+// CHECK:         tm_tensor.attention
+// CHECK-SAME:      tensor<2x12x16xf32>, tensor<2x5x16xf32>, tensor<2x5x16xf32>
+// CHECK:         tensor.collapse_shape %{{.+}} {{\[\[}}0], [1, 2], [3], [4]] : tensor<2x1x4x3x16xf32> into tensor<2x4x3x16xf32>
+func.func @sdpa_kv_head_broadcast(%query: !torch.vtensor<[2,4,3,16],f32>, %key: !torch.vtensor<[2,1,5,16],f32>, %value: !torch.vtensor<[2,1,5,16],f32>) -> !torch.vtensor<[2,4,3,16],f32> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %none, %float0, %false, %none, %false : !torch.vtensor<[2,4,3,16],f32>, !torch.vtensor<[2,1,5,16],f32>, !torch.vtensor<[2,1,5,16],f32>, !torch.none, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[2,4,3,16],f32>
+  return %0 : !torch.vtensor<[2,4,3,16],f32>
+}
+
+// -----
+
+// A result type with a dynamic head dim takes the static query heads, and the
+// result is cast to it.
+// CHECK-LABEL: @sdpa_gqa_result_heads_dynamic
+// CHECK:         %[[OUT:.+]] = tensor.collapse_shape %{{.+}} {{\[\[}}0], [1, 2], [3], [4]] : tensor<1x2x4x3x16xf32> into tensor<1x8x3x16xf32>
+// CHECK-NEXT:    %[[CAST:.+]] = tensor.cast %[[OUT]] : tensor<1x8x3x16xf32> to tensor<1x?x3x16xf32>
+// CHECK-NEXT:    torch_c.from_builtin_tensor %[[CAST]] : tensor<1x?x3x16xf32> -> !torch.vtensor<[1,?,3,16],f32>
+func.func @sdpa_gqa_result_heads_dynamic(%query: !torch.vtensor<[1,8,3,16],f32>, %key: !torch.vtensor<[1,2,5,16],f32>, %value: !torch.vtensor<[1,2,5,16],f32>) -> !torch.vtensor<[1,?,3,16],f32> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %none, %float0, %false, %none, %true : !torch.vtensor<[1,8,3,16],f32>, !torch.vtensor<[1,2,5,16],f32>, !torch.vtensor<[1,2,5,16],f32>, !torch.none, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[1,?,3,16],f32>
+  return %0 : !torch.vtensor<[1,?,3,16],f32>
+}
+
+// -----
+
+// The attention mask must have the query rank.
+func.func @sdpa_mask_rank_mismatch(%query: !torch.vtensor<[1,4,10,16],f32>, %key: !torch.vtensor<[1,4,20,16],f32>, %value: !torch.vtensor<[1,4,20,16],f32>, %mask: !torch.vtensor<[10,20],f32>) -> !torch.vtensor<[1,4,10,16],f32> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.scaled_dot_product_attention'}}
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %mask, %float0, %false, %none, %false : !torch.vtensor<[1,4,10,16],f32>, !torch.vtensor<[1,4,20,16],f32>, !torch.vtensor<[1,4,20,16],f32>, !torch.vtensor<[10,20],f32>, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[1,4,10,16],f32>
+  return %0 : !torch.vtensor<[1,4,10,16],f32>
 }
 
 // -----

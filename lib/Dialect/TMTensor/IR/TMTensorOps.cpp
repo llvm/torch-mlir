@@ -10,6 +10,7 @@
 #include "torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorOps.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -161,12 +162,13 @@ bool AttentionOp::payloadUsesValueFromOperand(OpOperand *opOperand) {
   return operand == getQuery() || operand == getKey() || operand == getValue();
 }
 
-// Performs a matmul between lhs and rhs
+// Performs a matmul between lhs and rhs, accumulating in `accType`
 // Note that "transposed" means the last two dims of rhs are swapped
 static void matmul(OpBuilder &b, Location loc, Value lhs, ValueRange lhsSizes,
                    Value rhs, ValueRange rhsSizes, Value output,
-                   ValueRange outputSizes, bool transposed = false) {
-  auto elementType = cast<MemRefType>(lhs.getType()).getElementType();
+                   ValueRange outputSizes, Type accType,
+                   bool transposed = false) {
+  Type outputElementType = cast<MemRefType>(output.getType()).getElementType();
   Value one = arith::ConstantIndexOp::create(b, loc, 1);
   Value zero = arith::ConstantIndexOp::create(b, loc, 0);
   auto rank = outputSizes.size();
@@ -177,8 +179,8 @@ static void matmul(OpBuilder &b, Location loc, Value lhs, ValueRange lhsSizes,
       b, loc, SmallVector<Value>(rank, zero), outputSizes,
       SmallVector<Value>(rank, one),
       [&](OpBuilder &b, Location loc, ValueRange localIVs) {
-        Value acc = arith::ConstantOp::create(b, loc, elementType,
-                                              b.getFloatAttr(elementType, 0.0));
+        Value acc = arith::ConstantOp::create(b, loc, accType,
+                                              b.getFloatAttr(accType, 0.0));
         Value sum =
             scf::ForOp::create(
                 b, loc, zero, reductionDimSize, one, SmallVector<Value>{acc},
@@ -191,14 +193,20 @@ static void matmul(OpBuilder &b, Location loc, Value lhs, ValueRange lhsSizes,
                               rhsIVs[rhsIVs.size() - 2]);
 
                   Value acc = accs[0];
-                  Value rElem = memref::LoadOp::create(b, loc, lhs, lhsIVs);
-                  Value cElem = memref::LoadOp::create(b, loc, rhs, rhsIVs);
+                  Value rElem = convertScalarToDtype(
+                      b, loc, memref::LoadOp::create(b, loc, lhs, lhsIVs),
+                      accType, /*isUnsignedCast=*/false);
+                  Value cElem = convertScalarToDtype(
+                      b, loc, memref::LoadOp::create(b, loc, rhs, rhsIVs),
+                      accType, /*isUnsignedCast=*/false);
                   Value x = arith::MulFOp::create(b, loc, rElem, cElem);
                   x = arith::AddFOp::create(b, loc, x, acc);
 
                   scf::YieldOp::create(b, loc, x);
                 })
                 ->getResult(0);
+        sum = convertScalarToDtype(b, loc, sum, outputElementType,
+                                   /*isUnsignedCast=*/false);
         memref::StoreOp::create(b, loc, sum, output, localIVs);
       });
 }
@@ -223,13 +231,18 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
   auto keyRank = keyType.getRank();
   auto valueRank = valueType.getRank();
   auto keySizes = keyType.getShape();
+  // The scores, the softmax and both matmuls accumulate in at least f32, as
+  // eager PyTorch does for f16 and bf16: f16 scores overflow, and sums in
+  // either type lose precision.
   Type elementType = queryType.getElementType();
+  Type accType =
+      elementType.getIntOrFloatBitWidth() < 32 ? b.getF32Type() : elementType;
 
-  Value zeroF = arith::ConstantOp::create(b, loc, elementType,
-                                          b.getFloatAttr(elementType, 0.0));
+  Value zeroF =
+      arith::ConstantOp::create(b, loc, accType, b.getFloatAttr(accType, 0.0));
   Value negInfF = arith::ConstantOp::create(
-      b, loc, elementType,
-      b.getFloatAttr(elementType, -std::numeric_limits<double>::infinity()));
+      b, loc, accType,
+      b.getFloatAttr(accType, -std::numeric_limits<double>::infinity()));
 
   // TODO: This needs to be fixed, it assumes everything is dynamic however if
   // any shapes are static the `memref.alloc` generated is illegal.
@@ -247,7 +260,7 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
   auto weightRank = queryRank;
   auto weightSizes = SmallVector<int64_t>(queryType.getShape());
   weightSizes[weightRank - 1] = keySizes[keyRank - 2];
-  auto weightType = MemRefType::get(weightSizes, queryType.getElementType());
+  auto weightType = MemRefType::get(weightSizes, accType);
 
   // Setup the weight dynamic sizes:
   SmallVector<Value> weightDynSizes(queryDynSizes);
@@ -261,7 +274,7 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
   Value weight =
       memref::AllocOp::create(b, loc, weightType, weightFilteredDynSizes);
   matmul(b, loc, query, queryDynSizes, key, keyDynSizes, weight, weightDynSizes,
-         /*transposed=*/true);
+         accType, /*transposed=*/true);
 
   // weight = softmax(weight)
   Value dim = weightDynSizes[weightRank - 1];
@@ -270,13 +283,12 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
   Value scaleFactor;
   if (scale)
     scaleFactor = arith::ConstantOp::create(
-        b, loc, elementType,
-        b.getFloatAttr(elementType, scale->convertToDouble()));
+        b, loc, accType, b.getFloatAttr(accType, scale->convertToDouble()));
   else
     scaleFactor = math::SqrtOp::create(
         b, loc,
         arith::UIToFPOp::create(
-            b, loc, elementType,
+            b, loc, accType,
             arith::IndexCastUIOp::create(b, loc, b.getI32Type(),
                                          queryDynSizes[queryRank - 1])));
 
@@ -305,6 +317,9 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
           if (maskType.getElementType().isInteger(1)) {
             maskValue =
                 arith::SelectOp::create(b, loc, maskValue, zeroF, negInfF);
+          } else {
+            maskValue = convertScalarToDtype(b, loc, maskValue, accType,
+                                             /*isUnsignedCast=*/false);
           }
           Value maskedWeight =
               arith::AddFOp::create(b, loc, weightValue, maskValue);
@@ -360,7 +375,7 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
       });
 
   Value expWeightSum = memref::AllocOp::create(
-      b, loc, MemRefType::get(rowSizes, elementType), expWeightDynDims);
+      b, loc, MemRefType::get(rowSizes, accType), expWeightDynDims);
   scf::ParallelOp::create(b, loc, SmallVector<Value>(weightRank - 1, zero),
                           rowDynSizes, SmallVector<Value>(weightRank - 1, one),
                           [&](OpBuilder &b, Location loc, ValueRange localIVs) {
@@ -410,7 +425,7 @@ LogicalResult AttentionOp::generateScalarImplementation(OpBuilder &b,
 
   // output = weight @ value
   matmul(b, loc, weight, weightDynSizes, value, valueDynSizes, output,
-         outputDynSizes, /*transposed=*/false);
+         outputDynSizes, accType, /*transposed=*/false);
 
   return success();
 }

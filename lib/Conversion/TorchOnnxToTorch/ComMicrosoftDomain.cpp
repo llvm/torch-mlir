@@ -976,10 +976,7 @@ static Value quantizeKvCache(ConversionPatternRewriter &rewriter, Location loc,
 }
 
 /// Dequantizes stored cache values to `dtype`: the stored value, less the
-/// bias of 8 for 4-bit values, times the scale. Not a PT2E dequantize op,
-/// because per-channel scales vary along two dims, the KV head and the
-/// channel, while dequantize_per_channel takes one axis. One form serves both
-/// scale kinds.
+/// bias of 8 for 4-bit values, times the scale.
 static Value dequantizeKvCache(ConversionPatternRewriter &rewriter,
                                Location loc, Value stored, Value scale,
                                int64_t bitWidth, Type dtype) {
@@ -1208,8 +1205,8 @@ matchGroupQueryAttention(OpBinder binder, ConversionPatternRewriter &rewriter) {
   // onnxruntime checks the rotary caches whenever they are given. It rotates
   // twice the cos_cache width, a multiple of 16 values of a head size that is
   // a multiple of 16, and needs a cache row for each of the
-  // total_sequence_length positions. The rotary lowering checks a width known
-  // only at runtime against the head size.
+  // total_sequence_length positions. The width gives the rotary dim, so it
+  // must be static.
   if (info.cosCache) {
     auto cosCacheType = cast<Torch::ValueTensorType>(info.cosCache.getType());
     auto sinCacheType = cast<Torch::ValueTensorType>(info.sinCache.getType());
@@ -1220,9 +1217,8 @@ matchGroupQueryAttention(OpBinder binder, ConversionPatternRewriter &rewriter) {
           !hasShapeAndDtype(sinCacheType, cosCacheType.getSizes(), info.dtype))
         return false;
       int64_t width = cosCacheType.getSizes()[1];
-      return info.headSize % 16 == 0 && width != 0 &&
-             (width == Torch::kUnknownSize ||
-              (width % 8 == 0 && 2 * width <= info.headSize)) &&
+      return info.headSize % 16 == 0 && width != Torch::kUnknownSize &&
+             width != 0 && width % 8 == 0 && 2 * width <= info.headSize &&
              !isKnownLess(cosCacheType.getSizes()[0], totalSeqLen);
     };
     if (!isSupportedRotaryCache())
@@ -1370,9 +1366,18 @@ matchGroupQueryAttention(OpBinder binder, ConversionPatternRewriter &rewriter) {
     return rewriter.notifyMatchFailure(
         op, "expected present caches as long as the past ones, or longer by "
             "the key length");
-  if (info.qkType && isKnownLess(info.presentLen, info.qkType.getSizes()[3]))
+  // Attention reads total_sequence_length rows, which a growing present cache
+  // holds exactly, and which output_qk and attention_bias span.
+  int64_t attendedLen =
+      !info.windowed && isKnownLess(info.pastLen, info.presentLen)
+          ? info.presentLen
+          : Torch::kUnknownSize;
+  if (info.qkType &&
+      (isKnownLess(info.presentLen, info.qkType.getSizes()[3]) ||
+       !areCompatibleSizes(attendedLen, info.qkType.getSizes()[3])))
     return rewriter.notifyMatchFailure(
-        op, "expected an output_qk no longer than the present caches");
+        op, "expected an output_qk no longer than the present caches, and as "
+            "long as a growing one");
   // A windowed cache keeps the capacity of the past cache, and drops
   // capacity - local_window_size + 1 rows at a time.
   if (info.windowed && (!info.pastKey || info.qkOutput != GqaQkOutput::None ||
@@ -1409,7 +1414,8 @@ matchGroupQueryAttention(OpBinder binder, ConversionPatternRewriter &rewriter) {
     if ((!hasBiasShape(1) && !hasBiasShape(batch)) ||
         !llvm::is_contained({int64_t(1), numHeads, Torch::kUnknownSize},
                             type.getSizes()[1]) ||
-        (!info.windowed && isKnownLess(info.presentLen, type.getSizes()[3])))
+        (!info.windowed && isKnownLess(info.presentLen, type.getSizes()[3])) ||
+        !areCompatibleSizes(attendedLen, type.getSizes()[3]))
       return rewriter.notifyMatchFailure(
           op, "expected attention_bias of the query dtype and shape [batch or "
               "1, num_heads or 1, sequence, total_sequence_length]");
@@ -1737,15 +1743,7 @@ convertGroupQueryAttention(OpBinder binder,
     int64_t cacheWidth =
         cast<Torch::ValueTensorType>(info.cosCache.getType()).getSizes()[1];
     Value interleaved = createConstant(info.rotaryInterleaved);
-    Value rotaryDimV;
-    if (cacheWidth != Torch::kUnknownSize) {
-      rotaryDimV = createConstant(2 * cacheWidth);
-    } else {
-      Value cacheWidthV = Torch::getTensorDimSize(rewriter, info.cosCache, 1);
-      Value two = createConstant(2);
-      rotaryDimV =
-          rewriter.createOrFold<Torch::AtenMulIntOp>(loc, cacheWidthV, two);
-    }
+    Value rotaryDimV = createConstant(2 * cacheWidth);
     Value rotaryScale = Torch::ConstantFloatOp::create(b, APFloat(1.0));
     auto rotate = [&](Value x, int64_t heads) -> Value {
       Value headsV = createConstant(heads);
@@ -1778,9 +1776,6 @@ convertGroupQueryAttention(OpBinder binder,
       v = quantizeKvCache(rewriter, loc, v, vScale, bitWidth);
     }
   }
-  // The value of rows that hold no token, created with the past buffers.
-  Value fill;
-
   // Attention reads one KV buffer per side. Per batch entry, rows
   // [0, attentionPast) precede the first query, and the rows from
   // attentionTotal on hold no token. With a past cache, the buffers are built
@@ -1792,10 +1787,9 @@ convertGroupQueryAttention(OpBinder binder,
   Value attentionPast = pastTokens;
   Value attentionTotal = totalTokens;
   // For a windowed cache: the absolute position of buffer row 0, which only
-  // attention_bias reads, the buffer row of each present row, and whether that
-  // present row holds a token.
-  Value bufferStart, compactIndex, isResident;
-  // [0, bufferLen) as si64, for both the cache rows and the score columns.
+  // attention_bias reads, and the buffer row of each present row.
+  Value bufferStart, compactIndex;
+  // [0, bufferLen) as si64, for both the buffer rows and the score columns.
   Value bufferRange;
   int64_t pastLen = info.pastLen;
   int64_t presentLen = info.presentLen;
@@ -1805,8 +1799,6 @@ convertGroupQueryAttention(OpBinder binder,
                             seqLen != Torch::kUnknownSize &&
                             presentLen == seqLen;
   if (info.pastKey && !appendsToEmptyPast) {
-    fill = bitWidth ? zero
-                    : Value(Torch::ConstantFloatOp::create(b, APFloat(0.0)));
     Value pastLenV = Torch::getTensorDimSize(rewriter, info.pastKey, 2);
     // The new rows. A key of dynamic length may hold no tokens at runtime,
     // which onnxruntime reads as a shared KV cache.
@@ -1820,9 +1812,8 @@ convertGroupQueryAttention(OpBinder binder,
       newRows = Torch::kUnknownSize;
       newRowsV = Torch::getTensorDimSize(rewriter, info.key, 1);
     }
-    // The rows kept from the past cache, the first row that the new rows
-    // overwrite, and the rows that the past cache lacks.
-    Value keptRows;
+    // The first row that the new rows overwrite, and the rows that the past
+    // cache lacks.
     Value writeStart = pastTokens;
     Value padRows;
     if (info.windowed) {
@@ -1848,7 +1839,6 @@ convertGroupQueryAttention(OpBinder binder,
           b, perBatchType, cachedTokens, seqLenV, one);
       Value residentAfter = getWindowedCacheLength(
           rewriter, loc, tokensAfter, pastLenV, blockSize, blockSizeMinusOne);
-      keptRows = residentBefore;
       writeStart = residentBefore;
       attentionPast = residentBefore;
       attentionTotal = Torch::AtenAddScalarOp::create(
@@ -1864,7 +1854,7 @@ convertGroupQueryAttention(OpBinder binder,
       bufferLenV =
           rewriter.createOrFold<Torch::AtenAddIntOp>(loc, pastLenV, seqLenV);
       // Present row r is buffer row r + dropped. The rows past the residents
-      // read a clamped row and are zeroed.
+      // read a clamped row and hold no token.
       Value dropped = Torch::AtenSubTensorOp::create(
           b, perBatchType, attentionTotal, residentAfter, one);
       Value presentRows =
@@ -1886,25 +1876,7 @@ convertGroupQueryAttention(OpBinder binder,
           createIntList(b, {batchV, createConstant(kvNumHeads), pastLenV,
                             createConstant(storedHeadSize)}),
           cstFalse);
-      isResident = Torch::AtenLtTensorOp::create(
-          b,
-          b.getType<Torch::ValueTensorType>(
-              ArrayRef<int64_t>{batch, 1, pastLen, 1}, i1),
-          presentRows, viewAlongDim(rewriter, loc, residentAfter, 0, 4));
     } else {
-      // A shared KV cache keeps all tokens of the past cache, the other caches
-      // keep the past tokens.
-      keptRows = info.sharedKv ? totalTokens : pastTokens;
-      if (hasDynamicKeyRows) {
-        Value keyRows = Torch::PrimNumToTensorScalarOp::create(
-            b, b.getType<Torch::ValueTensorType>(ArrayRef<int64_t>{}, si64),
-            newRowsV);
-        Value isSharedKv = Torch::AtenEqScalarOp::create(
-            b, b.getType<Torch::ValueTensorType>(ArrayRef<int64_t>{}, i1),
-            keyRows, zero);
-        keptRows = Torch::AtenWhereSelfOp::create(b, perBatchType, isSharedKv,
-                                                  totalTokens, pastTokens);
-      }
       // The present cache holds max(total_sequence_length, past length)
       // rows: a growing cache appends, a fixed-capacity one keeps its size.
       bufferLen = presentLen;
@@ -1916,72 +1888,88 @@ convertGroupQueryAttention(OpBinder binder,
         padRows = rewriter.createOrFold<Torch::AtenSubIntOp>(loc, bufferLenV,
                                                              pastLenV);
     }
-    // onnxruntime zeroes the rows that it neither copies from the past nor
-    // writes.
-    bufferRange = createRange(rewriter, loc, bufferLenV, bufferLen);
-    Value rows = viewAlongDim(rewriter, loc, bufferRange, 2, 4);
-    Value isKept = Torch::AtenLtTensorOp::create(
-        b,
-        b.getType<Torch::ValueTensorType>(
-            ArrayRef<int64_t>{batch, 1, bufferLen, 1}, i1),
-        rows, viewAlongDim(rewriter, loc, keptRows, 0, 4));
-    // The new rows follow the kept ones. A single new row, as in decoding, is
-    // selected into the buffer instead of scattered.
-    Value isWritten, writeIndex;
+    // Only the new rows are written, from writeStart of each batch entry on,
+    // so that a backend can update the cache in place. The other rows keep the
+    // past contents, as in onnxruntime's shared past and present buffer. Each
+    // written row is indexed by its batch entry, KV head and buffer row.
+    Value writeIndices;
     if (k) {
-      Value firstWriteRow = viewAlongDim(rewriter, loc, writeStart, 0, 4);
-      if (newRows == 1) {
-        isWritten = Torch::AtenEqTensorOp::create(
-            b,
-            b.getType<Torch::ValueTensorType>(
-                ArrayRef<int64_t>{batch, 1, bufferLen, 1}, i1),
-            rows, firstWriteRow);
-      } else {
-        Value newRowRange =
-            createIndexRange(rewriter, loc, newRowsV, newRows, 2, 4);
-        Value writeRows = Torch::AtenAddTensorOp::create(
-            b,
-            b.getType<Torch::ValueTensorType>(
-                ArrayRef<int64_t>{batch, 1, newRows, 1}, si64),
-            firstWriteRow, newRowRange, one);
-        writeIndex = Torch::AtenExpandOp::create(
-            b,
-            getTypeWithSizes(writeRows,
-                             {batch, kvNumHeads, newRows, storedHeadSize}),
-            writeRows,
-            createIntList(b, {batchV, createConstant(kvNumHeads), newRowsV,
-                              createConstant(storedHeadSize)}),
-            cstFalse);
-      }
+      Value batchIndex = createIndexRange(rewriter, loc, batchV, batch, 0, 3);
+      Value headIndex = createIndexRange(
+          rewriter, loc, createConstant(kvNumHeads), kvNumHeads, 1, 3);
+      Value newRowRange =
+          createIndexRange(rewriter, loc, newRowsV, newRows, 2, 3);
+      Value writeRows = Torch::AtenAddTensorOp::create(
+          b,
+          b.getType<Torch::ValueTensorType>(
+              ArrayRef<int64_t>{batch, 1, newRows}, si64),
+          viewAlongDim(rewriter, loc, writeStart, 0, 3), newRowRange, one);
+      writeIndices = Torch::PrimListConstructOp::create(
+          b,
+          Torch::ListType::get(
+              cast<Torch::BaseTensorType>(writeRows.getType())
+                  .getWithSizesAndDtype(std::nullopt, nullptr)),
+          ValueRange{batchIndex, headIndex, writeRows});
     }
     auto bufferType = b.getType<Torch::ValueTensorType>(
         ArrayRef<int64_t>{batch, kvNumHeads, bufferLen, storedHeadSize},
         info.cacheDtype);
+    // The rows that the past cache lacks are 0 until written.
+    Value fill;
+    if (padRows)
+      fill = bitWidth ? zero
+                      : Value(Torch::ConstantFloatOp::create(b, APFloat(0.0)));
     auto buildCache = [&](Value past, Value current) -> Value {
       Value cache = past;
       if (padRows)
         cache = Torch::AtenConstantPadNdOp::create(
             b, bufferType, cache, createIntList(b, {zero, zero, zero, padRows}),
             fill);
-      cache = Torch::AtenWhereScalarOtherOp::create(b, bufferType, isKept,
-                                                    cache, fill);
       if (!current)
         return cache;
       if (bitWidth == 4)
         current = packLastDimension(rewriter, loc, current, 4);
-      if (isWritten)
-        return Torch::AtenWhereSelfOp::create(b, bufferType, isWritten, current,
-                                              cache);
-      return Torch::AtenScatterSrcOp::create(
-          b, bufferType, cache, createConstant(2), writeIndex, current);
+      return Torch::AtenIndexPutHackedTwinOp::create(b, bufferType, cache,
+                                                     writeIndices, current,
+                                                     /*accumulate=*/cstFalse);
     };
     keyCache = buildCache(info.pastKey, k);
     valueCache = buildCache(info.pastValue, v);
     keyBuffer = keyCache;
     valueBuffer = valueCache;
+    // Attention reads the first total_sequence_length rows. A growing cache
+    // holds exactly these, a windowed one masks its rows, and any other cache
+    // is sliced to them, so that attention skips the rows without a token.
+    bool readsTotalRows = !info.windowed && !isKnownLess(pastLen, presentLen);
+    if (readsTotalRows) {
+      bufferLen = Torch::kUnknownSize;
+      bufferLenV = getTotalSeqLen();
+      keyBuffer =
+          createSlice(rewriter, loc, keyBuffer, 2, zero, bufferLenV, bufferLen);
+      valueBuffer = createSlice(rewriter, loc, valueBuffer, 2, zero, bufferLenV,
+                                bufferLen);
+    }
     if (bitWidth == 4) {
-      keyBuffer = unpackLastDimension(rewriter, loc, keyCache, 4);
-      valueBuffer = unpackLastDimension(rewriter, loc, valueCache, 4);
+      keyBuffer = unpackLastDimension(rewriter, loc, keyBuffer, 4);
+      valueBuffer = unpackLastDimension(rewriter, loc, valueBuffer, 4);
+    }
+    // Attention masks the rows of each batch entry from attentionTotal on. A
+    // float cache may hold anything there, such as NaN, which a mask does not
+    // remove, so attention reads these rows as 0. A single batch entry has no
+    // such rows within the first total_sequence_length ones.
+    if (!bitWidth && !(batch == 1 && readsTotalRows)) {
+      bufferRange = createRange(rewriter, loc, bufferLenV, bufferLen);
+      Value isTokenRow = Torch::AtenLtTensorOp::create(
+          b,
+          b.getType<Torch::ValueTensorType>(
+              ArrayRef<int64_t>{batch, 1, bufferLen, 1}, i1),
+          viewAlongDim(rewriter, loc, bufferRange, 2, 4),
+          viewAlongDim(rewriter, loc, attentionTotal, 0, 4));
+      Value zeroF = Torch::ConstantFloatOp::create(b, APFloat(0.0));
+      keyBuffer = Torch::AtenWhereScalarOtherOp::create(
+          b, keyBuffer.getType(), isTokenRow, keyBuffer, zeroF);
+      valueBuffer = Torch::AtenWhereScalarOtherOp::create(
+          b, valueBuffer.getType(), isTokenRow, valueBuffer, zeroF);
     }
   }
 
@@ -1994,8 +1982,6 @@ convertGroupQueryAttention(OpBinder binder,
           cast<Torch::ValueTensorType>(compactIndex.getType()).getSizes());
       present = Torch::AtenGatherOp::create(
           b, compactType, cache, createConstant(2), compactIndex, cstFalse);
-      present = Torch::AtenWhereScalarOtherOp::create(
-          b, compactType, isResident, present, fill);
     }
     return Torch::adjustStaticInformation(b, loc, present, type,
                                           /*userAllowsRefinement=*/false);
@@ -2062,8 +2048,10 @@ convertGroupQueryAttention(OpBinder binder,
         Torch::AtenGeTensorOp::create(b, maskType, columns, windowStart));
   }
 
-  // attention_bias over the buffer rows. Its columns are absolute positions,
-  // so a windowed buffer reads them from the position of its row 0.
+  // attention_bias over the buffer rows. Its columns are the absolute
+  // positions [0, total_sequence_length), which the other buffers hold in
+  // order, so only a windowed buffer reads them from the position of its row
+  // 0.
   Value bias = info.attentionBias;
   if (bias) {
     auto biasType = cast<Torch::ValueTensorType>(bias.getType());
@@ -2074,10 +2062,10 @@ convertGroupQueryAttention(OpBinder binder,
     bool dynamicBatch = sizes[0] == Torch::kUnknownSize;
     bool dynamicHeads = sizes[1] == Torch::kUnknownSize;
     int64_t biasHeads = dynamicHeads ? numHeads : sizes[1];
-    int64_t biasLen = sizes[3];
     if (bufferStart) {
       // The gather reads the bias rows expanded to the batch and heads, which
       // a bias of these static sizes already has.
+      int64_t biasLen = sizes[3];
       Value biasLenV = Torch::getTensorDimSize(rewriter, bias, 3);
       Value biasColumns = Torch::AtenAddTensorOp::create(
           b,
@@ -2115,18 +2103,6 @@ convertGroupQueryAttention(OpBinder binder,
             createIntList(b, {batchSize, headsSize, keep, keep});
         bias = Torch::AtenExpandOp::create(b, getTypeWithSizes(bias, sizes),
                                            bias, expandedSizes, cstFalse);
-      }
-      // The buffer rows past total_sequence_length hold no token and are
-      // masked.
-      if (biasLen != bufferLen || bufferLen == Torch::kUnknownSize) {
-        Value biasLenV = Torch::getTensorDimSize(rewriter, bias, 3);
-        Value padColumns = rewriter.createOrFold<Torch::AtenSubIntOp>(
-            loc, bufferLenV, biasLenV);
-        Value pads = createIntList(b, {zero, padColumns});
-        Value padValue = Torch::ConstantFloatOp::create(b, APFloat(0.0));
-        bias = Torch::AtenConstantPadNdOp::create(
-            b, getTypeWithSizes(bias, {sizes[0], biasHeads, seqLen, bufferLen}),
-            bias, pads, padValue);
       }
     }
   }
@@ -2166,17 +2142,9 @@ convertGroupQueryAttention(OpBinder binder,
   Value output = mergeHeads(rewriter, loc, attention);
   output = Torch::adjustStaticInformation(b, loc, output, info.outputType,
                                           /*userAllowsRefinement=*/false);
-  if (qk) {
-    // output_qk covers the first total_sequence_length rows of the buffer.
-    int64_t qkLen = info.qkType.getSizes()[3];
-    if (qkLen != bufferLen || qkLen == Torch::kUnknownSize) {
-      Value qkLenV = qkLen != Torch::kUnknownSize ? createConstant(qkLen)
-                                                  : getTotalSeqLen();
-      qk = createSlice(rewriter, loc, qk, 3, zero, qkLenV, qkLen);
-    }
+  if (qk)
     qk = Torch::adjustStaticInformation(b, loc, qk, info.qkType,
                                         /*userAllowsRefinement=*/false);
-  }
   // Results are positional, and omitted ones import as `!torch.none`.
   SmallVector<Value> results{output, presentKey, presentValue, qk};
   results.resize(op->getNumResults());

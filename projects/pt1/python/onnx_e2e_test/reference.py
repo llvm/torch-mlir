@@ -67,6 +67,58 @@ def mark_onnxruntime_reference(model):
     prop.value = "onnxruntime"
 
 
+# Model metadata key a test sets (through
+# ``OnnxTestCase.onnxruntime_shared_buffers``) to run ONNX Runtime with outputs
+# written into the buffers of inputs, as "output=input" pairs separated by ",".
+ONNXRUNTIME_SHARED_BUFFERS_KEY = "onnx_e2e_test.shared_buffers"
+
+
+def mark_onnxruntime_shared_buffers(model, shared_buffers):
+    """Mark *model* to run with each output of *shared_buffers* written into
+    the buffer of its input, as a past and present KV cache share a buffer."""
+    prop = model.metadata_props.add()
+    prop.key = ONNXRUNTIME_SHARED_BUFFERS_KEY
+    prop.value = ",".join(f"{out}={inp}" for out, inp in shared_buffers.items())
+
+
+def _get_shared_buffers(model):
+    for prop in model.metadata_props:
+        if prop.key == ONNXRUNTIME_SHARED_BUFFERS_KEY:
+            return dict(pair.split("=") for pair in prop.value.split(","))
+    return {}
+
+
+def _run_with_shared_buffers(session, model, feed, shared_buffers):
+    import onnxruntime as ort
+
+    binding = session.io_binding()
+    # The shared buffers are copies of the inputs, which ONNX Runtime updates
+    # in place and which are returned as the shared outputs.
+    shared_arrays, shared_values = {}, {}
+    for name, array in feed.items():
+        if name in shared_buffers.values():
+            shared_arrays[name] = array.copy()
+            shared_values[name] = ort.OrtValue.ortvalue_from_numpy(shared_arrays[name])
+            binding.bind_ortvalue_input(name, shared_values[name])
+        else:
+            binding.bind_cpu_input(name, array)
+    output_names = [info.name for info in model.graph.output]
+    for name in output_names:
+        if name in shared_buffers:
+            binding.bind_ortvalue_output(name, shared_values[shared_buffers[name]])
+        else:
+            binding.bind_output(name)
+    session.run_with_iobinding(binding)
+    return [
+        (
+            shared_arrays[shared_buffers[name]]
+            if name in shared_buffers
+            else np.array(value.numpy())
+        )
+        for name, value in zip(output_names, binding.get_outputs())
+    ]
+
+
 def create_reference_evaluator(model):
     # ONNX Runtime supplies the actual contrib kernels. Use it for
     # the entire graph so mixed standard/contrib graphs share one evaluator.
@@ -101,7 +153,12 @@ def run_reference(model, feed):
     inv_std_var of SkipSimplifiedLayerNormalization before 1.30.0), which
     would otherwise silently drop them from the comparison.
     """
-    outputs = create_reference_evaluator(model).run(None, feed)
+    evaluator = create_reference_evaluator(model)
+    shared_buffers = _get_shared_buffers(model)
+    if shared_buffers:
+        outputs = _run_with_shared_buffers(evaluator, model, feed, shared_buffers)
+    else:
+        outputs = evaluator.run(None, feed)
     missing = [
         info.name for info, out in zip(model.graph.output, outputs) if out is None
     ]
