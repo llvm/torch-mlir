@@ -2852,9 +2852,33 @@ func.func @test_tile(%arg0: !torch.vtensor<[2, 3, 4],f32>, %arg1: !torch.vtensor
 
 // CHECK-LABEL: func.func @test_sign
 func.func @test_sign(%arg0: !torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,5],f32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 9 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
-  // CHECK: torch.aten.sign %arg0 : !torch.vtensor<[3,4,5],f32> -> !torch.vtensor<[3,4,5],f32>
+  // CHECK: %[[ISNAN:.*]] = torch.aten.isnan %arg0 : !torch.vtensor<[3,4,5],f32> -> !torch.vtensor<[3,4,5],i1>
+  // CHECK: %[[SIGN:.*]] = torch.aten.sign %arg0 : !torch.vtensor<[3,4,5],f32> -> !torch.vtensor<[3,4,5],f32>
+  // CHECK: torch.aten.where.self %[[ISNAN]], %arg0, %[[SIGN]] : !torch.vtensor<[3,4,5],i1>, !torch.vtensor<[3,4,5],f32>, !torch.vtensor<[3,4,5],f32> -> !torch.vtensor<[3,4,5],f32>
   %0 = torch.operator "onnx.Sign"(%arg0) : (!torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,5],f32>
   return %0 : !torch.vtensor<[3,4,5],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @test_sign_int
+func.func @test_sign_int(%arg0: !torch.vtensor<[3,4,5],si32>) -> !torch.vtensor<[3,4,5],si32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 9 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  // CHECK-NOT: torch.aten.isnan
+  // CHECK: %[[SIGN:.*]] = torch.aten.sign %arg0 : !torch.vtensor<[3,4,5],si32> -> !torch.vtensor<[3,4,5],si32>
+  // CHECK-NEXT: return %[[SIGN]]
+  %0 = torch.operator "onnx.Sign"(%arg0) : (!torch.vtensor<[3,4,5],si32>) -> !torch.vtensor<[3,4,5],si32>
+  return %0 : !torch.vtensor<[3,4,5],si32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @test_sign_dynamic_f16
+func.func @test_sign_dynamic_f16(%arg0: !torch.vtensor<[?,4],f16>) -> !torch.vtensor<[?,4],f16> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 9 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  // CHECK: %[[ISNAN:.*]] = torch.aten.isnan %arg0 : !torch.vtensor<[?,4],f16> -> !torch.vtensor<[?,4],i1>
+  // CHECK: %[[SIGN:.*]] = torch.aten.sign %arg0 : !torch.vtensor<[?,4],f16> -> !torch.vtensor<[?,4],f16>
+  // CHECK: torch.aten.where.self %[[ISNAN]], %arg0, %[[SIGN]] : !torch.vtensor<[?,4],i1>, !torch.vtensor<[?,4],f16>, !torch.vtensor<[?,4],f16> -> !torch.vtensor<[?,4],f16>
+  %0 = torch.operator "onnx.Sign"(%arg0) : (!torch.vtensor<[?,4],f16>) -> !torch.vtensor<[?,4],f16>
+  return %0 : !torch.vtensor<[?,4],f16>
 }
 
 // -----
