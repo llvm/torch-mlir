@@ -2190,6 +2190,123 @@ def ArgmaxIntModule_multiple_maxs(module, tu: TestUtils):
 # ==============================================================================
 
 
+# Neighbouring values that are not distinguishable once rounded to f32.
+class ArgmaxInt64LargeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3], torch.int64, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.ops.aten.argmax(a, dim=1)
+
+
+@register_test_case(module_factory=lambda: ArgmaxInt64LargeModule())
+def ArgmaxInt64LargeModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor(
+            [
+                [16777216, 16777217, -1],
+                [9223372036854775806, 9223372036854775807, 0],
+            ],
+            dtype=torch.int64,
+        )
+    )
+
+
+class ArgmaxInt32LargeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3], torch.int32, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.ops.aten.argmax(a)
+
+
+@register_test_case(module_factory=lambda: ArgmaxInt32LargeModule())
+def ArgmaxInt32LargeModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor(
+            [[16777216, 2147483646, -1], [2147483647, 16777217, 0]],
+            dtype=torch.int32,
+        )
+    )
+
+
+# ==============================================================================
+
+
+# Negating INT64_MIN wraps, so argmax(-x) cannot locate the minimum.
+class MinDimInt64IntMinModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3], torch.int64, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.ops.aten.min(a, dim=1)
+
+
+@register_test_case(module_factory=lambda: MinDimInt64IntMinModule())
+def MinDimInt64IntMinModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor(
+            [
+                [0, -9223372036854775808, 5],
+                [16777217, 16777216, 16777218],
+            ],
+            dtype=torch.int64,
+        )
+    )
+
+
+class ArgminInt64IntMinModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3], torch.int64, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.ops.aten.argmin(a, dim=1)
+
+
+@register_test_case(module_factory=lambda: ArgminInt64IntMinModule())
+def ArgminInt64IntMinModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor(
+            [
+                [0, -9223372036854775808, 5],
+                [16777217, 16777216, 16777218],
+            ],
+            dtype=torch.int64,
+        )
+    )
+
+
+# ==============================================================================
+
+
 class ArgmaxWithDimModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
