@@ -16,6 +16,24 @@ using namespace mlir;
 using namespace mlir::torch;
 using namespace mlir::torch::onnx_c;
 
+/// Returns the dim of MatMulInteger operand `operand` along which its zero
+/// point `zp` varies: none if `zp` is null or holds one value, otherwise the
+/// rows of `a` or the columns of `b` (see classifyMatMulQuantParam). Fails for
+/// any other layout, including zero points that vary along batch dims.
+static FailureOr<std::optional<int64_t>>
+getMatMulIntegerZeroPointAxis(Value operand, Value zp, bool isA) {
+  if (!zp)
+    return std::optional<int64_t>();
+  FailureOr<MatMulQuantInfo> info = classifyMatMulQuantParam(
+      cast<Torch::ValueTensorType>(operand.getType()).getSizes(),
+      cast<Torch::ValueTensorType>(zp.getType()).getSizes(), isA);
+  if (failed(info) || info->kind == MatMulQuantKind::Batched)
+    return failure();
+  if (info->kind == MatMulQuantKind::PerTensor)
+    return std::optional<int64_t>();
+  return std::optional<int64_t>(info->axis);
+}
+
 // Simple rewrites for the default domain.
 // See: https://onnx.ai/onnx/operators/
 // For operators that are effectively version invariant, we register with
@@ -534,8 +552,12 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             binder.tensorResultType(resultType))
           return failure();
 
-        auto lhsZpMissing = binder.tensorOperandAtIndex(lhsZp, 2);
-        auto rhsZpMissing = binder.tensorOperandAtIndex(rhsZp, 3);
+        if (binder.tensorOrNoneOperandAtIndex(lhsZp, 2) ||
+            binder.tensorOrNoneOperandAtIndex(rhsZp, 3))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected tensor or None zero points");
+        bool lhsZpMissing = !lhsZp;
+        bool rhsZpMissing = !rhsZp;
 
         // When both zero-points are absent (symmetric quantization, zp=0),
         // keep the native element types for the matmul operands.
@@ -545,7 +567,72 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
           return success();
         }
 
-        // This op is lowered as follows if at least one zero-point is provided:
+        // Zero points per tensor, per row of `a` or per column of `b` lower to
+        // the PT2E form, which backends can fuse into an integer matmul. f64
+        // holds every int32 accumulator exactly. A result outside the int32
+        // range converts to an undefined value, while the integer lowering
+        // wraps. Other zero-point layouts and dtypes outside the spec keep the
+        // integer lowering.
+        auto lhsTy = cast<Torch::ValueTensorType>(lhs.getType());
+        auto rhsTy = cast<Torch::ValueTensorType>(rhs.getType());
+        auto is8Bit = [](Torch::ValueTensorType type) {
+          return type.hasDtype() && type.getDtype().isInteger(8);
+        };
+        FailureOr<std::optional<int64_t>> lhsAxis =
+            getMatMulIntegerZeroPointAxis(lhs, lhsZp, /*isA=*/true);
+        FailureOr<std::optional<int64_t>> rhsAxis =
+            getMatMulIntegerZeroPointAxis(rhs, rhsZp, /*isA=*/false);
+        if (is8Bit(lhsTy) && is8Bit(rhsTy) && resultType.hasDtype() &&
+            resultType.getDtype().isSignedInteger(32) && succeeded(lhsAxis) &&
+            succeeded(rhsAxis)) {
+          FloatType computeTy = rewriter.getF64Type();
+          Value lhsFloat = createUnitScaleDequantizeTensor(
+              rewriter, loc, lhs, lhsZp, *lhsAxis, computeTy);
+          Value rhsFloat = createUnitScaleDequantizeTensor(
+              rewriter, loc, rhs, rhsZp, *rhsAxis, computeTy);
+          auto productType = resultType.getWithSizesAndDtype(
+              resultType.getOptionalSizes(), computeTy);
+          Value product = Torch::AtenMatmulOp::create(
+              rewriter, loc, productType, lhsFloat, rhsFloat);
+          Value result = Torch::convertTensorToDtype(rewriter, loc, product,
+                                                     resultType.getDtype());
+          rewriter.replaceOp(binder.op, result);
+          return success();
+        }
+
+        // A 1-D zero point holds one value per row of `a` or per column of
+        // `b`, so its length must match that dim. This is the rule of
+        // classifyMatMulQuantParam, except that sizes may be dynamic here.
+        // Returns whether `zp` is such a zero point of `operand`, or failure if
+        // its length does not match.
+        auto isVectorZeroPoint = [](Value operand, Value zp,
+                                    bool isA) -> FailureOr<bool> {
+          ArrayRef<int64_t> shape =
+              cast<Torch::ValueTensorType>(operand.getType()).getSizes();
+          if (!zp || shape.size() < 2)
+            return false;
+          ArrayRef<int64_t> zpShape =
+              cast<Torch::ValueTensorType>(zp.getType()).getSizes();
+          if (zpShape.size() != 1 || zpShape[0] == 1)
+            return false;
+          int64_t size = shape[shape.size() - (isA ? 2 : 1)];
+          if (zpShape[0] != Torch::kUnknownSize &&
+              size != Torch::kUnknownSize && zpShape[0] != size)
+            return failure();
+          return true;
+        };
+        FailureOr<bool> isLhsZpPerRow =
+            isVectorZeroPoint(lhs, lhsZp, /*isA=*/true);
+        if (failed(isLhsZpPerRow))
+          return rewriter.notifyMatchFailure(
+              binder.op,
+              "a_zero_point length must match the number of rows of a");
+        if (failed(isVectorZeroPoint(rhs, rhsZp, /*isA=*/false)))
+          return rewriter.notifyMatchFailure(
+              binder.op,
+              "b_zero_point length must match the number of columns of b");
+
+        // Otherwise, the op is lowered as follows:
         // lhs = lhs.to(dtype=torch.int32)
         // rhs = rhs.to(dtype=torch.int32)
         // lhs = lhs - lhsZp
@@ -572,6 +659,14 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             rewriter, loc, rhs,
             mlir::IntegerType::get(binder.op->getContext(), 32,
                                    mlir::IntegerType::Signed));
+
+        if (*isLhsZpPerRow) {
+          Value cstOne = Torch::ConstantIntOp::create(rewriter, loc, 1);
+          FailureOr<Value> unsqueezed =
+              Torch::unsqueezeTensor(rewriter, binder.op, lhsZp, cstOne);
+          assert(succeeded(unsqueezed) && "a ranked 1-D tensor unsqueezes");
+          lhsZp = *unsqueezed;
+        }
 
         // Subtracting the zero_point values from lhs and rhs.
         Value alpha = Torch::ConstantIntOp::create(

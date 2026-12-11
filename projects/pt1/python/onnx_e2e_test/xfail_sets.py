@@ -55,18 +55,10 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxMatMulInteger_ui8_vecmat",
     "OnnxMatMulInteger_ui8i8_batched",
     "OnnxMatMulInteger_ui8i8_broadcastBatch",
-    # TOSA per-tensor DQ gives incorrect numerical results for uint8 inputs
-    # above 127. Keep the full unsigned range in these tests to expose it.
-    "OnnxMatMulIntegerToFloat_aZeroPoint",
-    "OnnxMatMulIntegerToFloat_bZeroPoint",
     # TOSA cannot lower aten.item on runtime qparams.
+    "OnnxMatMulInteger_runtimeZeroPoints",
+    "OnnxMatMulInteger_i8_runtimeZeroPoints",
     "OnnxMatMulIntegerToFloat_runtimeQParams",
-    # TOSA has no first-class PT2E per-channel DQ lowering.
-    "OnnxMatMulIntegerToFloat_perColumn",
-    "OnnxMatMulIntegerToFloat_mixedQParams",
-    "OnnxMatMulIntegerToFloat_batchedWeights",
-    "OnnxMatMulIntegerToFloat_f16",
-    # TOSA cannot lower dynamic size.int / per-channel DQ here.
     "OnnxMatMulIntegerToFloat_dynamicColumns",
     # TOSA has no first-class PT2E per-channel-group DQ lowering.
     "OnnxMatMulNBits_4bit",
@@ -161,35 +153,26 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     # QLinearAveragePool_i8_basic: off by one quantized step versus the
     # onnxruntime golden (same rounding difference as on linalg).
     "QLinearAveragePool_i8_basic",
-    # QLinearMatMul_ui8_basic, QLinearMatMul_ui8_i8_mixed: wrong numerics for
-    # uint8 inputs above 127 (same TOSA per-tensor DQ issue as
-    # OnnxMatMulIntegerToFloat_aZeroPoint); the TOSA output saturates.
+    # QLinearMatMul_ui8_basic: TOSA quantize to uint8 saturates at 127.
     "QLinearMatMul_ui8_basic",
-    "QLinearMatMul_ui8_i8_mixed",
-    # QLinearMatMul_i8_perColumnB, QLinearMatMul_i8_perRowA: per-axis qparams
-    # lower to quantized_decomposed.dequantize_per_channel, which TOSA cannot
-    # legalize.
-    "QLinearMatMul_i8_perColumnB",
-    "QLinearMatMul_i8_perRowA",
     # QLinearMatMul_i8_batchedParams*: batched qparams lower to
     # quantized_decomposed.dequantize_per_token, which TOSA cannot legalize.
     "QLinearMatMul_i8_batchedParamsA",
     "QLinearMatMul_i8_batchedParamsB",
     "QLinearMatMul_i8_batchedParamsAB",
-    # OnnxConvInteger_*: ConvInteger is lowered with an f64 convolution so the
-    # int32 accumulator stays exact, but TOSA has no f64 support (tosa.conv2d
-    # rejects acc_type = f64).
+    # OnnxConvInteger_i8_*: ConvInteger is lowered with an f64 convolution so
+    # the int32 accumulator stays exact, but TOSA has no f64 support
+    # (tosa.conv2d rejects acc_type = f64).
     "OnnxConvInteger_i8_basic",
     "OnnxConvInteger_i8_noWeightZp",
     "OnnxConvInteger_i8_withPadding",
+    "OnnxConvInteger_i8_perChannelWeightZp",
+    # OnnxConvInteger_ui8_*: TOSA cannot lower the uint8 weight literal to
+    # tosa.const.
     "OnnxConvInteger_ui8_basic",
     "OnnxConvInteger_ui8_noWeightZp",
     "OnnxConvInteger_ui8_withPadding",
-    # OnnxConvInteger_*_perChannelWeightZp: TOSA has no lowering for
-    # torch.quantized_decomposed.dequantize_per_channel. Once it is added,
-    # these will hit the f64 issue above.
     "OnnxConvInteger_ui8_perChannelWeightZp",
-    "OnnxConvInteger_i8_perChannelWeightZp",
     # DynamicQuantizeLinear_*: the lowering computes the zero point at runtime
     # and TOSA cannot lower the resulting torch.aten.item.
     "DynamicQuantizeLinear_basic",
@@ -197,12 +180,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "DynamicQuantizeLinear_negativeRange",
     "DynamicQuantizeLinear_rank1",
     "DynamicQuantizeLinear_dynamicShape",
-    # OnnxQLinearConv_perChannel*: TOSA has no lowering for
-    # torch.quantized_decomposed.dequantize_per_channel.
-    "OnnxQLinearConv_perChannel",
-    "OnnxQLinearConv_perChannelBias",
-    # OnnxQLinearConv_ui8_basic: TOSA mishandles uint8 inputs above 127.
-    # Keep the full unsigned range in these tests to expose it.
+    # OnnxQLinearConv_ui8_basic: TOSA quantize to uint8 saturates at 127.
     "OnnxQLinearConv_ui8_basic",
     # TOSA cannot lower a transposed convolution or a slice with dynamic
     # spatial dims, or a transposed convolution with a dynamic weight.

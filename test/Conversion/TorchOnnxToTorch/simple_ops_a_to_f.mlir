@@ -1335,9 +1335,6 @@ func.func @test_conv_dynamic_inputs(%arg0: !torch.vtensor<[1, 1, ?, 4],f32>, %ar
 
 // CHECK-LABEL: @test_convinteger_without_padding
 func.func @test_convinteger_without_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %arg1: !torch.vtensor<[1,1,2,2],ui8>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[1,1,2,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
-  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
-  // CHECK: %[[WEIGHT_ZP:.*]] = torch.aten.item %arg3 : !torch.vtensor<[1],ui8> -> !torch.int
   // CHECK: %[[PAD_0:.*]] = torch.constant.int 0
   // CHECK: %[[PAD_1:.*]] = torch.constant.int 0
   // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PAD_0]], %[[PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
@@ -1353,8 +1350,12 @@ func.func @test_convinteger_without_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool false
   // CHECK: %[[BIAS:.*]] = torch.constant.none
   // CHECK: %[[GROUPS:.*]] = torch.constant.int 1
+  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[DEQUANT_INPUT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,3,3],f64>
-  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
+  // CHECK: %[[WEIGHT_SCALE:.*]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[WEIGHT_ZP:.*]] = torch.aten.item %arg3 : !torch.vtensor<[1],ui8> -> !torch.int
+  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[WEIGHT_SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
   // CHECK: %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],f64>, !torch.vtensor<[1,1,2,2],f64>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
   // CHECK: %[[SI32_DTYPE:.*]] = torch.constant.int 3
   // CHECK: torch.aten.to.dtype %[[CONV]], %[[SI32_DTYPE]], %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],f64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,2,2],si32>
@@ -1367,9 +1368,6 @@ func.func @test_convinteger_without_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>
 
 // CHECK-LABEL: @test_convinteger_with_valid_autopad
 func.func @test_convinteger_with_valid_autopad(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %arg1: !torch.vtensor<[1,1,2,2],ui8>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[1,1,2,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
-  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
-  // CHECK: %[[WEIGHT_ZP:.*]] = torch.aten.item %arg3 : !torch.vtensor<[1],ui8> -> !torch.int
   // CHECK: %[[PAD_0:.*]] = torch.constant.int 0
   // CHECK: %[[PAD_1:.*]] = torch.constant.int 0
   // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PAD_0]], %[[PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
@@ -1385,8 +1383,12 @@ func.func @test_convinteger_with_valid_autopad(%arg0: !torch.vtensor<[1,1,3,3],u
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool false
   // CHECK: %[[BIAS:.*]] = torch.constant.none
   // CHECK: %[[GROUPS:.*]] = torch.constant.int 1
+  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[DEQUANT_INPUT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,3,3],f64>
-  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
+  // CHECK: %[[WEIGHT_SCALE:.*]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[WEIGHT_ZP:.*]] = torch.aten.item %arg3 : !torch.vtensor<[1],ui8> -> !torch.int
+  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[WEIGHT_SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
   // CHECK: %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],f64>, !torch.vtensor<[1,1,2,2],f64>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
   // CHECK: %[[SI32_DTYPE:.*]] = torch.constant.int 3
   // CHECK: torch.aten.to.dtype %[[CONV]], %[[SI32_DTYPE]], %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],f64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,2,2],si32>
@@ -1399,9 +1401,6 @@ func.func @test_convinteger_with_valid_autopad(%arg0: !torch.vtensor<[1,1,3,3],u
 
 // CHECK-LABEL: @test_convinteger_with_padding
 func.func @test_convinteger_with_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %arg1: !torch.vtensor<[1,1,2,2],ui8>, %arg2: !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,1,4,4],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
-  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
-  // CHECK: %[[WEIGHT_ZP:.*]] = torch.constant.int 0
   // CHECK: %[[PAD_0:.*]] = torch.constant.int 1
   // CHECK: %[[PAD_1:.*]] = torch.constant.int 1
   // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PAD_0]], %[[PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
@@ -1417,8 +1416,12 @@ func.func @test_convinteger_with_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool false
   // CHECK: %[[BIAS:.*]] = torch.constant.none
   // CHECK: %[[GROUPS:.*]] = torch.constant.int 1
+  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[DEQUANT_INPUT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,3,3],f64>
-  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
+  // CHECK: %[[WEIGHT_SCALE:.*]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[WEIGHT_ZP:.*]] = torch.constant.int 0
+  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[WEIGHT_SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
   // CHECK: %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],f64>, !torch.vtensor<[1,1,2,2],f64>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,4,4],f64>
   // CHECK: %[[SI32_DTYPE:.*]] = torch.constant.int 3
   // CHECK: torch.aten.to.dtype %[[CONV]], %[[SI32_DTYPE]], %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,4,4],f64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,4,4],si32>
@@ -1431,8 +1434,6 @@ func.func @test_convinteger_with_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %
 
 // CHECK-LABEL: @test_convinteger_per_channel_weight_zp
 func.func @test_convinteger_per_channel_weight_zp(%arg0: !torch.vtensor<[1,2,3,3],ui8>, %arg1: !torch.vtensor<[3,2,2,2],ui8>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[3],ui8>) -> !torch.vtensor<[1,3,2,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
-  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[PAD_0:.*]] = torch.constant.int 0
   // CHECK: %[[PAD_1:.*]] = torch.constant.int 0
   // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PAD_0]], %[[PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
@@ -1448,6 +1449,8 @@ func.func @test_convinteger_per_channel_weight_zp(%arg0: !torch.vtensor<[1,2,3,3
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool false
   // CHECK: %[[BIAS:.*]] = torch.constant.none
   // CHECK: %[[GROUPS:.*]] = torch.constant.int 1
+  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[DEQUANT_INPUT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,2,3,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,2,3,3],f64>
   // CHECK: %[[WEIGHT_SCALES:.*]] = torch.vtensor.literal(dense<1.000000e+00> : tensor<3xf32>) : !torch.vtensor<[3],f32>
   // CHECK-NEXT: %[[W_DTYPE:.*]] = torch.constant.int 0

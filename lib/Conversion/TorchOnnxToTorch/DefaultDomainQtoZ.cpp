@@ -650,94 +650,31 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
 
         // The quantization parameters of `a` and `b` are classified following
         // the ONNX QLinearMatMul specification
-        // (https://onnx.ai/onnx/operators/onnx__QLinearMatMul.html):
-        //   - scale and zero point must have the same shape;
-        //   - a scalar (all dims equal to 1) means per-tensor quantization;
-        //   - otherwise `a` is quantized per row (along dim rank-2, i.e. M)
-        //     and `b` per column (along dim rank-1, i.e. N). A 1-D parameter
-        //     of length M (for `a`) or N (for `b`) refers to that axis
-        //     directly. An N-D parameter must have shape [..., M, 1] for `a`
-        //     and [..., 1, N] for `b`, where each leading (batch) dim is 1 or
-        //     equal to the corresponding batch dim of the operand.
-        // Any other shape (e.g. per-element parameters) is rejected, since it
-        // is not allowed by the spec. The output `y` only supports per-tensor
-        // quantization.
-        enum class QuantKind { PerTensor, PerAxis, Batched };
-        struct QuantInfo {
-          QuantKind kind;
-          int64_t axis;
-          int64_t axisSize;
-        };
-        auto classify =
-            [&isPerTensorParam](Value v, Value scale, Value zp,
-                                bool perRow) -> FailureOr<QuantInfo> {
-          auto vTy = cast<Torch::ValueTensorType>(v.getType());
+        // (https://onnx.ai/onnx/operators/onnx__QLinearMatMul.html). Scale and
+        // zero point must have the same shape. classifyMatMulQuantParam rejects
+        // the shapes the spec does not allow, e.g. per-element parameters.
+        auto classify = [](Value v, Value scale, Value zp,
+                           bool isA) -> FailureOr<MatMulQuantInfo> {
           auto scaleTy = dyn_cast<Torch::ValueTensorType>(scale.getType());
           auto zpTy = dyn_cast<Torch::ValueTensorType>(zp.getType());
           if (!scaleTy || !scaleTy.hasSizes() || !scaleTy.hasDtype() || !zpTy ||
-              !zpTy.hasSizes())
+              !zpTy.hasSizes() || scaleTy.getSizes() != zpTy.getSizes())
             return failure();
-          ArrayRef<int64_t> shape = vTy.getSizes();
-          ArrayRef<int64_t> scaleShape = scaleTy.getSizes();
-          if (scaleShape != zpTy.getSizes())
-            return failure();
-          if (isPerTensorParam(scale) && isPerTensorParam(zp))
-            return QuantInfo{QuantKind::PerTensor, 0, 1};
-
-          // A 1-D operand has no row (for `a`) or column (for `b`) axis, so
-          // only per-tensor quantization is meaningful for it.
-          int64_t rank = shape.size();
-          if (rank < 2)
-            return failure();
-          int64_t axis = perRow ? rank - 2 : rank - 1;
-          int64_t otherAxis = perRow ? rank - 1 : rank - 2;
-          int64_t axisSize = shape[axis];
-          if (axisSize == Torch::kUnknownSize)
-            return failure();
-
-          // A 1-D parameter refers to the quantization axis directly. Note
-          // that it cannot be handled by broadcasting for `a`, since numpy
-          // broadcasting would align it with K instead of M.
-          if (scaleShape.size() == 1) {
-            if (scaleShape[0] != axisSize)
-              return failure();
-            return QuantInfo{QuantKind::PerAxis, axis, axisSize};
-          }
-
-          // An N-D parameter is aligned to the trailing dims of the operand.
-          int64_t scaleRank = scaleShape.size();
-          if (scaleRank > rank)
-            return failure();
-          int64_t offset = rank - scaleRank;
-          bool batchVaries = false;
-          for (int64_t i = 0; i < scaleRank; ++i) {
-            int64_t dim = offset + i;
-            int64_t size = scaleShape[i];
-            if (dim == axis) {
-              if (size != axisSize)
-                return failure();
-            } else if (dim == otherAxis) {
-              if (size != 1)
-                return failure();
-            } else if (size != 1) {
-              if (size == Torch::kUnknownSize || size != shape[dim])
-                return failure();
-              batchVaries = true;
-            }
-          }
-          return QuantInfo{batchVaries ? QuantKind::Batched
-                                       : QuantKind::PerAxis,
-                           axis, axisSize};
+          return classifyMatMulQuantParam(
+              cast<Torch::ValueTensorType>(v.getType()).getSizes(),
+              scaleTy.getSizes(), isA);
         };
 
-        FailureOr<QuantInfo> aInfo = classify(a, aScale, aZp, /*perRow=*/true);
+        FailureOr<MatMulQuantInfo> aInfo =
+            classify(a, aScale, aZp, /*isA=*/true);
         if (failed(aInfo))
           return rewriter.notifyMatchFailure(
               binder.op, "Unsupported quantization parameters for the `a` "
                          "argument of Onnx.QLinearMatMul op (expected "
                          "per-tensor or per-row parameters as defined by the "
                          "ONNX spec)");
-        FailureOr<QuantInfo> bInfo = classify(b, bScale, bZp, /*perRow=*/false);
+        FailureOr<MatMulQuantInfo> bInfo =
+            classify(b, bScale, bZp, /*isA=*/false);
         if (failed(bInfo))
           return rewriter.notifyMatchFailure(
               binder.op, "Unsupported quantization parameters for the `b` "
@@ -749,12 +686,12 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         // dequantize ops: scalars for per-tensor and rank-1 tensors for
         // per-axis quantization. Batched parameters are brought to the rank
         // of the operand, since dequantize_per_token requires it.
-        auto prepare = [&](const QuantInfo &info, int64_t operandRank,
+        auto prepare = [&](const MatMulQuantInfo &info, int64_t operandRank,
                            Value &scale, Value &zp) -> LogicalResult {
-          if (info.kind == QuantKind::PerTensor)
+          if (info.kind == MatMulQuantKind::PerTensor)
             return extractPerTensorQuantizationArguments(rewriter, loc, scale,
                                                          zp, scale, zp);
-          if (info.kind == QuantKind::Batched) {
+          if (info.kind == MatMulQuantKind::Batched) {
             // classify() accepts N-D parameters aligned to the trailing dims
             // of the operand (e.g. [3,1,5] for a [2,3,4,5] operand). Leading
             // 1-dims are added (e.g. [1,3,1,5]). All sizes are static here,
@@ -778,19 +715,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             zp = toFullRank(zp);
             return success();
           }
-          auto toRank1 = [&](Value v) -> Value {
-            auto vTy = cast<Torch::ValueTensorType>(v.getType());
-            if (vTy.getSizes().size() == 1)
-              return v;
-            Value shapeList =
-                createConstantIntList(binder, rewriter, {info.axisSize});
-            auto newTy = rewriter.getType<Torch::ValueTensorType>(
-                ArrayRef<int64_t>{info.axisSize}, vTy.getOptionalDtype());
-            return Torch::AtenReshapeOp::create(rewriter, loc, newTy, v,
-                                                shapeList);
-          };
-          scale = toRank1(scale);
-          zp = toRank1(zp);
+          scale = reshapeQuantParamToRank1(rewriter, loc, scale, info.axisSize);
+          zp = reshapeQuantParamToRank1(rewriter, loc, zp, info.axisSize);
           return success();
         };
 
@@ -828,13 +754,13 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         // parameters. `axis` is the quantization axis of `v` for per-axis
         // parameters. Batched parameters must already have the per-token
         // layout [..., X, 1] (see below).
-        auto dequantize = [&](const QuantInfo &info, Value v, Value scale,
+        auto dequantize = [&](const MatMulQuantInfo &info, Value v, Value scale,
                               Value zp, int64_t axis,
                               Value &out) -> LogicalResult {
-          if (info.kind == QuantKind::PerTensor)
+          if (info.kind == MatMulQuantKind::PerTensor)
             return createDequantizeTensor(rewriter, loc, v, scale, zp, out,
                                           computeTy);
-          if (info.kind == QuantKind::PerAxis)
+          if (info.kind == MatMulQuantKind::PerAxis)
             return createDequantizePerChannelTensor(rewriter, loc, v, scale, zp,
                                                     axis, out, computeTy);
           return createDequantizePerTokenTensor(rewriter, loc, v, scale, zp,
@@ -904,8 +830,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         // the lhs with the second to last dim of the rhs. This case keeps the
         // A * B form with a single f32 transpose after the dequantize of `b`,
         // so it does NOT produce a clean dq -> matmul -> q pattern.
-        bool aBatched = aInfo->kind == QuantKind::Batched;
-        bool bBatched = bInfo->kind == QuantKind::Batched;
+        bool aBatched = aInfo->kind == MatMulQuantKind::Batched;
+        bool bBatched = bInfo->kind == MatMulQuantKind::Batched;
 
         Value output;
         if (bBatched && !aBatched) {
