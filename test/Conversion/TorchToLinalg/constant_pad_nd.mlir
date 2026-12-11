@@ -5,10 +5,10 @@
 // runtime.
 // CHECK-LABEL: func.func @torch.aten.constant_pad_nd$runtime_amount(
 // CHECK:         %[[T:.*]] = torch_c.to_builtin_tensor %{{.*}} : !torch.vtensor<[3,?],f32> -> tensor<3x?xf32>
+// CHECK:         %[[DIM:.*]] = tensor.dim %[[T]], %{{.*}} : tensor<3x?xf32>
 // CHECK:         %[[AMOUNT:.*]] = arith.index_cast %{{.*}} : i64 to index
 // CHECK:         %[[PAD:.*]] = arith.maxsi %[[AMOUNT]], %{{.*}} : index
 // CHECK:         %[[CROP:.*]] = arith.subi %[[PAD]], %[[AMOUNT]] : index
-// CHECK:         %[[DIM:.*]] = tensor.dim %[[T]], %{{.*}} : tensor<3x?xf32>
 // CHECK:         %[[SIZE:.*]] = arith.subi %[[DIM]], %[[CROP]] : index
 // CHECK:         %[[FITS:.*]] = arith.cmpi sge, %[[SIZE]], %{{.*}} : index
 // CHECK:         cf.assert %[[FITS]], "expected crops that fit the dim"
@@ -127,13 +127,105 @@ func.func @torch.aten.constant_pad_nd$crop_zero_size_dim(%arg0: !torch.vtensor<[
 
 // -----
 
-// A crop larger than the dim is rejected.
-func.func @torch.aten.constant_pad_nd$no_convert$crop_exceeds_dim(%arg0: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[3,?],f32> {
-  %int-5 = torch.constant.int -5
+// A runtime high amount on an empty dim can only pad, so the crop leaves an
+// empty tensor instead of slicing it. The dynamic dim keeps its runtime size.
+// CHECK-LABEL: func.func @torch.aten.constant_pad_nd$runtime_amount_empty_dim(
+// CHECK:         %[[T:.*]] = torch_c.to_builtin_tensor %{{.*}} : !torch.vtensor<[?,0],f32> -> tensor<?x0xf32>
+// CHECK:         %[[DIM:.*]] = tensor.dim %[[T]], %{{.*}} : tensor<?x0xf32>
+// CHECK:         %[[AMOUNT:.*]] = arith.index_cast %{{.*}} : i64 to index
+// CHECK:         %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK:         %[[PAD:.*]] = arith.maxsi %[[AMOUNT]], %[[ZERO]] : index
+// CHECK:         %[[CROP:.*]] = arith.subi %[[PAD]], %[[AMOUNT]] : index
+// CHECK:         %[[REST:.*]] = arith.constant 0 : index
+// CHECK:         %[[SIZE:.*]] = arith.subi %[[REST]], %[[CROP]] : index
+// CHECK:         %[[MIN_SIZE:.*]] = arith.constant 0 : index
+// CHECK:         %[[FITS:.*]] = arith.cmpi sge, %[[SIZE]], %[[MIN_SIZE]] : index
+// CHECK:         cf.assert %[[FITS]], "expected crops that fit the dim"
+// CHECK-NOT:     tensor.extract_slice
+// CHECK:         %[[EMPTY:.*]] = tensor.empty(%[[DIM]]) : tensor<?x0xf32>
+// CHECK:         tensor.pad %[[EMPTY]] low[0, 0] high[0, %[[PAD]]]
+func.func @torch.aten.constant_pad_nd$runtime_amount_empty_dim(%arg0: !torch.vtensor<[?,0],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,?],f32> {
   %int0 = torch.constant.int 0
   %float = torch.constant.float 0.000000e+00
-  %pad = torch.prim.ListConstruct %int-5, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %pad = torch.prim.ListConstruct %int0, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.constant_pad_nd %arg0, %pad, %float : !torch.vtensor<[?,0],f32>, !torch.list<int>, !torch.float -> !torch.vtensor<[?,?],f32>
+  return %0 : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// A low crop of the whole dim leaves no element for the runtime high amount to
+// crop, so the crop leaves an empty tensor instead of slicing from the end of
+// the dim.
+// CHECK-LABEL: func.func @torch.aten.constant_pad_nd$runtime_amount_full_low_crop(
+// CHECK:         %[[AMOUNT:.*]] = arith.index_cast %{{.*}} : i64 to index
+// CHECK:         %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK:         %[[PAD:.*]] = arith.maxsi %[[AMOUNT]], %[[ZERO]] : index
+// CHECK:         %[[CROP:.*]] = arith.subi %[[PAD]], %[[AMOUNT]] : index
+// CHECK:         %[[REST:.*]] = arith.constant 0 : index
+// CHECK:         %[[SIZE:.*]] = arith.subi %[[REST]], %[[CROP]] : index
+// CHECK:         %[[MIN_SIZE:.*]] = arith.constant 0 : index
+// CHECK:         %[[FITS:.*]] = arith.cmpi sge, %[[SIZE]], %[[MIN_SIZE]] : index
+// CHECK:         cf.assert %[[FITS]], "expected crops that fit the dim"
+// CHECK-NOT:     tensor.extract_slice
+// CHECK:         %[[EMPTY:.*]] = tensor.empty() : tensor<3x0xf32>
+// CHECK:         tensor.pad %[[EMPTY]] low[0, 0] high[0, %[[PAD]]]
+func.func @torch.aten.constant_pad_nd$runtime_amount_full_low_crop(%arg0: !torch.vtensor<[3,4],f32>, %arg1: !torch.int) -> !torch.vtensor<[3,?],f32> {
+  %int-4 = torch.constant.int -4
+  %float = torch.constant.float 0.000000e+00
+  %pad = torch.prim.ListConstruct %int-4, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.constant_pad_nd %arg0, %pad, %float : !torch.vtensor<[3,4],f32>, !torch.list<int>, !torch.float -> !torch.vtensor<[3,?],f32>
+  return %0 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
+
+// A low crop larger than the dim is rejected, also with a runtime high amount.
+func.func @torch.aten.constant_pad_nd$no_convert$low_crop_exceeds_dim(%arg0: !torch.vtensor<[3,4],f32>, %arg1: !torch.int) -> !torch.vtensor<[3,?],f32> {
+  %int-5 = torch.constant.int -5
+  %float = torch.constant.float 0.000000e+00
+  %pad = torch.prim.ListConstruct %int-5, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
   // expected-error @+1 {{failed to legalize operation 'torch.aten.constant_pad_nd'}}
   %0 = torch.aten.constant_pad_nd %arg0, %pad, %float : !torch.vtensor<[3,4],f32>, !torch.list<int>, !torch.float -> !torch.vtensor<[3,?],f32>
   return %0 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
+
+// A high crop larger than the dim is rejected, also with a runtime low amount.
+func.func @torch.aten.constant_pad_nd$no_convert$high_crop_exceeds_dim(%arg0: !torch.vtensor<[3,4],f32>, %arg1: !torch.int) -> !torch.vtensor<[3,?],f32> {
+  %int-5 = torch.constant.int -5
+  %float = torch.constant.float 0.000000e+00
+  %pad = torch.prim.ListConstruct %arg1, %int-5 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.constant_pad_nd'}}
+  %0 = torch.aten.constant_pad_nd %arg0, %pad, %float : !torch.vtensor<[3,4],f32>, !torch.list<int>, !torch.float -> !torch.vtensor<[3,?],f32>
+  return %0 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
+
+// A crop of INT64_MIN, which cannot be negated, is rejected, also on a dynamic
+// dim.
+func.func @torch.aten.constant_pad_nd$no_convert$crop_overflow(%arg0: !torch.vtensor<[3,?],f32>) -> !torch.vtensor<[3,?],f32> {
+  %int-9223372036854775808 = torch.constant.int -9223372036854775808
+  %int0 = torch.constant.int 0
+  %float = torch.constant.float 0.000000e+00
+  %pad = torch.prim.ListConstruct %int-9223372036854775808, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.constant_pad_nd'}}
+  %0 = torch.aten.constant_pad_nd %arg0, %pad, %float : !torch.vtensor<[3,?],f32>, !torch.list<int>, !torch.float -> !torch.vtensor<[3,?],f32>
+  return %0 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
+
+// Crops that exceed a dim whose size folds to a constant through a cast are
+// rejected, although the dim is dynamic in the type.
+func.func @torch.aten.constant_pad_nd$no_convert$crops_exceed_folded_dim(%arg0: !torch.vtensor<[3],f32>) -> !torch.vtensor<[?],f32> {
+  %int-2 = torch.constant.int -2
+  %float = torch.constant.float 0.000000e+00
+  %0 = torch.aten.neg %arg0 : !torch.vtensor<[3],f32> -> !torch.vtensor<[?],f32>
+  %pad = torch.prim.ListConstruct %int-2, %int-2 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.constant_pad_nd'}}
+  %1 = torch.aten.constant_pad_nd %0, %pad, %float : !torch.vtensor<[?],f32>, !torch.list<int>, !torch.float -> !torch.vtensor<[?],f32>
+  return %1 : !torch.vtensor<[?],f32>
 }
