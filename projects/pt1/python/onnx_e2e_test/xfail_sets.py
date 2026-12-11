@@ -128,6 +128,8 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxGRU_reverse_dynamicSeq",
     "OnnxGRU_bidirectional",
     "OnnxGRU_bidirectional_dynamicBatch",
+    "OnnxGRU_bidirectional_linearBeforeReset",
+    "OnnxGRU_layout1",
     # NonMaxSuppression: the torchvision.nms decomposition is a torch.prim.Loop,
     # and the score_threshold filter uses aten.nonzero, whose decomposition
     # needs aten.Int.Tensor for its data-dependent size. Neither has a

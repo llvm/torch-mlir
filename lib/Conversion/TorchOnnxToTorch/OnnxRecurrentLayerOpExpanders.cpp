@@ -101,16 +101,18 @@ struct RecurrentLoopOutput {
   SmallVector<Value> states;
 };
 
-// Builds a prim.Loop over the seq dim of a [seq, batch, input] X. Each step
-// selects X_t and calls `cell(X_t, states)`, which returns the new states. The
-// first state is the hidden state H, which the loop writes to Y[t]. Returns Y
-// as [seq, batch, hidden] and the final states as [batch, hidden].
+// Builds a prim.Loop over the seq dim of a [seq, batch, step_size] input X
+// (either the raw layer input [seq, batch, input] or a pre-projected tensor
+// such as GRU's [seq, batch, 3 * hidden]). Each step selects X_t and calls
+// `cell(X_t, states)`, which returns the new states. The first state is the
+// hidden state H, which the loop writes to Y[t]. Returns Y as
+// [seq, batch, hidden] and the final states as [batch, hidden].
 //
-// The seq, batch and input sizes are read from X at run time. The states take
-// their batch from X, not from the initial states: the cells give every op,
-// including the projection of X_t, the state type, so that type must carry X's
-// batch. Exporters often give the initial states a static batch 1 while X's
-// batch is dynamic.
+// The seq, batch and step sizes are read from X at run time. The states take
+// their batch from X, not from the initial states: cell ops combine X_t (or
+// its projection) with the states and use the state batch dim, so that type
+// must carry X's batch. Exporters often give the initial states a static batch
+// 1 while X's batch is dynamic.
 static RecurrentLoopOutput
 runRecurrentLoop(ImplicitLocOpBuilder &b, Value X,
                  ArrayRef<Value> initialStates,
