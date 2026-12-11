@@ -122,7 +122,7 @@ runRecurrentLoop(ImplicitLocOpBuilder &b, Value X,
   auto hTy = cast<ValueTensorType>(initialStates.front().getType());
   Value seqLen = getTensorDimSize(b, X, 0);
   Value batchSize = getTensorDimSize(b, X, 1);
-  Value inputSize = getTensorDimSize(b, X, 2);
+  Value stepSize = getTensorDimSize(b, X, 2);
   int64_t hiddenSize = hTy.getSizes()[1];
 
   auto intType = b.getType<IntType>();
@@ -165,7 +165,7 @@ runRecurrentLoop(ImplicitLocOpBuilder &b, Value X,
 
     auto xTy = cast<ValueTensorType>(X.getType());
     auto xtTy =
-        getTensorTypeFromShapeValues({batchSize, inputSize}, xTy.getDtype());
+        getTensorTypeFromShapeValues({batchSize, stepSize}, xTy.getDtype());
     Value Xt = AtenSelectIntOp::create(b, xtTy, X, cstZero, loopIndex);
 
     SmallVector<Value> newStates = cell(Xt, body->getArguments().drop_front(2));
