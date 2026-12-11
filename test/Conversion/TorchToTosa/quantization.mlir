@@ -246,6 +246,26 @@ func.func @quantize_per_tensor_basic(%arg0: !torch.vtensor<[4,8],f32>) -> !torch
 
 // -----
 
+// A uint8 quantize clamps to [0, 255], then casts through i32 so values above
+// 127 are not clipped by the saturating float to i8 tosa.cast.
+// CHECK-LABEL:   func.func @quantize_per_tensor_uint8(
+// CHECK:           tosa.clamp %{{.*}} min_val(0.000000e+00 : f32) max_val(2.550000e+02 : f32)
+// CHECK:           %[[WIDE:.*]] = tosa.cast %{{.*}} input_unsigned(false) : (tensor<4xf32>) -> tensor<4xi32>
+// CHECK:           tosa.cast %[[WIDE]] input_unsigned(false) : (tensor<4xi32>) -> tensor<4xi8>
+func.func @quantize_per_tensor_uint8(%arg0: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],ui8> {
+  %scale = torch.constant.float 1.000000e+00
+  %zp = torch.constant.int 0
+  %qmin = torch.constant.int 0
+  %qmax = torch.constant.int 255
+  %dtype = torch.constant.int 0
+  %0 = torch.quantized_decomposed.quantize_per_tensor %arg0, %scale, %zp, %qmin, %qmax, %dtype
+      : !torch.vtensor<[4],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int
+      -> !torch.vtensor<[4],ui8>
+  return %0 : !torch.vtensor<[4],ui8>
+}
+
+// -----
+
 // Negative test: SSA (non-constant) scale on PT2E quantize -> pattern bails
 // out; the conversion pass reports the op as illegally unconverted.
 

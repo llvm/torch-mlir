@@ -367,8 +367,7 @@ std::optional<Value> getSplatConstTensor<float>(PatternRewriter &rewriter,
 // directly calling rewriter.create<tosa::CastOp>.
 std::optional<Value> tosaCastTensorToType(PatternRewriter &rewriter, Value src,
                                           TensorType destType,
-                                          bool inputUnsigned,
-                                          bool outputUnsigned) {
+                                          bool inputUnsigned) {
   Operation *op = src.getDefiningOp();
   TensorType srcType = dyn_cast<TensorType>(src.getType());
   Type srcElemTy = srcType.getElementType();
@@ -412,10 +411,11 @@ std::optional<Value> tosaCastTensorToType(PatternRewriter &rewriter, Value src,
   if (srcElemTy == destElemTy)
     return src;
 
-  // tosa.cast from float saturates to the signed range of the integer type.
-  // For an unsigned destination narrower than i32, convert to i32 first; the
-  // narrowing cast from i32 keeps the low bits.
-  if (outputUnsigned && isa<FloatType>(srcElemTy) && destElemTy.isInteger() &&
+  // tosa.cast from float saturates to the signed range of the integer type,
+  // whereas PyTorch keeps the low bits (e.g. 200.0 -> int8 gives -56). For a
+  // destination narrower than i32, convert to i32 first; the narrowing cast
+  // from i32 keeps the low bits.
+  if (isa<FloatType>(srcElemTy) && destElemTy.isInteger() &&
       !destElemTy.isInteger(1) && destElemTy.getIntOrFloatBitWidth() < 32) {
     std::optional<Value> wide = tosaCastTensorToType(
         rewriter, src, srcType.clone(rewriter.getIntegerType(32)));
