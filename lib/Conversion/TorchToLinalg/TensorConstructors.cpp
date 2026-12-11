@@ -21,6 +21,7 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/TorchUpstream.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include <limits>
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -113,6 +114,15 @@ splitPadAmount(OpBuilder &b, Location loc, const TypeConverter *typeConverter,
   return {pad, crop};
 }
 
+/// Returns the number of elements that a constant pad amount crops, and 0 for
+/// a runtime amount. The amount must not be INT64_MIN, which cannot be negated.
+static int64_t getStaticCrop(Value amount) {
+  int64_t constant;
+  if (matchPattern(amount, m_TorchConstantInt(&constant)) && constant < 0)
+    return -constant;
+  return 0;
+}
+
 namespace {
 class ConvertAtenConstantPadNdOp
     : public OpConversionPattern<AtenConstantPadNdOp> {
@@ -141,21 +151,42 @@ public:
     if (padRank > (uint64_t)rank)
       return rewriter.notifyMatchFailure(op, "padding exceeds tensor rank");
 
-    // Reject static crops that exceed a static dim before creating IR. The pad
-    // list holds (low, high) pairs starting from the last dim.
-    for (uint64_t i = 0; i < padRank; ++i) {
-      int64_t dimSize = type.getDimSize(rank - 1 - i);
-      if (ShapedType::isDynamic(dimSize))
+    // A runtime amount or a negative constant can crop. A crop of INT64_MIN
+    // cannot be negated and fits no dim.
+    bool mayCrop = false;
+    for (Value amount : padVals) {
+      int64_t constant;
+      if (!matchPattern(amount, m_TorchConstantInt(&constant))) {
+        mayCrop = true;
         continue;
-      int64_t crop = 0;
-      for (Value amount : {padVals[2 * i], padVals[2 * i + 1]}) {
-        int64_t constant;
-        if (matchPattern(amount, m_TorchConstantInt(&constant)))
-          crop += std::max<int64_t>(-constant, 0);
       }
-      if (crop > dimSize)
+      if (constant == std::numeric_limits<int64_t>::min())
         return rewriter.notifyMatchFailure(op,
                                            "expected crops that fit the dim");
+      mayCrop |= constant < 0;
+    }
+
+    // Reject static crops that exceed a static dim. The check and the crop use
+    // the same dim sizes, which can be static although the type is not, e.g.
+    // through a tensor.cast. The high crop must fit what the low crop leaves,
+    // which is negative if the low crop alone exceeds the dim. Unlike the sum
+    // of the crops, this difference cannot overflow. A runtime amount counts as
+    // no crop here, and the runtime check below covers it. The pad list holds
+    // (low, high) pairs starting from the last dim.
+    SmallVector<OpFoldResult> dimSizes;
+    if (mayCrop) {
+      dimSizes = tensor::getMixedSizes(rewriter, loc, self);
+      for (uint64_t i = 0; i < padRank; ++i) {
+        std::optional<int64_t> dimSize =
+            getConstantIntValue(dimSizes[rank - 1 - i]);
+        if (!dimSize)
+          continue;
+        int64_t lowCrop = getStaticCrop(padVals[2 * i]);
+        int64_t highCrop = getStaticCrop(padVals[2 * i + 1]);
+        if (highCrop > *dimSize - lowCrop)
+          return rewriter.notifyMatchFailure(op,
+                                             "expected crops that fit the dim");
+      }
     }
 
     // Start with zero pad and crop amounts for the leading dims that the pad
@@ -181,26 +212,27 @@ public:
     }
 
     // Crop the dims with a negative amount.
-    if (!areAllConstantIntValue(lowCrop, 0) ||
-        !areAllConstantIntValue(highCrop, 0)) {
+    if (mayCrop) {
       SmallVector<OpFoldResult> sizes;
       for (int64_t dim = 0; dim < rank; ++dim) {
-        OpFoldResult dimSize = tensor::getMixedSize(rewriter, loc, self, dim);
+        OpFoldResult dimSize = dimSizes[dim];
         if (isConstantIntValue(lowCrop[dim], 0) &&
             isConstantIntValue(highCrop[dim], 0)) {
           sizes.push_back(dimSize);
           continue;
         }
-        Value size = rewriter.createOrFold<arith::SubIOp>(
+        Value rest = rewriter.createOrFold<arith::SubIOp>(
             loc, getValueOrCreateConstantIndexOp(rewriter, loc, dimSize),
             getValueOrCreateConstantIndexOp(rewriter, loc, lowCrop[dim]));
-        size = rewriter.createOrFold<arith::SubIOp>(
-            loc, size,
+        Value size = rewriter.createOrFold<arith::SubIOp>(
+            loc, rest,
             getValueOrCreateConstantIndexOp(rewriter, loc, highCrop[dim]));
+        std::optional<int64_t> staticSize = getConstantIntValue(size);
+        assert((!staticSize || *staticSize >= 0) &&
+               "expected the check above to reject crops that exceed the dim");
         // Check at runtime that the crops fit the dim, unless the cropped size
-        // is static, which the check above covers, or the shapes are strict.
-        if (!getConstantIntValue(size) &&
-            !isAssumingStrictSymbolicShapes(rewriter)) {
+        // is static or the shapes are strict.
+        if (!staticSize && !isAssumingStrictSymbolicShapes(rewriter)) {
           Value fits = arith::CmpIOp::create(
               rewriter, loc, arith::CmpIPredicate::sge, size,
               arith::ConstantIndexOp::create(rewriter, loc, 0));
@@ -208,11 +240,11 @@ public:
               rewriter, loc, fits,
               rewriter.getStringAttr("expected crops that fit the dim"));
         }
-        // A static low crop that reaches the end of a static dim, as a zero
-        // crop of an empty dim does, fits only if the result is empty. The
-        // static zero size keeps the slice offset, which must lie inside the
-        // dim, out of the IR.
-        if (isEqualConstantIntOrValue(lowCrop[dim], dimSize)) {
+        // Nothing is left after a static low crop that reaches the end of the
+        // dim, as a zero crop of an empty dim does, so only an empty result
+        // fits. The static zero size keeps the slice offset, which must lie
+        // inside the dim, out of the IR.
+        if (isConstantIntValue(rest, 0)) {
           sizes.push_back(zero);
           continue;
         }

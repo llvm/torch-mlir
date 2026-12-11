@@ -648,8 +648,8 @@ def ConstantPadNdNegativeModule_positiveAmount(module, tu: TestUtils):
 
 
 class ConstantPadNdEmptyDimModule(torch.nn.Module):
-    # An empty dim padded by a runtime amount, as an empty KV cache grown by the
-    # sequence length.
+    # An empty dim padded by the size of another dim, as an empty KV cache grown
+    # by the sequence length.
     def __init__(self):
         super().__init__()
 
