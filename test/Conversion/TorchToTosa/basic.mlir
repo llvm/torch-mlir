@@ -2450,8 +2450,8 @@ func.func @torch.aten.min.dim$basic(%arg0: tensor<3x2x3xf32>) -> tensor<3x2x1xf3
 
 // -----
 
-// Integer min.dim indices use argmax(~x): ~x == -x - 1 reverses the order
-// without overflowing at INT64_MIN, and no lossy cast to f32 is inserted.
+// Integer min.dim indices use argmax(~x) on the integer input; ~x == -x - 1
+// reverses the order without overflow.
 // CHECK-LABEL:   func.func @torch.aten.min.dim$int64(
 // CHECK-NOT:       tosa.negate
 // CHECK-NOT:       tosa.cast

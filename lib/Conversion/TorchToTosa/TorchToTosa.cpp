@@ -1750,7 +1750,7 @@ std::optional<Value> floorIntDiv(PatternRewriter &rewriter, Operation *op,
   // result) with the following formula elementwise:
   // floor_val = trunc_val - ((trunc_val * rhs != lhs)
   //                                && ((lhs < 0) xor (rhs < 0)))
-  // The sign test must not use lhs * rhs, which can overflow.
+  // Compare the signs separately so the test cannot overflow.
 
   if (mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), lhs, rhs).failed())
     return std::nullopt;
