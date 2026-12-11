@@ -3,12 +3,23 @@
 // COM: per use), so the checks can capture the dim constant that each
 // COM: aten.size.int reads.
 
-// Static shapes: every size folds to a constant.
+// Static shapes: every size folds to a constant. The input projection runs once
+// before the loop on flattened [seq * batch, input], and z and r share one
+// recurrence matmul and one activation inside the loop.
 
 // CHECK-LABEL:   func.func @test_gru_static(
 // CHECK-NOT:       torch.aten.size.int
+// CHECK:           torch.aten.flatten.using_ints %arg0, {{.*}} -> !torch.vtensor<[6,5],f32>
+// CHECK:           torch.aten.linear {{.*}} -> !torch.vtensor<[6,12],f32>
+// CHECK:           torch.aten.unflatten.int {{.*}} -> !torch.vtensor<[3,2,12],f32>
 // CHECK:           torch.prim.Loop
 // CHECK:           ^bb0(%{{.*}}: !torch.int, %{{.*}}: !torch.vtensor<[3,2,4],f32>, %{{.*}}: !torch.vtensor<[2,4],f32>):
+// CHECK:             torch.aten.select.int {{.*}} -> !torch.vtensor<[2,12],f32>
+// CHECK:             torch.aten.linear {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK:             torch.aten.sigmoid {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK:             torch.aten.linear {{.*}} -> !torch.vtensor<[2,4],f32>
+// CHECK:             torch.aten.tanh {{.*}} -> !torch.vtensor<[2,4],f32>
+// CHECK:             torch.aten.rsub.Scalar {{.*}} -> !torch.vtensor<[2,4],f32>
 // CHECK:           return %{{.*}}, %{{.*}} : !torch.vtensor<[3,1,2,4],f32>, !torch.vtensor<[1,2,4],f32>
 
 func.func @test_gru_static(%arg0: !torch.vtensor<[3,2,5],f32>, %arg1: !torch.vtensor<[1,12,5],f32>, %arg2: !torch.vtensor<[1,12,4],f32>, %arg3: !torch.vtensor<[1,24],f32>) -> (!torch.vtensor<[3,1,2,4],f32>, !torch.vtensor<[1,2,4],f32>) attributes {torch.onnx_meta.ir_version = 9 : si64, torch.onnx_meta.opset_version = 22 : si64} {
@@ -22,7 +33,9 @@ func.func @test_gru_static(%arg0: !torch.vtensor<[3,2,5],f32>, %arg1: !torch.vte
 
 // CHECK-LABEL:   func.func @test_gru_dynamic_seq(
 // CHECK-DAG:       %[[C0:.*]] = torch.constant.int 0
-// CHECK:           %[[SEQ:.*]] = torch.aten.size.int %arg0, %[[C0]] : !torch.vtensor<[?,2,5],f32>, !torch.int -> !torch.int
+// CHECK:           %[[SEQ_X:.*]] = torch.aten.size.int %arg0, %[[C0]] : !torch.vtensor<[?,2,5],f32>, !torch.int -> !torch.int
+// CHECK:           %[[XPROJ:.*]] = torch.aten.unflatten.int {{.*}} -> !torch.vtensor<[?,2,12],f32>
+// CHECK:           %[[SEQ:.*]] = torch.aten.size.int %[[XPROJ]], %[[C0]] : !torch.vtensor<[?,2,12],f32>, !torch.int -> !torch.int
 // CHECK:           %[[Y_SHAPE:.*]] = torch.prim.ListConstruct %[[SEQ]], %{{.*}}, %{{.*}} :
 // CHECK:           %[[Y0:.*]] = torch.aten.zeros %[[Y_SHAPE]], {{.*}} -> !torch.vtensor<[?,2,4],f32>
 // CHECK:           torch.prim.Loop %[[SEQ]], %{{.*}}, init(%[[Y0]], %{{.*}}) {
@@ -44,7 +57,8 @@ func.func @test_gru_dynamic_seq(%arg0: !torch.vtensor<[?,2,5],f32>, %arg1: !torc
 // CHECK:           %[[BATCH:.*]] = torch.aten.size.int %arg0, %[[C1]] : !torch.vtensor<[3,?,5],f32>, !torch.int -> !torch.int
 // CHECK:           %[[H_SHAPE:.*]] = torch.prim.ListConstruct %{{.*}}, %[[BATCH]], %{{.*}} :
 // CHECK:           torch.aten.zeros %[[H_SHAPE]], {{.*}} -> !torch.vtensor<[1,?,4],f32>
-// CHECK:           %[[BATCH_L:.*]] = torch.aten.size.int %arg0, %[[C1]] : !torch.vtensor<[3,?,5],f32>, !torch.int -> !torch.int
+// CHECK:           %[[XPROJ:.*]] = torch.aten.unflatten.int {{.*}} -> !torch.vtensor<[3,?,12],f32>
+// CHECK:           %[[BATCH_L:.*]] = torch.aten.size.int %[[XPROJ]], %[[C1]] : !torch.vtensor<[3,?,12],f32>, !torch.int -> !torch.int
 // CHECK:           %[[Y_SHAPE:.*]] = torch.prim.ListConstruct %{{.*}}, %[[BATCH_L]], %{{.*}} :
 // CHECK:           torch.aten.zeros %[[Y_SHAPE]], {{.*}} -> !torch.vtensor<[3,?,4],f32>
 // CHECK:           ^bb0(%{{.*}}: !torch.int, %{{.*}}: !torch.vtensor<[3,?,4],f32>, %{{.*}}: !torch.vtensor<[?,4],f32>):
@@ -69,7 +83,8 @@ func.func @test_gru_dynamic_batch(%arg0: !torch.vtensor<[3,?,5],f32>, %arg1: !to
 // CHECK:           %[[H_SHAPE:.*]] = torch.prim.ListConstruct %{{.*}}, %[[BATCH]], %{{.*}} :
 // CHECK:           torch.aten.zeros %[[H_SHAPE]], {{.*}} -> !torch.vtensor<[1,?,4],f32>
 // CHECK:           %[[XT:.*]] = torch.aten.transpose.int %arg0, {{.*}} -> !torch.vtensor<[3,?,5],f32>
-// CHECK:           %[[BATCH_L:.*]] = torch.aten.size.int %[[XT]], %[[C1]] : !torch.vtensor<[3,?,5],f32>, !torch.int -> !torch.int
+// CHECK:           %[[XPROJ:.*]] = torch.aten.unflatten.int {{.*}} -> !torch.vtensor<[3,?,12],f32>
+// CHECK:           %[[BATCH_L:.*]] = torch.aten.size.int %[[XPROJ]], %[[C1]] : !torch.vtensor<[3,?,12],f32>, !torch.int -> !torch.int
 // CHECK:           %[[Y_SHAPE:.*]] = torch.prim.ListConstruct %{{.*}}, %[[BATCH_L]], %{{.*}} :
 // CHECK:           %[[LOOP:.*]]:2 = torch.prim.Loop
 // CHECK:           ^bb0(%{{.*}}: !torch.int, %{{.*}}: !torch.vtensor<[3,?,4],f32>, %{{.*}}: !torch.vtensor<[?,4],f32>):
@@ -96,7 +111,8 @@ func.func @test_gru_layout1_dynamic_batch(%arg0: !torch.vtensor<[?,3,5],f32>, %a
 // CHECK-DAG:       %[[C1:.*]] = torch.constant.int 1
 // CHECK-DAG:       %[[C2:.*]] = torch.constant.int 2
 // CHECK:           %[[XT:.*]] = torch.aten.transpose.int %arg0, {{.*}} -> !torch.vtensor<[?,2,5],f32>
-// CHECK:           %[[SEQ:.*]] = torch.aten.size.int %[[XT]], %[[C0]] : !torch.vtensor<[?,2,5],f32>, !torch.int -> !torch.int
+// CHECK:           %[[XPROJ:.*]] = torch.aten.unflatten.int {{.*}} -> !torch.vtensor<[?,2,12],f32>
+// CHECK:           %[[SEQ:.*]] = torch.aten.size.int %[[XPROJ]], %[[C0]] : !torch.vtensor<[?,2,12],f32>, !torch.int -> !torch.int
 // CHECK:           %[[Y_SHAPE:.*]] = torch.prim.ListConstruct %[[SEQ]], %{{.*}}, %{{.*}} :
 // CHECK:           %[[LOOP:.*]]:2 = torch.prim.Loop %[[SEQ]], %{{.*}}, init(
 // CHECK:           ^bb0(%{{.*}}: !torch.int, %{{.*}}: !torch.vtensor<[?,2,4],f32>, %{{.*}}: !torch.vtensor<[2,4],f32>):
@@ -243,12 +259,15 @@ func.func @test_gru_layout1_initial_h(%arg0: !torch.vtensor<[?,3,5],f32>, %arg1:
 
 // CHECK-LABEL:   func.func @test_gru_reverse(
 // CHECK-DAG:       %[[C0:.*]] = torch.constant.int 0
-// CHECK:           torch.aten.select.int %arg1, %[[C0]], %[[C0]] : !torch.vtensor<[1,12,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,5],f32>
+// CHECK:           %[[W0:.*]] = torch.aten.select.int %arg1, %[[C0]], %[[C0]] : !torch.vtensor<[1,12,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,5],f32>
 // CHECK:           %[[H0:.*]] = torch.aten.select.int %arg4, %[[C0]], %[[C0]] : !torch.vtensor<[1,2,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
 // CHECK:           %[[DIMS:.*]] = torch.prim.ListConstruct %[[C0]] : (!torch.int) -> !torch.list<int>
 // CHECK:           %[[X_REV:.*]] = torch.aten.flip %arg0, %[[DIMS]] : !torch.vtensor<[3,2,5],f32>, !torch.list<int> -> !torch.vtensor<[3,2,5],f32>
+// CHECK:           %[[X_FLAT:.*]] = torch.aten.flatten.using_ints %[[X_REV]], {{.*}} -> !torch.vtensor<[6,5],f32>
+// CHECK:           %[[XP_FLAT:.*]] = torch.aten.linear %[[X_FLAT]], %[[W0]], {{.*}} -> !torch.vtensor<[6,12],f32>
+// CHECK:           %[[X_PROJ:.*]] = torch.aten.unflatten.int %[[XP_FLAT]], {{.*}} -> !torch.vtensor<[3,2,12],f32>
 // CHECK:           %[[LOOP:.*]]:2 = torch.prim.Loop %{{.*}}, %{{.*}}, init(%{{.*}}, %[[H0]])
-// CHECK:             torch.aten.select.int %[[X_REV]], %{{.*}}, %{{.*}} : !torch.vtensor<[3,2,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,5],f32>
+// CHECK:             torch.aten.select.int %[[X_PROJ]], %{{.*}}, %{{.*}} : !torch.vtensor<[3,2,12],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,12],f32>
 // CHECK:           %[[Y_H:.*]] = torch.aten.unsqueeze %[[LOOP]]#1, %{{.*}} : !torch.vtensor<[2,4],f32>, !torch.int -> !torch.vtensor<[1,2,4],f32>
 // CHECK:           %[[Y_U:.*]] = torch.aten.unsqueeze %[[LOOP]]#0, %{{.*}} : !torch.vtensor<[3,2,4],f32>, !torch.int -> !torch.vtensor<[3,1,2,4],f32>
 // CHECK:           %[[Y:.*]] = torch.aten.flip %[[Y_U]], %[[DIMS]] : !torch.vtensor<[3,1,2,4],f32>, !torch.list<int> -> !torch.vtensor<[3,1,2,4],f32>
@@ -267,61 +286,46 @@ func.func @test_gru_reverse(%arg0: !torch.vtensor<[3,2,5],f32>, %arg1: !torch.vt
 // forward first.
 
 // CHECK-LABEL:   func.func @test_gru_bidirectional(
-// CHECK-DAG:       %[[C0:.*]] = torch.constant.int 0
-// CHECK-DAG:       %[[C1:.*]] = torch.constant.int 1
+// CHECK:           %[[C0:.*]] = torch.constant.int 0
 // CHECK:           %[[W0:.*]] = torch.aten.select.int %arg1, %[[C0]], %[[C0]] : !torch.vtensor<[2,12,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,5],f32>
-// CHECK:           %[[WZ0:.*]] = torch.aten.slice.Tensor %[[W0]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[12,5],f32>, {{.*}} -> !torch.vtensor<[4,5],f32>
-// CHECK:           %[[WR0:.*]] = torch.aten.slice.Tensor %[[W0]],
-// CHECK:           %[[WH0:.*]] = torch.aten.slice.Tensor %[[W0]],
 // CHECK:           %[[R0:.*]] = torch.aten.select.int %arg2, %[[C0]], %[[C0]] : !torch.vtensor<[2,12,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,4],f32>
-// CHECK:           %[[RZ0:.*]] = torch.aten.slice.Tensor %[[R0]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[12,4],f32>, {{.*}} -> !torch.vtensor<[4,4],f32>
-// CHECK:           %[[RR0:.*]] = torch.aten.slice.Tensor %[[R0]],
-// CHECK:           %[[RH0:.*]] = torch.aten.slice.Tensor %[[R0]],
 // CHECK:           %[[B0:.*]] = torch.aten.select.int %arg3, %[[C0]], %[[C0]] : !torch.vtensor<[2,24],f32>, !torch.int, !torch.int -> !torch.vtensor<[24],f32>
-// CHECK:           %[[BWZ0:.*]] = torch.aten.slice.Tensor %[[B0]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[4],f32>
-// CHECK:           %[[BWR0:.*]] = torch.aten.slice.Tensor %[[B0]],
-// CHECK:           %[[BWH0:.*]] = torch.aten.slice.Tensor %[[B0]],
-// CHECK:           %[[C16:.*]] = torch.constant.int 16
-// CHECK:           %[[BRZ0:.*]] = torch.aten.slice.Tensor %[[B0]], %[[C0]], %{{.*}}, %[[C16]], %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[4],f32>
-// CHECK:           %[[BRR0:.*]] = torch.aten.slice.Tensor %[[B0]],
-// CHECK:           %[[BRH0:.*]] = torch.aten.slice.Tensor %[[B0]],
+// CHECK:           %[[C1:.*]] = torch.constant.int 1{{$}}
+// CHECK:           %[[WB0:.*]] = torch.aten.slice.Tensor %[[B0]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[12],f32>
+// CHECK:           %[[RZR0:.*]] = torch.aten.slice.Tensor %[[R0]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[12,4],f32>, {{.*}} -> !torch.vtensor<[8,4],f32>
+// CHECK:           %[[RBZR0:.*]] = torch.aten.slice.Tensor %[[B0]], %[[C0]], %{{.*}}, %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[8],f32>
+// CHECK:           %[[RH0:.*]] = torch.aten.slice.Tensor %[[R0]], %[[C0]], %{{.*}}, %{{.*}}, %[[C1]] : !torch.vtensor<[12,4],f32>, {{.*}} -> !torch.vtensor<[4,4],f32>
+// CHECK:           %[[RBH0:.*]] = torch.aten.slice.Tensor %[[B0]], %[[C0]], %{{.*}}, %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[4],f32>
 // CHECK:           %[[H0_FWD:.*]] = torch.aten.select.int %arg4, %[[C0]], %[[C0]] : !torch.vtensor<[2,2,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
 // CHECK:           %[[W1:.*]] = torch.aten.select.int %arg1, %[[C0]], %[[C1]] : !torch.vtensor<[2,12,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,5],f32>
-// CHECK:           %[[WZ1:.*]] = torch.aten.slice.Tensor %[[W1]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[12,5],f32>, {{.*}} -> !torch.vtensor<[4,5],f32>
-// CHECK:           %[[WR1:.*]] = torch.aten.slice.Tensor %[[W1]],
-// CHECK:           %[[WH1:.*]] = torch.aten.slice.Tensor %[[W1]],
 // CHECK:           %[[R1:.*]] = torch.aten.select.int %arg2, %[[C0]], %[[C1]] : !torch.vtensor<[2,12,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,4],f32>
-// CHECK:           %[[RZ1:.*]] = torch.aten.slice.Tensor %[[R1]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[12,4],f32>, {{.*}} -> !torch.vtensor<[4,4],f32>
-// CHECK:           %[[RR1:.*]] = torch.aten.slice.Tensor %[[R1]],
-// CHECK:           %[[RH1:.*]] = torch.aten.slice.Tensor %[[R1]],
 // CHECK:           %[[B1:.*]] = torch.aten.select.int %arg3, %[[C0]], %[[C1]] : !torch.vtensor<[2,24],f32>, !torch.int, !torch.int -> !torch.vtensor<[24],f32>
-// CHECK:           %[[BWZ1:.*]] = torch.aten.slice.Tensor %[[B1]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[4],f32>
-// CHECK:           %[[BWR1:.*]] = torch.aten.slice.Tensor %[[B1]],
-// CHECK:           %[[BWH1:.*]] = torch.aten.slice.Tensor %[[B1]],
-// CHECK:           %[[BRZ1:.*]] = torch.aten.slice.Tensor %[[B1]], %[[C0]], %{{.*}}, %[[C16]], %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[4],f32>
-// CHECK:           %[[BRR1:.*]] = torch.aten.slice.Tensor %[[B1]],
-// CHECK:           %[[BRH1:.*]] = torch.aten.slice.Tensor %[[B1]],
+// CHECK:           %[[WB1:.*]] = torch.aten.slice.Tensor %[[B1]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[12],f32>
+// CHECK:           %[[RZR1:.*]] = torch.aten.slice.Tensor %[[R1]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[12,4],f32>, {{.*}} -> !torch.vtensor<[8,4],f32>
+// CHECK:           %[[RBZR1:.*]] = torch.aten.slice.Tensor %[[B1]], %[[C0]], %{{.*}}, %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[8],f32>
+// CHECK:           %[[RH1:.*]] = torch.aten.slice.Tensor %[[R1]], %[[C0]], %{{.*}}, %{{.*}}, %[[C1]] : !torch.vtensor<[12,4],f32>, {{.*}} -> !torch.vtensor<[4,4],f32>
+// CHECK:           %[[RBH1:.*]] = torch.aten.slice.Tensor %[[B1]], %[[C0]], %{{.*}}, %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[4],f32>
 // CHECK:           %[[H0_REV:.*]] = torch.aten.select.int %arg4, %[[C0]], %[[C1]] : !torch.vtensor<[2,2,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
+// CHECK:           %[[XF0:.*]] = torch.aten.flatten.using_ints %arg0, {{.*}} -> !torch.vtensor<[6,5],f32>
+// CHECK:           %[[XP0F:.*]] = torch.aten.linear %[[XF0]], %[[W0]], %[[WB0]]
+// CHECK:           %[[XP0:.*]] = torch.aten.unflatten.int %[[XP0F]], {{.*}} -> !torch.vtensor<[3,2,12],f32>
 // CHECK:           %[[FWD:.*]]:2 = torch.prim.Loop %{{.*}}, %{{.*}}, init(%{{.*}}, %[[H0_FWD]])
-// CHECK:             torch.aten.select.int %arg0, %{{.*}}, %{{.*}} : !torch.vtensor<[3,2,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,5],f32>
-// CHECK:             torch.aten.linear %{{.*}}, %[[WZ0]], %[[BWZ0]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[RZ0]], %[[BRZ0]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[WR0]], %[[BWR0]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[RR0]], %[[BRR0]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[WH0]], %[[BWH0]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[RH0]], %[[BRH0]]
+// CHECK:             torch.aten.select.int %[[XP0]], %{{.*}}, %{{.*}} : !torch.vtensor<[3,2,12],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,12],f32>
+// CHECK:             torch.aten.linear %{{.*}}, %[[RZR0]], %[[RBZR0]]
+// CHECK:             torch.aten.sigmoid {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK:             torch.aten.linear %{{.*}}, %[[RH0]], %[[RBH0]]
 // CHECK:           %[[YH_FWD:.*]] = torch.aten.unsqueeze %[[FWD]]#1, %[[C0]]
 // CHECK:           %[[Y_FWD:.*]] = torch.aten.unsqueeze %[[FWD]]#0, %[[C1]]
 // CHECK:           %[[DIMS:.*]] = torch.prim.ListConstruct %[[C0]] : (!torch.int) -> !torch.list<int>
 // CHECK:           %[[X_REV:.*]] = torch.aten.flip %arg0, %[[DIMS]]
+// CHECK:           %[[XF1:.*]] = torch.aten.flatten.using_ints %[[X_REV]], {{.*}} -> !torch.vtensor<[6,5],f32>
+// CHECK:           %[[XP1F:.*]] = torch.aten.linear %[[XF1]], %[[W1]], %[[WB1]]
+// CHECK:           %[[XP1:.*]] = torch.aten.unflatten.int %[[XP1F]], {{.*}} -> !torch.vtensor<[3,2,12],f32>
 // CHECK:           %[[REV:.*]]:2 = torch.prim.Loop %{{.*}}, %{{.*}}, init(%{{.*}}, %[[H0_REV]])
-// CHECK:             torch.aten.select.int %[[X_REV]], %{{.*}}, %{{.*}} : !torch.vtensor<[3,2,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,5],f32>
-// CHECK:             torch.aten.linear %{{.*}}, %[[WZ1]], %[[BWZ1]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[RZ1]], %[[BRZ1]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[WR1]], %[[BWR1]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[RR1]], %[[BRR1]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[WH1]], %[[BWH1]]
-// CHECK:             torch.aten.linear %{{.*}}, %[[RH1]], %[[BRH1]]
+// CHECK:             torch.aten.select.int %[[XP1]], %{{.*}}, %{{.*}} : !torch.vtensor<[3,2,12],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,12],f32>
+// CHECK:             torch.aten.linear %{{.*}}, %[[RZR1]], %[[RBZR1]]
+// CHECK:             torch.aten.sigmoid {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK:             torch.aten.linear %{{.*}}, %[[RH1]], %[[RBH1]]
 // CHECK:           %[[YH_REV:.*]] = torch.aten.unsqueeze %[[REV]]#1, %[[C0]]
 // CHECK:           %[[Y_REV_U:.*]] = torch.aten.unsqueeze %[[REV]]#0, %[[C1]]
 // CHECK:           %[[Y_REV:.*]] = torch.aten.flip %[[Y_REV_U]], %[[DIMS]]
@@ -357,4 +361,81 @@ func.func @test_gru_dynamic_w_hidden(%arg0: !torch.vtensor<[3,2,5],f32>, %arg1: 
 func.func @test_gru_bidirectional_y_only(%arg0: !torch.vtensor<[3,2,4],f32>, %arg1: !torch.vtensor<[2,9,4],f32>, %arg2: !torch.vtensor<[2,9,3],f32>) -> !torch.vtensor<[3,2,2,3],f32> attributes {torch.onnx_meta.ir_version = 9 : si64, torch.onnx_meta.opset_version = 22 : si64} {
   %0 = torch.operator "onnx.GRU"(%arg0, %arg1, %arg2) {torch.onnx.direction = "bidirectional", torch.onnx.hidden_size = 3 : si64} : (!torch.vtensor<[3,2,4],f32>, !torch.vtensor<[2,9,4],f32>, !torch.vtensor<[2,9,3],f32>) -> !torch.vtensor<[3,2,2,3],f32>
   return %0 : !torch.vtensor<[3,2,2,3],f32>
+}
+
+// -----
+
+// With linear_before_reset = 1, H.Rh^T + Rbh joins the z and r matmul, so the
+// loop body has only one aten.linear and one f activation.
+
+// CHECK-LABEL:   func.func @test_gru_linear_before_reset(
+// CHECK:           torch.aten.flatten.using_ints %arg0, {{.*}} -> !torch.vtensor<[6,5],f32>
+// CHECK:           torch.aten.linear {{.*}} -> !torch.vtensor<[6,12],f32>
+// CHECK:           torch.aten.unflatten.int {{.*}} -> !torch.vtensor<[3,2,12],f32>
+// CHECK:           torch.prim.Loop
+// CHECK:             torch.aten.linear {{.*}} -> !torch.vtensor<[2,12],f32>
+// CHECK:             torch.aten.sigmoid {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK-NOT:         torch.aten.linear
+// CHECK-NOT:         torch.aten.sigmoid
+// CHECK:             torch.aten.tanh {{.*}} -> !torch.vtensor<[2,4],f32>
+// CHECK:             torch.prim.Loop.condition
+
+func.func @test_gru_linear_before_reset(%arg0: !torch.vtensor<[3,2,5],f32>, %arg1: !torch.vtensor<[1,12,5],f32>, %arg2: !torch.vtensor<[1,12,4],f32>, %arg3: !torch.vtensor<[1,24],f32>) -> (!torch.vtensor<[3,1,2,4],f32>, !torch.vtensor<[1,2,4],f32>) attributes {torch.onnx_meta.ir_version = 9 : si64, torch.onnx_meta.opset_version = 22 : si64} {
+  %0:2 = torch.operator "onnx.GRU"(%arg0, %arg1, %arg2, %arg3) {torch.onnx.hidden_size = 4 : si64, torch.onnx.linear_before_reset = 1 : si64} : (!torch.vtensor<[3,2,5],f32>, !torch.vtensor<[1,12,5],f32>, !torch.vtensor<[1,12,4],f32>, !torch.vtensor<[1,24],f32>) -> (!torch.vtensor<[3,1,2,4],f32>, !torch.vtensor<[1,2,4],f32>)
+  return %0#0, %0#1 : !torch.vtensor<[3,1,2,4],f32>, !torch.vtensor<[1,2,4],f32>
+}
+
+// -----
+
+// Bidirectional with linear_before_reset = 1: each direction keeps its full R
+// and Rb slice and runs one recurrence aten.linear and one f activation per
+// loop body.
+
+// CHECK-LABEL:   func.func @test_gru_bidirectional_linear_before_reset(
+// CHECK:           %[[C0:.*]] = torch.constant.int 0
+// CHECK:           %[[W0:.*]] = torch.aten.select.int %arg1, %[[C0]], %[[C0]] : !torch.vtensor<[2,12,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,5],f32>
+// CHECK:           %[[R0:.*]] = torch.aten.select.int %arg2, %[[C0]], %[[C0]] : !torch.vtensor<[2,12,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,4],f32>
+// CHECK:           %[[B0:.*]] = torch.aten.select.int %arg3, %[[C0]], %[[C0]] : !torch.vtensor<[2,24],f32>, !torch.int, !torch.int -> !torch.vtensor<[24],f32>
+// CHECK:           %[[C1:.*]] = torch.constant.int 1{{$}}
+// CHECK:           %[[WB0:.*]] = torch.aten.slice.Tensor %[[B0]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[12],f32>
+// CHECK:           %[[RB0:.*]] = torch.aten.slice.Tensor %[[B0]], %[[C0]], %{{.*}}, %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[12],f32>
+// CHECK:           %[[H0_FWD:.*]] = torch.aten.select.int %arg4, %[[C0]], %[[C0]] : !torch.vtensor<[2,2,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
+// CHECK:           %[[W1:.*]] = torch.aten.select.int %arg1, %[[C0]], %[[C1]] : !torch.vtensor<[2,12,5],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,5],f32>
+// CHECK:           %[[R1:.*]] = torch.aten.select.int %arg2, %[[C0]], %[[C1]] : !torch.vtensor<[2,12,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[12,4],f32>
+// CHECK:           %[[B1:.*]] = torch.aten.select.int %arg3, %[[C0]], %[[C1]] : !torch.vtensor<[2,24],f32>, !torch.int, !torch.int -> !torch.vtensor<[24],f32>
+// CHECK:           %[[WB1:.*]] = torch.aten.slice.Tensor %[[B1]], %[[C0]], %[[C0]], %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[12],f32>
+// CHECK:           %[[RB1:.*]] = torch.aten.slice.Tensor %[[B1]], %[[C0]], %{{.*}}, %{{.*}}, %[[C1]] : !torch.vtensor<[24],f32>, {{.*}} -> !torch.vtensor<[12],f32>
+// CHECK:           %[[H0_REV:.*]] = torch.aten.select.int %arg4, %[[C0]], %[[C1]] : !torch.vtensor<[2,2,4],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,4],f32>
+// CHECK:           %[[XF0:.*]] = torch.aten.flatten.using_ints %arg0, {{.*}} -> !torch.vtensor<[6,5],f32>
+// CHECK:           %[[XP0F:.*]] = torch.aten.linear %[[XF0]], %[[W0]], %[[WB0]]
+// CHECK:           %[[XP0:.*]] = torch.aten.unflatten.int %[[XP0F]], {{.*}} -> !torch.vtensor<[3,2,12],f32>
+// CHECK:           %[[FWD:.*]]:2 = torch.prim.Loop %{{.*}}, %{{.*}}, init(%{{.*}}, %[[H0_FWD]])
+// CHECK:             torch.aten.select.int %[[XP0]], %{{.*}}, %{{.*}} : !torch.vtensor<[3,2,12],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,12],f32>
+// CHECK:             torch.aten.linear %{{.*}}, %[[R0]], %[[RB0]] : !torch.vtensor<[2,4],f32>, !torch.vtensor<[12,4],f32>, !torch.vtensor<[12],f32> -> !torch.vtensor<[2,12],f32>
+// CHECK:             torch.aten.sigmoid {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK-NOT:         torch.aten.linear
+// CHECK-NOT:         torch.aten.sigmoid
+// CHECK:             torch.aten.tanh {{.*}} -> !torch.vtensor<[2,4],f32>
+// CHECK:             torch.prim.Loop.condition
+// CHECK:           %[[DIMS:.*]] = torch.prim.ListConstruct %[[C0]] : (!torch.int) -> !torch.list<int>
+// CHECK:           %[[X_REV:.*]] = torch.aten.flip %arg0, %[[DIMS]]
+// CHECK:           %[[XF1:.*]] = torch.aten.flatten.using_ints %[[X_REV]], {{.*}} -> !torch.vtensor<[6,5],f32>
+// CHECK:           %[[XP1F:.*]] = torch.aten.linear %[[XF1]], %[[W1]], %[[WB1]]
+// CHECK:           %[[XP1:.*]] = torch.aten.unflatten.int %[[XP1F]], {{.*}} -> !torch.vtensor<[3,2,12],f32>
+// CHECK:           %[[REV:.*]]:2 = torch.prim.Loop %{{.*}}, %{{.*}}, init(%{{.*}}, %[[H0_REV]])
+// CHECK:             torch.aten.select.int %[[XP1]], %{{.*}}, %{{.*}} : !torch.vtensor<[3,2,12],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,12],f32>
+// CHECK:             torch.aten.linear %{{.*}}, %[[R1]], %[[RB1]] : !torch.vtensor<[2,4],f32>, !torch.vtensor<[12,4],f32>, !torch.vtensor<[12],f32> -> !torch.vtensor<[2,12],f32>
+// CHECK:             torch.aten.sigmoid {{.*}} -> !torch.vtensor<[2,8],f32>
+// CHECK-NOT:         torch.aten.linear
+// CHECK-NOT:         torch.aten.sigmoid
+// CHECK:             torch.aten.tanh {{.*}} -> !torch.vtensor<[2,4],f32>
+// CHECK:             torch.prim.Loop.condition
+// CHECK:           %[[Y:.*]] = torch.aten.cat {{.*}} -> !torch.vtensor<[3,2,2,4],f32>
+// CHECK:           %[[Y_H:.*]] = torch.aten.cat {{.*}} -> !torch.vtensor<[2,2,4],f32>
+// CHECK:           return %[[Y]], %[[Y_H]] : !torch.vtensor<[3,2,2,4],f32>, !torch.vtensor<[2,2,4],f32>
+
+func.func @test_gru_bidirectional_linear_before_reset(%arg0: !torch.vtensor<[3,2,5],f32>, %arg1: !torch.vtensor<[2,12,5],f32>, %arg2: !torch.vtensor<[2,12,4],f32>, %arg3: !torch.vtensor<[2,24],f32>, %arg4: !torch.vtensor<[2,2,4],f32>) -> (!torch.vtensor<[3,2,2,4],f32>, !torch.vtensor<[2,2,4],f32>) attributes {torch.onnx_meta.ir_version = 9 : si64, torch.onnx_meta.opset_version = 22 : si64} {
+  %none = torch.constant.none
+  %0:2 = torch.operator "onnx.GRU"(%arg0, %arg1, %arg2, %arg3, %none, %arg4) {torch.onnx.direction = "bidirectional", torch.onnx.hidden_size = 4 : si64, torch.onnx.linear_before_reset = 1 : si64} : (!torch.vtensor<[3,2,5],f32>, !torch.vtensor<[2,12,5],f32>, !torch.vtensor<[2,12,4],f32>, !torch.vtensor<[2,24],f32>, !torch.none, !torch.vtensor<[2,2,4],f32>) -> (!torch.vtensor<[3,2,2,4],f32>, !torch.vtensor<[2,2,4],f32>)
+  return %0#0, %0#1 : !torch.vtensor<[3,2,2,4],f32>, !torch.vtensor<[2,2,4],f32>
 }

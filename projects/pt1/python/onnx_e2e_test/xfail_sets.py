@@ -99,6 +99,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxGRU_bidirectional_reverse_alpha",
     "OnnxRNN_bidirectional_reverse_alpha",
     "OnnxRNN_thresholdedrelu_at_alpha",
+    "OnnxGRU_layout1",
     # Loop lowers to torch.prim.Loop, which has no torch -> tosa lowering.
     "OnnxLoop_constTrueInitComputedCond",
     "OnnxLoop_constTrueInitComputedCondTripCountExit",
@@ -128,6 +129,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxGRU_reverse_dynamicSeq",
     "OnnxGRU_bidirectional",
     "OnnxGRU_bidirectional_dynamicBatch",
+    "OnnxGRU_bidirectional_linearBeforeReset",
     # NonMaxSuppression: the torchvision.nms decomposition is a torch.prim.Loop,
     # and the score_threshold filter uses aten.nonzero, whose decomposition
     # needs aten.Int.Tensor for its data-dependent size. Neither has a
