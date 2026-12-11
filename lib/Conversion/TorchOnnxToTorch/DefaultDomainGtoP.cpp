@@ -586,13 +586,10 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             resultType.getDtype().isSignedInteger(32) && succeeded(lhsAxis) &&
             succeeded(rhsAxis)) {
           FloatType computeTy = rewriter.getF64Type();
-          Value lhsFloat, rhsFloat;
-          if (failed(createUnitScaleDequantizeTensor(
-                  rewriter, loc, lhs, lhsZp, *lhsAxis, lhsFloat, computeTy)) ||
-              failed(createUnitScaleDequantizeTensor(
-                  rewriter, loc, rhs, rhsZp, *rhsAxis, rhsFloat, computeTy)))
-            llvm_unreachable("8-bit operands with classified zero points must "
-                             "dequantize");
+          Value lhsFloat = createUnitScaleDequantizeTensor(
+              rewriter, loc, lhs, lhsZp, *lhsAxis, computeTy);
+          Value rhsFloat = createUnitScaleDequantizeTensor(
+              rewriter, loc, rhs, rhsZp, *rhsAxis, computeTy);
           auto productType = resultType.getWithSizesAndDtype(
               resultType.getOptionalSizes(), computeTy);
           Value product = Torch::AtenMatmulOp::create(

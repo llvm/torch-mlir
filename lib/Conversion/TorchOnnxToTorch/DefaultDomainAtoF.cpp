@@ -2120,6 +2120,16 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           return rewriter.notifyMatchFailure(
               binder.op, "Expected weight type having sizes");
         ArrayRef<int64_t> weightShape = weightTy.getSizes();
+        // The dequantize below needs an integer dtype it supports. The dtypes
+        // are checked before any IR is created.
+        auto hasSupportedIntDtype = [](Value v) {
+          auto type = cast<Torch::ValueTensorType>(v.getType());
+          return type.hasDtype() && isa<IntegerType>(type.getDtype()) &&
+                 isSupportedQuantizeDequantizeLinearDtype(type.getDtype());
+        };
+        if (!hasSupportedIntDtype(input) || !hasSupportedIntDtype(weight))
+          return rewriter.notifyMatchFailure(
+              binder.op, "unsupported input or weight dtype");
         SmallVector<int64_t> kernelShape;
         if (binder.s64IntegerArrayAttr(kernelShape, "kernel_shape", {}))
           return failure();
@@ -2252,21 +2262,12 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         // representable (f32 is only exact up to 2^24).
         FloatType computeTy = rewriter.getF64Type();
 
-        // Dequantize input (always per-tensor).
-        Value dequantizedInput;
-        if (failed(createUnitScaleDequantizeTensor(
-                rewriter, loc, input, inputZp, /*axis=*/std::nullopt,
-                dequantizedInput, computeTy)))
-          return rewriter.notifyMatchFailure(
-              binder.op, "failed to dequantize input tensor");
-
-        // Dequantize weight (per-tensor or per-channel).
-        Value dequantizedWeight;
-        if (failed(createUnitScaleDequantizeTensor(
-                rewriter, loc, weight, weightZp, weightAxis, dequantizedWeight,
-                computeTy)))
-          return rewriter.notifyMatchFailure(
-              binder.op, "failed to dequantize weight tensor");
+        // Dequantize the input per tensor and the weight per tensor or per
+        // channel.
+        Value dequantizedInput = createUnitScaleDequantizeTensor(
+            rewriter, loc, input, inputZp, /*axis=*/std::nullopt, computeTy);
+        Value dequantizedWeight = createUnitScaleDequantizeTensor(
+            rewriter, loc, weight, weightZp, weightAxis, computeTy);
 
         auto floatResultTy = rewriter.getType<Torch::ValueTensorType>(
             resultType.getSizes(), computeTy);

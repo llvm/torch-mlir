@@ -16,6 +16,38 @@ func.func @test_convinteger_invalid_padding_size(
 
 // -----
 
+// A float8 input fails the match, since the lowering dequantizes integers.
+func.func @test_convinteger_float8_input(
+    %arg0: !torch.vtensor<[1,1,3,3],f8E4M3FN>,
+    %arg1: !torch.vtensor<[1,1,2,2],ui8>)
+    -> !torch.vtensor<[1,1,2,2],si32>
+    attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0 = torch.operator "onnx.ConvInteger"(%arg0, %arg1)
+      : (!torch.vtensor<[1,1,3,3],f8E4M3FN>,
+         !torch.vtensor<[1,1,2,2],ui8>)
+       -> !torch.vtensor<[1,1,2,2],si32>
+  return %0 : !torch.vtensor<[1,1,2,2],si32>
+}
+
+// -----
+
+// A uint16 input fails the match, since the dequantize does not support it.
+func.func @test_convinteger_ui16_input(
+    %arg0: !torch.vtensor<[1,1,3,3],ui16>,
+    %arg1: !torch.vtensor<[1,1,2,2],ui8>)
+    -> !torch.vtensor<[1,1,2,2],si32>
+    attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %0 = torch.operator "onnx.ConvInteger"(%arg0, %arg1)
+      : (!torch.vtensor<[1,1,3,3],ui16>,
+         !torch.vtensor<[1,1,2,2],ui8>)
+       -> !torch.vtensor<[1,1,2,2],si32>
+  return %0 : !torch.vtensor<[1,1,2,2],si32>
+}
+
+// -----
+
 // per-channel w_zero_point length does not match the output channels.
 func.func @test_convinteger_per_channel_weight_zp_length_mismatch(
     %arg0: !torch.vtensor<[1,2,3,3],ui8>,
