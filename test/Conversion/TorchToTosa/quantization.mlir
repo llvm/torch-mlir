@@ -104,6 +104,102 @@ func.func @dequantize.self(%arg0: !torch.vtensor<[3,4,3,2],si8>, %arg1: !torch.v
     return %1 : !torch.vtensor<[3,4,3,2],f32>
 }
 
+// -----
+// A quint8 input is zero-extended.
+// CHECK-LABEL:   func.func @dequantize.self_quint8(
+// CHECK-SAME:      %[[IN:.*]]: !torch.vtensor<[4,8],ui8>) -> !torch.vtensor<[4,8],f32> {
+// CHECK-DAG:       %[[ZP:.*]] = tosa.const values(dense<128> : tensor<1x1xi32>) : () -> tensor<1x1xi32>
+// CHECK:           %[[IN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[IN]] : !torch.vtensor<[4,8],ui8> -> tensor<4x8xi8>
+// CHECK:           %[[IN_I32:.*]] = tosa.cast %[[IN_TENSOR]] input_unsigned(true) : (tensor<4x8xi8>) -> tensor<4x8xi32>
+// CHECK:           tosa.sub %[[IN_I32]], %[[ZP]] : (tensor<4x8xi32>, tensor<1x1xi32>) -> tensor<4x8xi32>
+func.func @dequantize.self_quint8(%arg0: !torch.vtensor<[4,8],ui8>) -> !torch.vtensor<[4,8],f32> {
+    %scale = torch.constant.float 3.000000e-02
+    %zp = torch.constant.int 128
+    %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %scale, %zp : !torch.vtensor<[4,8],ui8>, !torch.float, !torch.int -> !torch.vtensor<[4,8],!torch.quint8>
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[4,8],!torch.quint8> -> !torch.vtensor<[4,8],f32>
+    return %1 : !torch.vtensor<[4,8],f32>
+}
+
+// -----
+// A negative per-channel axis counts from the last dim.
+// CHECK-LABEL:   func.func @dequantize.self_per_channel_negative_axis(
+// CHECK:           %[[ZP:.*]] = tosa.cast %{{.*}} input_unsigned(false) : (tensor<4xi8>) -> tensor<4xi32>
+// CHECK:           %[[ZP_2D:.*]] = tosa.reshape %[[ZP]], %{{.*}} : (tensor<4xi32>, !tosa.shape<2>) -> tensor<1x4xi32>
+// CHECK:           tosa.sub %{{.*}}, %[[ZP_2D]] : (tensor<3x4xi32>, tensor<1x4xi32>) -> tensor<3x4xi32>
+func.func @dequantize.self_per_channel_negative_axis(%arg0: !torch.vtensor<[3,4],si8>, %arg1: !torch.vtensor<[4],f32>, %arg2: !torch.vtensor<[4],si8>) -> !torch.vtensor<[3,4],f32> {
+    %int-1 = torch.constant.int -1
+    %0 = torch.aten._make_per_channel_quantized_tensor %arg0, %arg1, %arg2, %int-1 : !torch.vtensor<[3,4],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.int -> !torch.vtensor<[3,4],!torch.qint8>
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[3,4],!torch.qint8> -> !torch.vtensor<[3,4],f32>
+    return %1 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+// A per-channel scale of length 1 broadcasts, and zero points of dynamic
+// length are accepted.
+// CHECK-LABEL:   func.func @dequantize.self_per_channel_broadcast_qparams(
+// CHECK:           %[[ZP_2D:.*]] = tosa.reshape %{{.*}}, %{{.*}} : (tensor<?xi32>, !tosa.shape<2>) -> tensor<1x?xi32>
+// CHECK:           tosa.sub %{{.*}}, %[[ZP_2D]] : (tensor<3x4xi32>, tensor<1x?xi32>) -> tensor<3x4xi32>
+// CHECK:           %[[SCALE_2D:.*]] = tosa.reshape %{{.*}}, %{{.*}} : (tensor<1xf32>, !tosa.shape<2>) -> tensor<1x1xf32>
+// CHECK:           tosa.mul %{{.*}}, %[[SCALE_2D]], %{{.*}} : (tensor<3x4xf32>, tensor<1x1xf32>, tensor<1xi8>) -> tensor<3x4xf32>
+func.func @dequantize.self_per_channel_broadcast_qparams(%arg0: !torch.vtensor<[3,4],si8>, %arg1: !torch.vtensor<[1],f32>, %arg2: !torch.vtensor<[?],si8>) -> !torch.vtensor<[3,4],f32> {
+    %int1 = torch.constant.int 1
+    %0 = torch.aten._make_per_channel_quantized_tensor %arg0, %arg1, %arg2, %int1 : !torch.vtensor<[3,4],si8>, !torch.vtensor<[1],f32>, !torch.vtensor<[?],si8>, !torch.int -> !torch.vtensor<[3,4],!torch.qint8>
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[3,4],!torch.qint8> -> !torch.vtensor<[3,4],f32>
+    return %1 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+// A dequantize to a non-float result fails to legalize.
+func.func @dequantize.self_integer_result(%arg0: !torch.vtensor<[4,8],si8>) -> !torch.vtensor<[4,8],si32> {
+    %scale = torch.constant.float 3.000000e-02
+    %zp = torch.constant.int 0
+    %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %scale, %zp : !torch.vtensor<[4,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[4,8],!torch.qint8>
+    // expected-error @+1 {{failed to legalize operation 'torch.aten.dequantize.self' that was explicitly marked illegal}}
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[4,8],!torch.qint8> -> !torch.vtensor<[4,8],si32>
+    return %1 : !torch.vtensor<[4,8],si32>
+}
+
+// -----
+// Per-channel qparams must be 1-D.
+func.func @dequantize.self_per_channel_rank0_scale(%arg0: !torch.vtensor<[3,4],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[4],si8>) -> !torch.vtensor<[3,4],f32> {
+    %int1 = torch.constant.int 1
+    %0 = torch.aten._make_per_channel_quantized_tensor %arg0, %arg1, %arg2, %int1 : !torch.vtensor<[3,4],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[4],si8>, !torch.int -> !torch.vtensor<[3,4],!torch.qint8>
+    // expected-error @+1 {{failed to legalize operation 'torch.aten.dequantize.self' that was explicitly marked illegal}}
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[3,4],!torch.qint8> -> !torch.vtensor<[3,4],f32>
+    return %1 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+// Per-channel qparams must have one value per index of the axis.
+func.func @dequantize.self_per_channel_length_mismatch(%arg0: !torch.vtensor<[3,4],si8>, %arg1: !torch.vtensor<[4],f32>, %arg2: !torch.vtensor<[4],si8>) -> !torch.vtensor<[3,4],f32> {
+    %int0 = torch.constant.int 0
+    %0 = torch.aten._make_per_channel_quantized_tensor %arg0, %arg1, %arg2, %int0 : !torch.vtensor<[3,4],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.int -> !torch.vtensor<[3,4],!torch.qint8>
+    // expected-error @+1 {{failed to legalize operation 'torch.aten.dequantize.self' that was explicitly marked illegal}}
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[3,4],!torch.qint8> -> !torch.vtensor<[3,4],f32>
+    return %1 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+// A per-channel axis outside the input rank fails to legalize.
+func.func @dequantize.self_per_channel_axis_out_of_range(%arg0: !torch.vtensor<[3,4],si8>, %arg1: !torch.vtensor<[4],f32>, %arg2: !torch.vtensor<[4],si8>) -> !torch.vtensor<[3,4],f32> {
+    %int2 = torch.constant.int 2
+    %0 = torch.aten._make_per_channel_quantized_tensor %arg0, %arg1, %arg2, %int2 : !torch.vtensor<[3,4],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.int -> !torch.vtensor<[3,4],!torch.qint8>
+    // expected-error @+1 {{failed to legalize operation 'torch.aten.dequantize.self' that was explicitly marked illegal}}
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[3,4],!torch.qint8> -> !torch.vtensor<[3,4],f32>
+    return %1 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+// A runtime (non-constant) per-tensor zero point fails to legalize, since TOSA
+// has no runtime scalars.
+func.func @dequantize.self_dynamic_zero_point(%arg0: !torch.vtensor<[4,8],si8>, %zp: !torch.int) -> !torch.vtensor<[4,8],f32> {
+    %scale = torch.constant.float 3.000000e-02
+    %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %scale, %zp : !torch.vtensor<[4,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[4,8],!torch.qint8>
+    // expected-error @+1 {{failed to legalize operation 'torch.aten.dequantize.self' that was explicitly marked illegal}}
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[4,8],!torch.qint8> -> !torch.vtensor<[4,8],f32>
+    return %1 : !torch.vtensor<[4,8],f32>
+}
+
 
 // -----
 // CHECK-LABEL:   func.func @quantized_conv(
@@ -203,6 +299,29 @@ func.func @dequantize_per_tensor_basic(%arg0: !torch.vtensor<[4,8],si8>) -> !tor
 
 // -----
 
+// Positive test: PT2E dequantize of a ui8 input, which is zero-extended.
+
+// CHECK-LABEL:   func.func @dequantize_per_tensor_unsigned(
+// CHECK-SAME:      %[[ARG0:.*]]: !torch.vtensor<[4,8],ui8>) -> !torch.vtensor<[4,8],f32> {
+// CHECK-DAG:       %[[ZP:.*]] = tosa.const values(dense<200> : tensor<1x1xi32>) : () -> tensor<1x1xi32>
+// CHECK:           %[[BUILTIN:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[4,8],ui8> -> tensor<4x8xi8>
+// CHECK:           %[[CAST_INT:.*]] = tosa.cast %[[BUILTIN]] input_unsigned(true) : (tensor<4x8xi8>) -> tensor<4x8xi32>
+// CHECK:           %[[SUB:.*]] = tosa.sub %[[CAST_INT]], %[[ZP]] : (tensor<4x8xi32>, tensor<1x1xi32>) -> tensor<4x8xi32>
+func.func @dequantize_per_tensor_unsigned(%arg0: !torch.vtensor<[4,8],ui8>) -> !torch.vtensor<[4,8],f32> {
+  %scale = torch.constant.float 3.000000e-02
+  %zp = torch.constant.int 200
+  %qmin = torch.constant.int 0
+  %qmax = torch.constant.int 255
+  %dtype = torch.constant.int 0
+  %none = torch.constant.none
+  %0 = torch.quantized_decomposed.dequantize_per_tensor %arg0, %scale, %zp, %qmin, %qmax, %dtype, %none
+      : !torch.vtensor<[4,8],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
+      -> !torch.vtensor<[4,8],f32>
+  return %0 : !torch.vtensor<[4,8],f32>
+}
+
+// -----
+
 // Negative test: SSA (non-constant) scale on PT2E dequantize -> pattern bails
 // out; the conversion pass reports the op as illegally unconverted.
 
@@ -215,6 +334,181 @@ func.func @dequantize_per_tensor_dynamic_scale(%arg0: !torch.vtensor<[4,8],si8>,
   // expected-error @+1 {{failed to legalize operation 'torch.quantized_decomposed.dequantize_per_tensor' that was explicitly marked illegal}}
   %0 = torch.quantized_decomposed.dequantize_per_tensor %arg0, %scale, %zp, %qmin, %qmax, %dtype, %none
       : !torch.vtensor<[4,8],si8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
+      -> !torch.vtensor<[4,8],f32>
+  return %0 : !torch.vtensor<[4,8],f32>
+}
+
+// -----
+
+// Positive test: PT2E dequantize_per_channel of a ui8 input with ui8 zero
+// points, both zero-extended. The qparams are reshaped to broadcast along the
+// axis.
+
+// CHECK-LABEL:   func.func @dequantize_per_channel_unsigned(
+// CHECK-SAME:      %[[ARG0:.*]]: !torch.vtensor<[3,4],ui8>, %[[SCALES:.*]]: !torch.vtensor<[3],f32>, %[[ZPS:.*]]: !torch.vtensor<[3],ui8>) -> !torch.vtensor<[3,4],f32> {
+// CHECK-DAG:       %[[SHIFT:.*]] = tosa.const values(dense<0> : tensor<1xi8>) : () -> tensor<1xi8>
+// CHECK-DAG:       %[[SHAPE:.*]] = tosa.const_shape values(dense<[3, 1]> : tensor<2xindex>) : () -> !tosa.shape<2>
+// CHECK:           %[[IN:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[3,4],ui8> -> tensor<3x4xi8>
+// CHECK:           %[[IN_I32:.*]] = tosa.cast %[[IN]] input_unsigned(true) : (tensor<3x4xi8>) -> tensor<3x4xi32>
+// CHECK:           %[[ZP:.*]] = torch_c.to_builtin_tensor %[[ZPS]] : !torch.vtensor<[3],ui8> -> tensor<3xi8>
+// CHECK:           %[[ZP_I32:.*]] = tosa.cast %[[ZP]] input_unsigned(true) : (tensor<3xi8>) -> tensor<3xi32>
+// CHECK:           %[[ZP_2D:.*]] = tosa.reshape %[[ZP_I32]], %[[SHAPE]] : (tensor<3xi32>, !tosa.shape<2>) -> tensor<3x1xi32>
+// CHECK:           %[[SUB:.*]] = tosa.sub %[[IN_I32]], %[[ZP_2D]] : (tensor<3x4xi32>, tensor<3x1xi32>) -> tensor<3x4xi32>
+// CHECK:           %[[SUB_F32:.*]] = tosa.cast %[[SUB]] input_unsigned(false) : (tensor<3x4xi32>) -> tensor<3x4xf32>
+// CHECK:           %[[SCALE:.*]] = torch_c.to_builtin_tensor %[[SCALES]] : !torch.vtensor<[3],f32> -> tensor<3xf32>
+// CHECK:           %[[SCALE_2D:.*]] = tosa.reshape %[[SCALE]], %[[SHAPE]] : (tensor<3xf32>, !tosa.shape<2>) -> tensor<3x1xf32>
+// CHECK:           %[[MUL:.*]] = tosa.mul %[[SUB_F32]], %[[SCALE_2D]], %[[SHIFT]] : (tensor<3x4xf32>, tensor<3x1xf32>, tensor<1xi8>) -> tensor<3x4xf32>
+// CHECK:           %[[RES:.*]] = torch_c.from_builtin_tensor %[[MUL]] : tensor<3x4xf32> -> !torch.vtensor<[3,4],f32>
+// CHECK:           return %[[RES]]
+func.func @dequantize_per_channel_unsigned(%arg0: !torch.vtensor<[3,4],ui8>, %scales: !torch.vtensor<[3],f32>, %zps: !torch.vtensor<[3],ui8>) -> !torch.vtensor<[3,4],f32> {
+  %axis = torch.constant.int 0
+  %qmin = torch.constant.int 0
+  %qmax = torch.constant.int 255
+  %dtype = torch.constant.int 0
+  %none = torch.constant.none
+  %0 = torch.quantized_decomposed.dequantize_per_channel %arg0, %scales, %zps, %axis, %qmin, %qmax, %dtype, %none
+      : !torch.vtensor<[3,4],ui8>, !torch.vtensor<[3],f32>, !torch.vtensor<[3],ui8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
+      -> !torch.vtensor<[3,4],f32>
+  return %0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// Positive test: PT2E dequantize_per_channel with None zero points (symmetric
+// quantization) subtracts nothing, and an f64 result is computed in f64.
+
+// CHECK-LABEL:   func.func @dequantize_per_channel_symmetric(
+// CHECK-SAME:      %[[ARG0:.*]]: !torch.vtensor<[3,4],si8>, %[[SCALES:.*]]: !torch.vtensor<[4],f32>) -> !torch.vtensor<[3,4],f64> {
+// CHECK-DAG:       %[[SHAPE:.*]] = tosa.const_shape values(dense<[1, 4]> : tensor<2xindex>) : () -> !tosa.shape<2>
+// CHECK:           %[[IN:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[3,4],si8> -> tensor<3x4xi8>
+// CHECK:           %[[IN_I64:.*]] = tosa.cast %[[IN]] input_unsigned(false) : (tensor<3x4xi8>) -> tensor<3x4xi64>
+// CHECK:           %[[IN_F64:.*]] = tosa.cast %[[IN_I64]] input_unsigned(false) : (tensor<3x4xi64>) -> tensor<3x4xf64>
+// CHECK:           %[[SCALE:.*]] = torch_c.to_builtin_tensor %[[SCALES]] : !torch.vtensor<[4],f32> -> tensor<4xf32>
+// CHECK:           %[[SCALE_F64:.*]] = tosa.cast %[[SCALE]] input_unsigned(false) : (tensor<4xf32>) -> tensor<4xf64>
+// CHECK:           %[[SCALE_2D:.*]] = tosa.reshape %[[SCALE_F64]], %[[SHAPE]] : (tensor<4xf64>, !tosa.shape<2>) -> tensor<1x4xf64>
+// CHECK:           %[[MUL:.*]] = tosa.mul %[[IN_F64]], %[[SCALE_2D]], %{{.*}} : (tensor<3x4xf64>, tensor<1x4xf64>, tensor<1xi8>) -> tensor<3x4xf64>
+// CHECK:           torch_c.from_builtin_tensor %[[MUL]] : tensor<3x4xf64> -> !torch.vtensor<[3,4],f64>
+func.func @dequantize_per_channel_symmetric(%arg0: !torch.vtensor<[3,4],si8>, %scales: !torch.vtensor<[4],f32>) -> !torch.vtensor<[3,4],f64> {
+  %axis = torch.constant.int 1
+  %qmin = torch.constant.int -128
+  %qmax = torch.constant.int 127
+  %dtype = torch.constant.int 1
+  %none = torch.constant.none
+  %f64 = torch.constant.int 7
+  %0 = torch.quantized_decomposed.dequantize_per_channel %arg0, %scales, %none, %axis, %qmin, %qmax, %dtype, %f64
+      : !torch.vtensor<[3,4],si8>, !torch.vtensor<[4],f32>, !torch.none, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int
+      -> !torch.vtensor<[3,4],f64>
+  return %0 : !torch.vtensor<[3,4],f64>
+}
+
+// -----
+
+// Positive test: PT2E dequantize_per_channel with a dynamic channel dim and
+// static qparams. The mul infers the static size, which is cast back to the
+// result type.
+
+// CHECK-LABEL:   func.func @dequantize_per_channel_dynamic_channels(
+// CHECK:           %[[MUL:.*]] = tosa.mul %{{.*}}, %{{.*}}, %{{.*}} : (tensor<3x?xf32>, tensor<1x4xf32>, tensor<1xi8>) -> tensor<3x4xf32>
+// CHECK:           %[[CAST:.*]] = tensor.cast %[[MUL]] : tensor<3x4xf32> to tensor<3x?xf32>
+// CHECK:           torch_c.from_builtin_tensor %[[CAST]] : tensor<3x?xf32> -> !torch.vtensor<[3,?],f32>
+func.func @dequantize_per_channel_dynamic_channels(%arg0: !torch.vtensor<[3,?],si8>, %scales: !torch.vtensor<[4],f32>, %zps: !torch.vtensor<[4],si8>) -> !torch.vtensor<[3,?],f32> {
+  %axis = torch.constant.int 1
+  %qmin = torch.constant.int -128
+  %qmax = torch.constant.int 127
+  %dtype = torch.constant.int 1
+  %none = torch.constant.none
+  %0 = torch.quantized_decomposed.dequantize_per_channel %arg0, %scales, %zps, %axis, %qmin, %qmax, %dtype, %none
+      : !torch.vtensor<[3,?],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
+      -> !torch.vtensor<[3,?],f32>
+  return %0 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
+
+// Negative test: PT2E dequantize_per_channel with float zero points -> pattern
+// bails out, since the zero points are subtracted in the integer domain.
+
+func.func @dequantize_per_channel_float_zero_points(%arg0: !torch.vtensor<[3,4],si8>, %scales: !torch.vtensor<[4],f32>, %zps: !torch.vtensor<[4],f32>) -> !torch.vtensor<[3,4],f32> {
+  %axis = torch.constant.int 1
+  %qmin = torch.constant.int -128
+  %qmax = torch.constant.int 127
+  %dtype = torch.constant.int 1
+  %none = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.quantized_decomposed.dequantize_per_channel' that was explicitly marked illegal}}
+  %0 = torch.quantized_decomposed.dequantize_per_channel %arg0, %scales, %zps, %axis, %qmin, %qmax, %dtype, %none
+      : !torch.vtensor<[3,4],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
+      -> !torch.vtensor<[3,4],f32>
+  return %0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// Negative test: PT2E dequantize_per_channel with a non-constant axis ->
+// pattern bails out.
+
+func.func @dequantize_per_channel_dynamic_axis(%arg0: !torch.vtensor<[3,4],si8>, %scales: !torch.vtensor<[4],f32>, %zps: !torch.vtensor<[4],si8>, %axis: !torch.int) -> !torch.vtensor<[3,4],f32> {
+  %qmin = torch.constant.int -128
+  %qmax = torch.constant.int 127
+  %dtype = torch.constant.int 1
+  %none = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.quantized_decomposed.dequantize_per_channel' that was explicitly marked illegal}}
+  %0 = torch.quantized_decomposed.dequantize_per_channel %arg0, %scales, %zps, %axis, %qmin, %qmax, %dtype, %none
+      : !torch.vtensor<[3,4],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
+      -> !torch.vtensor<[3,4],f32>
+  return %0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// Negative test: PT2E dequantize_per_channel of an unranked input -> pattern
+// bails out.
+
+func.func @dequantize_per_channel_unranked_input(%arg0: !torch.vtensor<*,si8>, %scales: !torch.vtensor<[4],f32>, %zps: !torch.vtensor<[4],si8>) -> !torch.vtensor<[3,4],f32> {
+  %axis = torch.constant.int 1
+  %qmin = torch.constant.int -128
+  %qmax = torch.constant.int 127
+  %dtype = torch.constant.int 1
+  %none = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.quantized_decomposed.dequantize_per_channel' that was explicitly marked illegal}}
+  %0 = torch.quantized_decomposed.dequantize_per_channel %arg0, %scales, %zps, %axis, %qmin, %qmax, %dtype, %none
+      : !torch.vtensor<*,si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
+      -> !torch.vtensor<[3,4],f32>
+  return %0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// Negative test: PT2E dequantize_per_channel with unranked scales -> pattern
+// bails out, since the scales are reshaped to the input rank.
+
+func.func @dequantize_per_channel_unranked_scales(%arg0: !torch.vtensor<[3,4],si8>, %scales: !torch.vtensor<*,f32>, %zps: !torch.vtensor<[4],si8>) -> !torch.vtensor<[3,4],f32> {
+  %axis = torch.constant.int 1
+  %qmin = torch.constant.int -128
+  %qmax = torch.constant.int 127
+  %dtype = torch.constant.int 1
+  %none = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.quantized_decomposed.dequantize_per_channel' that was explicitly marked illegal}}
+  %0 = torch.quantized_decomposed.dequantize_per_channel %arg0, %scales, %zps, %axis, %qmin, %qmax, %dtype, %none
+      : !torch.vtensor<[3,4],si8>, !torch.vtensor<*,f32>, !torch.vtensor<[4],si8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
+      -> !torch.vtensor<[3,4],f32>
+  return %0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// Negative test: PT2E dequantize of a float8 input -> pattern bails out, since
+// the integer cast would round the input.
+
+func.func @dequantize_per_tensor_float8_input(%arg0: !torch.vtensor<[4,8],f8E4M3FN>) -> !torch.vtensor<[4,8],f32> {
+  %scale = torch.constant.float 3.000000e-02
+  %zp = torch.constant.int 0
+  %qmin = torch.constant.int -448
+  %qmax = torch.constant.int 448
+  %dtype = torch.constant.int 24
+  %none = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.quantized_decomposed.dequantize_per_tensor' that was explicitly marked illegal}}
+  %0 = torch.quantized_decomposed.dequantize_per_tensor %arg0, %scale, %zp, %qmin, %qmax, %dtype, %none
+      : !torch.vtensor<[4,8],f8E4M3FN>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none
       -> !torch.vtensor<[4,8],f32>
   return %0 : !torch.vtensor<[4,8],f32>
 }
