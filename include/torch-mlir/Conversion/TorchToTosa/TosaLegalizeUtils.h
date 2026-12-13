@@ -84,7 +84,7 @@ std::optional<Value> tosaCastTensorToType(PatternRewriter &rewriter, Value src,
                                           bool inputUnsigned = false,
                                           bool outputUnsigned = false);
 
-// Ensure TOSA argmax input is f32 by inserting a tosa.cast when needed.
+// Cast i1 argmax inputs to i8; TOSA argmax has no i1 variant.
 Value legalizeArgMaxInputType(PatternRewriter &rewriter, Operation *op,
                               Value input);
 

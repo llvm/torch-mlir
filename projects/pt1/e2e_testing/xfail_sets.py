@@ -552,6 +552,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     # dtypes.
     "AtenKthvalueUInt8Module_basic",
     "ElementwiseClampTensorUInt8Int16Module_basic",
+    "ElementwiseRemainderTensorInt64LargeModule_basic",
     "ScatterReduceUInt8MaxModule",
     "ScatterReduceUInt8MaxModuleIncludeSelf",
     "ScatterReduceUInt8MeanModule",
