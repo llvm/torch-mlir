@@ -253,6 +253,16 @@ def aten〇sign〡shape(self: List[int]) -> List[int]:
 def aten〇sgn〡shape(self: List[int]) -> List[int]:
     return upstream_shape_functions.unary(self)
 
+@check_shape_function([
+    Invocation(TensorOfShape(6)),
+    Invocation(TensorOfShape(6), bins=4),
+    Invocation(TensorOfShape(2, 3), bins=4, min=1.0, max=5.0),
+    ErrorInvocation(TensorOfShape(6), bins=0),
+])
+def aten〇histc〡shape(self: List[int], bins: int = 100, min: float = 0, max: float = 0) -> List[int]:
+    assert bins > 0, "bins must be > 0"
+    return [bins]
+
 def aten〇linalg_det〡shape(A: List[int]) -> List[int]:
     assert len(A) == 2 or len(A) == 3
     assert A[-1] == A[-2]
@@ -3506,6 +3516,15 @@ def aten〇cumprod〡dtype(self_rank_dtype: Tuple[int, int], dim: int, dtype: Op
 @check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1))
 def aten〇detach〡dtype(self_rank_dtype: Tuple[int, int]) -> int:
     self_rank, self_dtype = self_rank_dtype
+    return self_dtype
+
+@check_dtype_function(_check_tensors_with_the_same_dtype(
+    num_of_tensors=1,
+    tensor_device="cpu",
+    error_types={torch.complex64, torch.complex128, torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8, torch.bool}))
+def aten〇histc〡dtype(self_rank_dtype: Tuple[int, int], bins: int = 100, min: Union[int, float, complex] = 0, max: Union[int, float, complex] = 0) -> int:
+    _, self_dtype = self_rank_dtype
+    assert is_float_dtype(self_dtype)
     return self_dtype
 
 @check_dtype_function(_check_tensors_with_the_same_dtype(tensor_shapes=[(4,4),], error_types={*all_integer_dtypes()}))

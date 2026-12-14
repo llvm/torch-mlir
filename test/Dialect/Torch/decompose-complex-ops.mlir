@@ -2155,6 +2155,97 @@ func.func @scalar_infinite_vector_norm(%arg0: !torch.vtensor<[],f32>, %arg1: !to
 
 // -----
 
+// CHECK-LABEL: func.func @histc_explicit_bounds(
+// CHECK:         %[[ZEROS:.*]] = torch.vtensor.literal(dense<0.000000e+00> : tensor<4xf32>) : !torch.vtensor<[4],f32>
+// CHECK:         torch.aten.logical_and
+// CHECK:         torch.aten.sub.Tensor
+// CHECK:         torch.aten.mul.Tensor
+// CHECK:         torch.aten.div.Tensor
+// CHECK:         torch.aten.floor
+// CHECK:         %[[CLAMP:.*]] = torch.aten.clamp
+// CHECK:         %[[UPDATES:.*]] = torch.aten.where.self
+// CHECK:         %[[RES:.*]] = torch.aten.scatter_add %[[ZEROS]], %{{.*}}, %[[CLAMP]], %[[UPDATES]] : !torch.vtensor<[4],f32>, !torch.int, !torch.vtensor<[6],si64>, !torch.vtensor<[6],f32> -> !torch.vtensor<[4],f32>
+// CHECK:         return %[[RES]]
+func.func @histc_explicit_bounds(%arg0: !torch.vtensor<[6],f32>) -> !torch.vtensor<[4],f32> {
+  %bins = torch.constant.int 4
+  %min = torch.constant.float 1.000000e+00
+  %max = torch.constant.float 5.000000e+00
+  %0 = torch.aten.histc %arg0, %bins, %min, %max : !torch.vtensor<[6],f32>, !torch.int, !torch.float, !torch.float -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @histc_default_bounds(
+// CHECK:         torch.aten.min
+// CHECK:         torch.aten.max
+// CHECK:         torch.aten.scatter_add
+func.func @histc_default_bounds(%arg0: !torch.vtensor<[6],f32>) -> !torch.vtensor<[4],f32> {
+  %bins = torch.constant.int 4
+  %min = torch.constant.int 0
+  %max = torch.constant.int 0
+  %0 = torch.aten.histc %arg0, %bins, %min, %max : !torch.vtensor<[6],f32>, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @histc_dynamic_bounds(
+// CHECK:         %[[SAME_BOUNDS:.*]] = torch.aten.eq.Tensor
+// CHECK:         torch.aten.min
+// CHECK:         torch.aten.max
+// CHECK:         torch.aten.where.self %[[SAME_BOUNDS]]
+// CHECK:         torch.aten.where.self %[[SAME_BOUNDS]]
+// CHECK:         torch.aten.scatter_add
+func.func @histc_dynamic_bounds(%arg0: !torch.vtensor<[6],f32>, %min: !torch.float, %max: !torch.float) -> !torch.vtensor<[4],f32> {
+  %bins = torch.constant.int 4
+  %0 = torch.aten.histc %arg0, %bins, %min, %max : !torch.vtensor<[6],f32>, !torch.int, !torch.float, !torch.float -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @histc_equal_nonzero_bounds(
+// CHECK:         torch.aten.min
+// CHECK:         torch.aten.max
+// CHECK:         torch.aten.scatter_add
+func.func @histc_equal_nonzero_bounds(%arg0: !torch.vtensor<[3],f32>) -> !torch.vtensor<[4],f32> {
+  %bins = torch.constant.int 4
+  %min = torch.constant.float 2.000000e+00
+  %max = torch.constant.float 2.000000e+00
+  %0 = torch.aten.histc %arg0, %bins, %min, %max : !torch.vtensor<[3],f32>, !torch.int, !torch.float, !torch.float -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @histc_dynamic_shape(
+// CHECK:         torch.aten.ge.Tensor {{.*}} -> !torch.vtensor<[?],i1>
+// CHECK:         torch.aten.scatter_add {{.*}} -> !torch.vtensor<[4],f32>
+func.func @histc_dynamic_shape(%arg0: !torch.vtensor<[?],f32>) -> !torch.vtensor<[4],f32> {
+  %bins = torch.constant.int 4
+  %min = torch.constant.float 1.000000e+00
+  %max = torch.constant.float 5.000000e+00
+  %0 = torch.aten.histc %arg0, %bins, %min, %max : !torch.vtensor<[?],f32>, !torch.int, !torch.float, !torch.float -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @histc_empty(
+// CHECK:         %[[ZEROS:.*]] = torch.vtensor.literal(dense<0.000000e+00> : tensor<4xf32>) : !torch.vtensor<[4],f32>
+// CHECK-NOT:     torch.aten.scatter_add
+// CHECK:         return %[[ZEROS]]
+func.func @histc_empty(%arg0: !torch.vtensor<[0],f32>) -> !torch.vtensor<[4],f32> {
+  %bins = torch.constant.int 4
+  %min = torch.constant.float 0.000000e+00
+  %max = torch.constant.float 0.000000e+00
+  %0 = torch.aten.histc %arg0, %bins, %min, %max : !torch.vtensor<[0],f32>, !torch.int, !torch.float, !torch.float -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}
+
+// -----
+
 // ord = 0: linalg_vector_norm decomposes to the count of nonzeros,
 // sum(|x| != 0), via abs + ne.Scalar + sum.dim_IntList.
 // CHECK-LABEL: func.func @torch.aten.linalg_vector_norm$zero(

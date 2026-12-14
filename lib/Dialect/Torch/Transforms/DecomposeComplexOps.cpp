@@ -3622,6 +3622,202 @@ public:
 };
 } // namespace
 
+namespace {
+
+static std::optional<double> getConstScalarAsDouble(Value v) {
+  double floatVal;
+  if (matchPattern(v, m_TorchConstantFloat(&floatVal)))
+    return floatVal;
+  int64_t intVal;
+  if (matchPattern(v, m_TorchConstantInt(&intVal)))
+    return static_cast<double>(intVal);
+  return std::nullopt;
+}
+
+static int64_t getFlattenedSize(BaseTensorType type) {
+  if (!type.areAllSizesKnown())
+    return Torch::kUnknownSize;
+  int64_t size = 1;
+  for (int64_t dim : type.getSizes())
+    size *= dim;
+  return size;
+}
+
+static Value flattenTensorTo1D(PatternRewriter &rewriter, Location loc,
+                               Value tensor, int64_t flattenedSize) {
+  auto tensorType = cast<BaseTensorType>(tensor.getType());
+  if (tensorType.hasSizes() && tensorType.getSizes().size() == 1)
+    return tensor;
+  Value cstZero =
+      ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(0));
+  Value cstMinusOne =
+      ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(-1));
+  Type flatType = rewriter.getType<ValueTensorType>(
+      ArrayRef<int64_t>{flattenedSize}, tensorType.getDtype());
+  return AtenFlattenUsingIntsOp::create(rewriter, loc, flatType, tensor,
+                                        cstZero, cstMinusOne);
+}
+
+class DecomposeAtenHistcOp : public OpRewritePattern<AtenHistcOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(AtenHistcOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value self = op.getSelf();
+    Value bins = op.getBins();
+    Value min = op.getMin();
+    Value max = op.getMax();
+
+    auto selfType = dyn_cast<BaseTensorType>(self.getType());
+    if (!selfType || !selfType.hasDtype())
+      return rewriter.notifyMatchFailure(
+          op, "unimplemented: unranked/untyped tensor");
+    if (!isa<mlir::FloatType>(selfType.getDtype()))
+      return rewriter.notifyMatchFailure(
+          op, "unimplemented: non-floating point dtype");
+
+    int64_t binsInt;
+    if (matchPattern(bins, m_TorchConstantInt(&binsInt)) && binsInt <= 0)
+      return rewriter.notifyMatchFailure(op, "bins must be positive");
+
+    Value none = ConstantNoneOp::create(rewriter, loc);
+    Value cstFalse = ConstantBoolOp::create(rewriter, loc, false);
+    Value dtype = getDtypeIntValueForType(rewriter, loc, selfType.getDtype());
+    Value binsList = PrimListConstructOp::create(
+        rewriter, loc, Torch::ListType::get(rewriter.getType<Torch::IntType>()),
+        ValueRange{bins});
+
+    int64_t flattenedSize = getFlattenedSize(selfType);
+    if (flattenedSize == 0) {
+      rewriter.replaceOpWithNewOp<AtenZerosOp>(op, op.getType(), binsList,
+                                               dtype, none, none, none);
+      return success();
+    }
+
+    SmallVector<int64_t> flattenedShape = {flattenedSize};
+    Type scalarType = rewriter.getType<ValueTensorType>(
+        llvm::ArrayRef<int64_t>({}), selfType.getDtype());
+    Type scalarBoolType = rewriter.getType<ValueTensorType>(
+        llvm::ArrayRef<int64_t>({}), rewriter.getI1Type());
+    Type scalarLongType = rewriter.getType<ValueTensorType>(
+        llvm::ArrayRef<int64_t>({}),
+        rewriter.getIntegerType(64, /*isSigned=*/true));
+    Type boolType = rewriter.getType<ValueTensorType>(
+        llvm::ArrayRef<int64_t>(flattenedShape), rewriter.getI1Type());
+
+    Value cstZeroFloat =
+        ConstantFloatOp::create(rewriter, loc, rewriter.getF64FloatAttr(0.0));
+    Value zeroVal = AtenScalarTensorOp::create(
+        rewriter, loc, scalarType, cstZeroFloat, dtype, none, none, none);
+
+    // Initialize min/max bounds. PyTorch uses tensor min/max whenever min ==
+    // max.
+    std::optional<double> minCst = getConstScalarAsDouble(min);
+    std::optional<double> maxCst = getConstScalarAsDouble(max);
+    Value minVal, maxVal;
+
+    if (minCst && maxCst && *minCst == *maxCst) {
+      minVal = AtenMinOp::create(rewriter, loc, scalarType, self);
+      maxVal = AtenMaxOp::create(rewriter, loc, scalarType, self);
+    } else {
+      minVal = AtenScalarTensorOp::create(rewriter, loc, scalarType, min, dtype,
+                                          none, none, none);
+      maxVal = AtenScalarTensorOp::create(rewriter, loc, scalarType, max, dtype,
+                                          none, none, none);
+      if (!minCst || !maxCst) {
+        Value sameBounds = AtenEqTensorOp::create(rewriter, loc, scalarBoolType,
+                                                  minVal, maxVal);
+        Value selfMin = AtenMinOp::create(rewriter, loc, scalarType, self);
+        Value selfMax = AtenMaxOp::create(rewriter, loc, scalarType, self);
+        minVal = AtenWhereSelfOp::create(rewriter, loc, scalarType, sameBounds,
+                                         selfMin, minVal);
+        maxVal = AtenWhereSelfOp::create(rewriter, loc, scalarType, sameBounds,
+                                         selfMax, maxVal);
+      }
+    }
+
+    // Flatten self.
+    Value cstZero =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(0));
+    Value flatSelf = flattenTensorTo1D(rewriter, loc, self, flattenedSize);
+
+    // Mask of values in [min, max].
+    Value geMinMask =
+        AtenGeTensorOp::create(rewriter, loc, boolType, flatSelf, minVal);
+    Value leMaxMask =
+        AtenLeTensorOp::create(rewriter, loc, boolType, flatSelf, maxVal);
+    Value mask =
+        AtenLogicalAndOp::create(rewriter, loc, boolType, geMinMask, leMaxMask);
+
+    // Guard range when max == min.
+    Value cstOne =
+        ConstantFloatOp::create(rewriter, loc, rewriter.getF64FloatAttr(1.0));
+    Value range = AtenSubTensorOp::create(rewriter, loc, scalarType, maxVal,
+                                          minVal, cstOne);
+    Value isSame =
+        AtenEqTensorOp::create(rewriter, loc, scalarBoolType, range, zeroVal);
+    Value oneVal = AtenScalarTensorOp::create(rewriter, loc, scalarType, cstOne,
+                                              dtype, none, none, none);
+    Value safeRange = AtenWhereSelfOp::create(rewriter, loc, scalarType, isSame,
+                                              oneVal, range);
+
+    Value binsFloat = AtenFloatScalarOp::create(
+        rewriter, loc, rewriter.getType<Torch::FloatType>(), bins);
+    Value binsVal = AtenScalarTensorOp::create(
+        rewriter, loc, scalarType, binsFloat, dtype, none, none, none);
+
+    // Compute bin indices: floor((x - min) * bins / (max - min)).
+    Value shifted = AtenSubTensorOp::create(rewriter, loc, flatSelf.getType(),
+                                            flatSelf, minVal, cstOne);
+    Value scaled = AtenMulTensorOp::create(rewriter, loc, flatSelf.getType(),
+                                           shifted, binsVal);
+    Value indexFloat = AtenDivTensorOp::create(
+        rewriter, loc, flatSelf.getType(), scaled, safeRange);
+    indexFloat =
+        AtenFloorOp::create(rewriter, loc, indexFloat.getType(), indexFloat);
+
+    Value longDtype =
+        ConstantIntOp::create(rewriter, loc,
+                              rewriter.getI64IntegerAttr(static_cast<int64_t>(
+                                  torch_upstream::ScalarType::Long)));
+    Type indexType = rewriter.getType<ValueTensorType>(
+        llvm::ArrayRef<int64_t>(flattenedShape),
+        rewriter.getIntegerType(64, /*isSigned=*/true));
+    Value index = AtenToDtypeOp::create(rewriter, loc, indexType, indexFloat,
+                                        longDtype, cstFalse, cstFalse, none);
+
+    // If max == min, place in-range elements in the middle bin (bins // 2).
+    Value cstTwo =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(2));
+    Value midBin = AtenFloordivIntOp::create(
+        rewriter, loc, rewriter.getType<Torch::IntType>(), bins, cstTwo);
+    Value midBinVal = AtenScalarTensorOp::create(
+        rewriter, loc, scalarLongType, midBin, longDtype, none, none, none);
+    index = AtenWhereSelfOp::create(rewriter, loc, indexType, isSame, midBinVal,
+                                    index);
+
+    // Clamp indices to [0, bins - 1] and accumulate 1.0 (in-range) / 0.0 (out).
+    Value cstOneInt =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(1));
+    Value binsMinusOne = AtenSubIntOp::create(
+        rewriter, loc, rewriter.getType<Torch::IntType>(), bins, cstOneInt);
+    Value clampedIndex = AtenClampOp::create(rewriter, loc, indexType, index,
+                                             cstZero, binsMinusOne);
+
+    Value updates = AtenWhereSelfOp::create(rewriter, loc, flatSelf.getType(),
+                                            mask, oneVal, zeroVal);
+    Value zeros = AtenZerosOp::create(rewriter, loc, op.getType(), binsList,
+                                      dtype, none, none, none);
+    Value result = AtenScatterAddOp::create(rewriter, loc, op.getType(), zeros,
+                                            cstZero, clampedIndex, updates);
+
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+} // namespace
+
 // https://github.com/pytorch/pytorch/blob/9dec41b684a4284c4e052e295314c23f0f942fec/torch/_refs/__init__.py#L3229
 // Decompose aten.renorm into: linalg_vector_norm
 namespace {
@@ -14434,6 +14630,7 @@ public:
     addPatternIfTargetOpIsIllegal<DecomposeAtenTriuIndicesOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenTrilIndicesOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenDeg2radOp>(patterns);
+    addPatternIfTargetOpIsIllegal<DecomposeAtenHistcOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenLinalgNormOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAten_LinalgDetOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenLinalgSlogdetOp>(patterns);
