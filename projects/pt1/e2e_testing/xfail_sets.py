@@ -521,7 +521,8 @@ FX_IMPORTER_XFAIL_SET = {
     "ElementwiseReluModule_bfloat16",
     # PyTorch's grid_sampler_2d decomposition computes a source coordinate
     # one float step away from eager PyTorch's, on the other side of the
-    # nearest-mode rounding tie.
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
     "GridSamplerNearestNearTie_basic",
 }
 
@@ -980,7 +981,8 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "TorchPrimLoopWhileLikeHOPModule_basic",
     # PyTorch's grid_sampler_2d decomposition computes a source coordinate
     # one float step away from eager PyTorch's, on the other side of the
-    # nearest-mode rounding tie.
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
     "GridSamplerNearestNearTie_basic",
 }
 
@@ -3952,7 +3954,8 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "ThresholdUInt8Module_basic",
     # PyTorch's grid_sampler_2d decomposition computes a source coordinate
     # one float step away from eager PyTorch's, on the other side of the
-    # nearest-mode rounding tie.
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
     "GridSamplerNearestNearTie_basic",
 }
 

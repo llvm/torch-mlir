@@ -4292,6 +4292,26 @@ public:
   LogicalResult
   matchAndRewrite(AtenGridSamplerOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    int64_t interpolationMode;
+    if (matchPattern(op.getInterpolationMode(),
+                     m_TorchConstantInt(&interpolationMode)) &&
+        interpolationMode != 0 && interpolationMode != 1)
+      return rewriter.notifyMatchFailure(
+          op, "only bilinear and nearest interpolation modes are supported");
+    int64_t paddingMode;
+    if (!matchPattern(op.getPaddingMode(), m_TorchConstantInt(&paddingMode)) ||
+        paddingMode != 0)
+      return rewriter.notifyMatchFailure(
+          op, "only a constant zeros padding mode is supported");
+    auto inputTy = cast<RankedTensorType>(adaptor.getInput().getType());
+    auto gridTy = cast<RankedTensorType>(adaptor.getGrid().getType());
+    if (inputTy.getRank() != 4 || gridTy.getRank() != 4)
+      return rewriter.notifyMatchFailure(
+          op, "only 4-D input and grid are supported");
+    if (!inputTy.getElementType().isF32() || !gridTy.getElementType().isF32())
+      return rewriter.notifyMatchFailure(
+          op, "only f32 input and grid are supported");
+
     Location loc = op->getLoc();
     Type int64type = rewriter.getI64Type();
     Type floatType = rewriter.getF32Type();
