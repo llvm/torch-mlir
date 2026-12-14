@@ -2591,6 +2591,12 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             rewriter, binder.getLoc(),
             Torch::ListType::get(Torch::IntType::get(binder.op->getContext())),
             cstKernel);
+        // aten.avg_pool2d/3d take one symmetric pad per spatial dim. Collapse
+        // the ONNX [begin..., end...] pads to that form when they allow it.
+        int64_t spatialRank = rank - 2;
+        if (rank > 3 && llvm::equal(ArrayRef(padding).take_front(spatialRank),
+                                    ArrayRef(padding).drop_front(spatialRank)))
+          padding.resize(spatialRank);
         Value paddingList = createConstantIntList(binder, rewriter, padding);
         Value stridesList = createConstantIntList(binder, rewriter, strides);
         Value cstCeilMode =
