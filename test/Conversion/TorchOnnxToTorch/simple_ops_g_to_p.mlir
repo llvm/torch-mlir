@@ -393,6 +393,53 @@ func.func @test_lppool_1d(%arg0: !torch.vtensor<[1,3,32],f32>) -> !torch.vtensor
 
 // -----
 
+// The ceil_mode overhang (1) is folded into the trailing pad (1 -> 2) and
+// ceil_mode is turned off, so avg_pool1d divides every window by 3.
+// CHECK-LABEL: func.func @test_lppool_1d_ceil
+func.func @test_lppool_1d_ceil(%arg0: !torch.vtensor<[1,3,32],f32>) -> !torch.vtensor<[1,3,17],f32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 22 : si64} {
+  // CHECK: torch.prim.ListConstruct %{{.*}} : (!torch.int) -> !torch.list<int>
+  // CHECK-NEXT: %[[B:.*]] = torch.constant.int 1
+  // CHECK-NEXT: %[[E:.*]] = torch.constant.int 2
+  // CHECK-NEXT: %[[PAD:.*]] = torch.prim.ListConstruct %[[B]], %[[E]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[CEIL:.*]] = torch.constant.bool false
+  // CHECK: %[[CIP:.*]] = torch.constant.bool true
+  // CHECK: torch.aten.avg_pool1d %{{.*}}, %{{.*}}, %{{.*}}, %[[PAD]], %[[CEIL]], %[[CIP]] : {{.*}} -> !torch.vtensor<[1,3,17],f32>
+  %0 = torch.operator "onnx.LpPool"(%arg0) {torch.onnx.ceil_mode = 1 : si64, torch.onnx.kernel_shape = [3 : si64], torch.onnx.pads = [1 : si64, 1 : si64], torch.onnx.strides = [2 : si64]} : (!torch.vtensor<[1,3,32],f32>) -> !torch.vtensor<[1,3,17],f32>
+  return %0 : !torch.vtensor<[1,3,17],f32>
+}
+
+// -----
+
+// An overhang of 2 goes entirely on the trailing edge, as in onnxruntime.
+// CHECK-LABEL: func.func @test_lppool_1d_ceil_overhang2
+func.func @test_lppool_1d_ceil_overhang2(%arg0: !torch.vtensor<[1,1,8],f32>) -> !torch.vtensor<[1,1,3],f32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 22 : si64} {
+  // CHECK: torch.prim.ListConstruct %{{.*}} : (!torch.int) -> !torch.list<int>
+  // CHECK-NEXT: %[[B:.*]] = torch.constant.int 0
+  // CHECK-NEXT: %[[E:.*]] = torch.constant.int 2
+  // CHECK-NEXT: %[[PAD:.*]] = torch.prim.ListConstruct %[[B]], %[[E]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[CEIL:.*]] = torch.constant.bool false
+  // CHECK: torch.aten.avg_pool1d %{{.*}}, %{{.*}}, %{{.*}}, %[[PAD]], %[[CEIL]], %{{.*}} : {{.*}} -> !torch.vtensor<[1,1,3],f32>
+  %0 = torch.operator "onnx.LpPool"(%arg0) {torch.onnx.ceil_mode = 1 : si64, torch.onnx.kernel_shape = [4 : si64], torch.onnx.p = 1 : si64, torch.onnx.strides = [3 : si64]} : (!torch.vtensor<[1,1,8],f32>) -> !torch.vtensor<[1,1,3],f32>
+  return %0 : !torch.vtensor<[1,1,3],f32>
+}
+
+// -----
+
+// The windows fit exactly, so the padding is unchanged.
+// CHECK-LABEL: func.func @test_lppool_1d_ceil_exact
+func.func @test_lppool_1d_ceil_exact(%arg0: !torch.vtensor<[1,3,33],f32>) -> !torch.vtensor<[1,3,16],f32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 22 : si64} {
+  // CHECK: torch.prim.ListConstruct %{{.*}} : (!torch.int) -> !torch.list<int>
+  // CHECK-NEXT: %[[B:.*]] = torch.constant.int 0
+  // CHECK-NEXT: %[[E:.*]] = torch.constant.int 0
+  // CHECK-NEXT: %[[PAD:.*]] = torch.prim.ListConstruct %[[B]], %[[E]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[CEIL:.*]] = torch.constant.bool false
+  // CHECK: torch.aten.avg_pool1d %{{.*}}, %{{.*}}, %{{.*}}, %[[PAD]], %[[CEIL]], %{{.*}} : {{.*}} -> !torch.vtensor<[1,3,16],f32>
+  %0 = torch.operator "onnx.LpPool"(%arg0) {torch.onnx.ceil_mode = 1 : si64, torch.onnx.kernel_shape = [3 : si64], torch.onnx.strides = [2 : si64]} : (!torch.vtensor<[1,3,33],f32>) -> !torch.vtensor<[1,3,16],f32>
+  return %0 : !torch.vtensor<[1,3,16],f32>
+}
+
+// -----
+
 // CHECK-LABEL : func.func @test_layer_norm
 func.func @test_layer_norm(%arg0: !torch.vtensor<[3,4],f32>, %arg1: !torch.vtensor<[3,4],f32>, %arg2: !torch.vtensor<[3,4],f32>) -> (!torch.vtensor<[3,4], f32>, !torch.vtensor<[1,1],f32>, !torch.vtensor<[1,1],f32>)
                            attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {

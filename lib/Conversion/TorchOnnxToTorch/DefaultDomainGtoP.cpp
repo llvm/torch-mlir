@@ -2576,6 +2576,26 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
                          "and therefore it is not supported for LpPool.");
         }
 
+        // The 1-D path below computes the window sum as avg_pool1d * k, which
+        // needs every window divided by k. With ceil_mode, avg_pool leaves the
+        // last window's overhang out of the divisor, so fold the overhang into
+        // the trailing pad and use floor mode. Putting all of it on the
+        // trailing edge matches onnxruntime.
+        if (rank == 3 && ceilMode) {
+          ArrayRef<int64_t> inShape =
+              cast<Torch::ValueTensorType>(operand.getType()).getSizes();
+          if (!resultType.hasSizes() || inShape[2] == Torch::kUnknownSize ||
+              resultType.getSizes()[2] == Torch::kUnknownSize)
+            return rewriter.notifyMatchFailure(
+                binder.op, "1-D LpPool with ceil_mode needs static spatial "
+                           "input and result sizes");
+          int64_t extra = (resultType.getSizes()[2] - 1) * strides[0] +
+                          kernel[0] - (inShape[2] + padding[0] + padding[1]);
+          if (extra > 0)
+            padding[1] += extra;
+          ceilMode = 0;
+        }
+
         SmallVector<Value> cstKernel, cstPadding, cstStrides;
         Value cstOne = Torch::ConstantIntOp::create(
             rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
@@ -2596,8 +2616,8 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
         Value cstCeilMode =
             Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), ceilMode);
         // onnx lp pool doesn't have countIncludePad attribute but set it to
-        // true so that in 1D case numElements is correctly undoes divison. For
-        // 2D/3D case, division is avoided by divison_override.
+        // true so that in the 1D case numElements undoes the division. For the
+        // 2D/3D case, division is avoided by divisor_override.
         Value cstCountIncludePad =
             Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), true);
         Value pv = Torch::ConstantIntOp::create(
