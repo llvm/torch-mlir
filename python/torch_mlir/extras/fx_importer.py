@@ -2901,7 +2901,7 @@ def register_canonicalize(op: TorchOpOverload):
 
 @register_canonicalize(torch.ops.prims.device_put.default)
 def prims_device_put_default(node: torch_fx.Node):
-    # Reuse the existing device-copy op without changing the tensor's dtype.
+    # Match prims.device_put's Tensor.to call, which uses copy=False.
     tensor = node.args[0]
     tensor_meta = tensor.meta.get("tensor_meta") or tensor.meta["val"]
     device = node.args[1] if len(node.args) > 1 else node.kwargs["device"]
@@ -2910,7 +2910,7 @@ def prims_device_put_default(node: torch_fx.Node):
     )
     node.target = torch.ops.aten.to.device
     node.args = (tensor, device, tensor_meta.dtype)
-    node.kwargs = {"non_blocking": non_blocking, "copy": True}
+    node.kwargs = {"non_blocking": non_blocking, "copy": False}
     return node
 
 

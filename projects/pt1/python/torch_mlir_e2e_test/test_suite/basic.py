@@ -5945,6 +5945,21 @@ def AtenToDeviceModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(2, 4))
 
 
+class PrimsDevicePutModule(torch.nn.Module):
+    @export
+    @annotate_args([None, ([2, 3], torch.float32, True), ([2, 3], torch.int64, True)])
+    def forward(self, x, indices):
+        return (
+            torch.ops.prims.device_put(x, torch.device("cpu")),
+            torch.ops.prims.device_put(indices, device=torch.device("cpu")),
+        )
+
+
+@register_test_case(module_factory=lambda: PrimsDevicePutModule())
+def PrimsDevicePutModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3), tu.randint(2, 3, low=-10, high=10))
+
+
 # ==============================================================================
 
 
