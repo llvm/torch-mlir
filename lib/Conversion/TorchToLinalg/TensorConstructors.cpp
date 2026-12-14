@@ -458,17 +458,6 @@ public:
                 "memory_format is supported");
     }
 
-    // TODO: Add support for device arg other than cpu.
-    if (!isa<Torch::NoneType>(op.getDevice().getType())) {
-      std::string device;
-      if (!matchPattern(op.getDevice(), m_TorchConstantDevice(device)))
-        return rewriter.notifyMatchFailure(
-            op, "unimplemented: device must be a constant str");
-      else if (device != "cpu")
-        return rewriter.notifyMatchFailure(
-            op, "unimplemented: device is expected to be cpu");
-    }
-
     // TODO: Add support for non-strided layout.
     // torch.layout is by default strided i.e. 0.
     if (!isa<Torch::NoneType>(op.getLayout().getType())) {
@@ -515,7 +504,8 @@ public:
       resultElementType = *maybeResultElementType;
     }
 
-    // Create an uninitialized tensor of `resultSize` shape.
+    // Create an uninitialized tensor of `resultSize` shape. The backend handles
+    // tensor placement.
     Value initTensor = tensor::EmptyOp::create(
         rewriter, loc, getAsOpFoldResult(resultSizeIndex), resultElementType);
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, resultType, initTensor);
