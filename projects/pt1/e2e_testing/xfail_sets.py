@@ -3809,7 +3809,6 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "QuantizedDecomposedQuantizePerChannelGroup_basic",
     "QuantizedDecomposedPerChannelGroupGptqSingleCol_basic",
     "QuantizedDecomposedQuantizePerChannelUnsignedZeroPoint_basic",
-    "QuantizedDecomposedQuantizePerTensorUnsigned_basic",
     "QuantizedDecomposedChooseQparamsPerTokenAsymmetric_basic",
     "QuantizedDecomposedChooseQparamsPerTokenSymmetric_basic",
     "QuantizedDecomposedDequantizePerToken3D_basic",
