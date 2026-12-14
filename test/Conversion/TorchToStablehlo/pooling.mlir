@@ -199,6 +199,60 @@ func.func @torch.aten.max_pool2d_with_indices(%arg0: !torch.vtensor<[?,?,?],f32>
 
 // -----
 
+// CHECK-LABEL:   func.func @torch.aten.max_pool2d_with_indices$empty_stride(
+// CHECK:           "stablehlo.reduce_window"(
+// CHECK{LITERAL}:    <{padding = dense<0> : tensor<4x2xi64>, window_dilations = array<i64: 1, 1, 1, 1>, window_dimensions = array<i64: 1, 1, 3, 3>, window_strides = array<i64: 1, 1, 3, 3>}>
+func.func @torch.aten.max_pool2d_with_indices$empty_stride(%arg0: !torch.vtensor<[1,3,8,8],f32>) -> (!torch.vtensor<[1,3,2,2],f32>, !torch.vtensor<[1,3,2,2],si64>) {
+  %int3 = torch.constant.int 3
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int3, %int3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct : () -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %result0, %result1 = torch.aten.max_pool2d_with_indices %arg0, %0, %1, %2, %3, %false : !torch.vtensor<[1,3,8,8],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,3,2,2],f32>, !torch.vtensor<[1,3,2,2],si64>
+  return %result0, %result1 : !torch.vtensor<[1,3,2,2],f32>, !torch.vtensor<[1,3,2,2],si64>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.max_pool1d_with_indices$empty_stride(
+// CHECK:           "stablehlo.reduce_window"(
+// CHECK{LITERAL}:    <{padding = dense<0> : tensor<3x2xi64>, window_dilations = array<i64: 1, 1, 1>, window_dimensions = array<i64: 1, 1, 3>, window_strides = array<i64: 1, 1, 3>}>
+func.func @torch.aten.max_pool1d_with_indices$empty_stride(%arg0: !torch.vtensor<[1,3,8],f32>) -> (!torch.vtensor<[1,3,2],f32>, !torch.vtensor<[1,3,2],si64>) {
+  %int3 = torch.constant.int 3
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct : () -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %3 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %result0, %result1 = torch.aten.max_pool1d_with_indices %arg0, %0, %1, %2, %3, %false : !torch.vtensor<[1,3,8],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,3,2],f32>, !torch.vtensor<[1,3,2],si64>
+  return %result0, %result1 : !torch.vtensor<[1,3,2],f32>, !torch.vtensor<[1,3,2],si64>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.max_pool1d_with_indices$empty_stride_ceilon(
+// CHECK:           "stablehlo.reduce_window"(
+// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [0, 0], [0, 3]]> : tensor<3x2xi64>, window_dilations = array<i64: 1, 1, 1>, window_dimensions = array<i64: 1, 1, 3>, window_strides = array<i64: 1, 1, 3>}>
+func.func @torch.aten.max_pool1d_with_indices$empty_stride_ceilon(%arg0: !torch.vtensor<[1,3,7],f32>) -> (!torch.vtensor<[1,3,3],f32>, !torch.vtensor<[1,3,3],si64>) {
+  %int3 = torch.constant.int 3
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %true = torch.constant.bool true
+  %0 = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct : () -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %3 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %result0, %result1 = torch.aten.max_pool1d_with_indices %arg0, %0, %1, %2, %3, %true : !torch.vtensor<[1,3,7],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,3,3],f32>, !torch.vtensor<[1,3,3],si64>
+  return %result0, %result1 : !torch.vtensor<[1,3,3],f32>, !torch.vtensor<[1,3,3],si64>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @torch.aten.avg_pool2d(
 // CHECK-SAME:                                    %[[VAL_0:.*]]: !torch.vtensor<[?,?,?,?],f32>) -> !torch.vtensor<[?,?,?,?],f32> {
 // CHECK:           %[[VAL_1:.*]] = torch_c.to_builtin_tensor %[[VAL_0]] : !torch.vtensor<[?,?,?,?],f32> -> tensor<?x?x?x?xf32>
