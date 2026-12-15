@@ -137,22 +137,14 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     # OnnxAveragePool2d_countIncludePad_asymmetricPadsDilated: tosa.avg_pool2d
     # has no dilation, so the torch -> tosa pooling lowering rejects it.
     "OnnxAveragePool2d_countIncludePad_asymmetricPadsDilated",
-    # QLinear*_ui8: The torch→tosa uses tosa.cast. For ui types, the
-    # tosa.cast is incompatible with PyTorch/ONNX "round half to even",
-    # producing off-by-one results.
-    "QLinearAdd_ui8_basic",
-    "QLinearMul_ui8_basic",
-    "QLinearLeakyRelu_ui8_basic",
-    "QLinearSigmoid_ui8_basic",
-    "QLinearConcat_ui8_basic",
-    "QLinearGlobalAveragePool_ui8_basic",
+    # QLinearAveragePool_*: off by one quantized step versus the onnxruntime
+    # golden (same rounding difference as on linalg).
     "QLinearAveragePool_ui8_basic",
-    "QLinearAddQLinearSigmoidFused_ui8_basic",
-    # QLinearAveragePool_i8_basic: off by one quantized step versus the
-    # onnxruntime golden (same rounding difference as on linalg).
     "QLinearAveragePool_i8_basic",
-    # QLinearMatMul_ui8_basic: TOSA quantize to uint8 saturates at 127.
-    "QLinearMatMul_ui8_basic",
+    # OnnxMatMulIntegerToFloat_f16: the f16 scales reach dequantize_per_channel,
+    # which computes in the scale type like the PT2E reference, while ONNX
+    # Runtime computes in f32.
+    "OnnxMatMulIntegerToFloat_f16",
     # QLinearMatMul_i8_batchedParams*: batched qparams lower to
     # quantized_decomposed.dequantize_per_token, which TOSA cannot legalize.
     "QLinearMatMul_i8_batchedParamsA",
@@ -178,8 +170,6 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "DynamicQuantizeLinear_negativeRange",
     "DynamicQuantizeLinear_rank1",
     "DynamicQuantizeLinear_dynamicShape",
-    # OnnxQLinearConv_ui8_basic: TOSA quantize to uint8 saturates at 127.
-    "OnnxQLinearConv_ui8_basic",
     # TOSA cannot lower a transposed convolution or a slice with dynamic
     # spatial dims, or a transposed convolution with a dynamic weight.
     "OnnxConvTranspose2d_f32_dynamicOutputShape",

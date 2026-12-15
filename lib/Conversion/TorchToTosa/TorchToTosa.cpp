@@ -13602,7 +13602,7 @@ class ConvertCastEquivalentOp : public TorchToTosaOpConversionPattern<OpTy> {
 
 /// Returns whether the Torch tensor `value` holds unsigned integers, which its
 /// signless builtin type does not record.
-static bool hasUnsignedDtype(Value value) {
+bool hasUnsignedDtype(Value value) {
   auto type = dyn_cast<Torch::BaseTensorType>(value.getType());
   Type dtype = type ? type.getOptionalDtype() : Type();
   return dtype && (isa<Torch::QUInt8Type>(dtype) || dtype.isUnsignedInteger());
@@ -13614,6 +13614,8 @@ static bool hasUnsignedDtype(Value value) {
 /// - qtensor: the quantized integer tensor (already converted to MLIR type)
 /// - qtensorUnsigned: whether qtensor holds unsigned integers
 /// - resultTensorTy: the output float tensor type
+/// - computeFpTy: the float type the scale is applied in. The product is cast
+///   to the result type once.
 /// - zp: the zero_point operand (Torch vtensor, constant or None,
 ///   pre-conversion). A None zero point is not subtracted.
 /// - scale: the scale operand (Torch vtensor or constant, pre-conversion)
@@ -13624,7 +13626,7 @@ static FailureOr<Value>
 emitDequantizeBody(ConversionPatternRewriter &rewriter, Operation *op,
                    const TypeConverter *converter, Value qtensor,
                    bool qtensorUnsigned, RankedTensorType resultTensorTy,
-                   Value zp, Value scale, int64_t axis) {
+                   Type computeFpTy, Value zp, Value scale, int64_t axis) {
   auto loc = op->getLoc();
   int rank = resultTensorTy.getRank();
   auto elemFpTy = resultTensorTy.getElementType();
@@ -13675,10 +13677,15 @@ emitDequantizeBody(ConversionPatternRewriter &rewriter, Operation *op,
           op, "expected 1-D qparams along the quantization axis");
   }
 
-  // Define intermediate integer calculation type using the same bitwidth
-  // as the output float
-  auto elemIntTy = rewriter.getIntegerType(elemFpTy.getIntOrFloatBitWidth());
+  // The zero point is subtracted in i32, the widest integer type of the TOSA
+  // profiles, which only wraps for 32-bit values whose difference leaves its
+  // range. An f64 result, which no TOSA profile supports either, subtracts in
+  // i64.
+  Type elemIntTy =
+      elemFpTy.isF64() ? rewriter.getI64Type() : rewriter.getI32Type();
   auto intTensorTy = RankedTensorType::get(shape, elemIntTy);
+
+  auto computeTensorTy = RankedTensorType::get(shape, computeFpTy);
 
   // Cast quantized input to intermediate integer type. tosa.cast sign-extends
   // unless the input is marked unsigned.
@@ -13740,32 +13747,35 @@ emitDequantizeBody(ConversionPatternRewriter &rewriter, Operation *op,
         tosa::SubOp::create(rewriter, loc, intValue.getType(), intValue, intZp);
 
   // Multiply: (value - zero_point) * scale
-  // Both operands is cast to result type
   Value floatResult =
-      tosa::CastOp::create(rewriter, loc, resultTensorTy, subResult);
+      tosa::CastOp::create(rewriter, loc, computeTensorTy, subResult);
 
   // Handle Scale
   Value floatScale;
   if (isScaleConstant) {
     // Per-tensor case: scale is a scalar constant.
     // Create a tensor of the input rank, which broadcasts.
-    auto scaleType = RankedTensorType::get(broadcastShape, elemFpTy);
+    auto scaleType = RankedTensorType::get(broadcastShape, computeFpTy);
     auto scaleAttr = DenseElementsAttr::get(
-        scaleType, rewriter.getFloatAttr(elemFpTy, scaleConst));
+        scaleType, rewriter.getFloatAttr(computeFpTy, scaleConst));
     floatScale =
         tosa::ConstOp::create(rewriter, op->getLoc(), scaleType, scaleAttr);
   } else {
     // Per-channel case: scale is a tensor.
-    // Reshape to match rank and cast it to the result float type.
+    // Reshape to match rank and cast it to the compute type.
     scale = converter->materializeTargetConversion(rewriter, loc, scaleTensorTy,
                                                    scale);
-    floatScale = alignQuantParamRankAndCast(scale, elemFpTy,
+    floatScale = alignQuantParamRankAndCast(scale, computeFpTy,
                                             /*quantParamUnsigned=*/false);
   }
 
-  Value result = tosa::createMulOpAndCast(rewriter, op, resultTensorTy,
+  Value result = tosa::createMulOpAndCast(rewriter, op, computeTensorTy,
                                           floatResult, floatScale, /*shift=*/0)
                      .getResult();
+  result = tosa::tosaCastTensorToType(
+               rewriter, result,
+               cast<RankedTensorType>(result.getType()).clone(elemFpTy))
+               .value();
   // The mul infers static sizes from the qparams where the result type may
   // keep them dynamic.
   if (result.getType() != resultTensorTy)
@@ -13800,11 +13810,6 @@ class ConvertDequantizeOp : public TorchToTosaOpConversionPattern<AtenOpT> {
       return rewriter.notifyMatchFailure(op, "qtensor must be a ranked tensor");
     }
 
-    if (qtensorTy.getNumDynamicDims() > 1) {
-      return rewriter.notifyMatchFailure(
-          op, "Multiple dynamic dims is not supported.");
-    }
-
     // Get result types
     auto resultTensorTy = dyn_cast<RankedTensorType>(
         converter->convertType(op->getResult(0).getType()));
@@ -13825,9 +13830,11 @@ class ConvertDequantizeOp : public TorchToTosaOpConversionPattern<AtenOpT> {
                                          "could not find quantization params");
     }
 
-    auto dequantized = emitDequantizeBody(rewriter, op, converter, qtensor,
-                                          hasUnsignedDtype(value),
-                                          resultTensorTy, zp, scale, axis);
+    // PyTorch stores per-channel scales as f64, which no TOSA profile
+    // supports, so the scale is applied in the result type.
+    auto dequantized = emitDequantizeBody(
+        rewriter, op, converter, qtensor, hasUnsignedDtype(value),
+        resultTensorTy, resultTensorTy.getElementType(), zp, scale, axis);
     if (failed(dequantized))
       return failure();
 
@@ -13851,7 +13858,14 @@ static FailureOr<Value> emitQuantizeBody(ConversionPatternRewriter &rewriter,
                                          int64_t minInt, int64_t maxInt,
                                          RankedTensorType resultTy) {
   auto loc = op->getLoc();
+  // Like the PT2E reference, a float input narrower than f32 is computed in
+  // f32. The clamp bounds of 16-bit results are then exact.
   auto inputTy = cast<RankedTensorType>(input.getType());
+  auto inputFloatTy = dyn_cast<FloatType>(inputTy.getElementType());
+  if (inputFloatTy && inputFloatTy.getWidth() < 32) {
+    inputTy = inputTy.clone(rewriter.getF32Type());
+    input = tosa::CastOp::create(rewriter, loc, inputTy, input);
+  }
   auto inputElemTy = inputTy.getElementType();
 
   // Rescale the input: input * (1.0 / scale)
@@ -13933,18 +13947,18 @@ LogicalResult ConvertAtenOp<AtenQuantizePerTensorOp>::matchAndRewriteImpl(
       getTypeConverter()->convertType(op->getResult(0).getType()));
   auto resultElemTy = resultTy.getElementType();
 
-  // Derive clamp range from the result element type.
-  std::optional<int64_t> minInt, maxInt;
-  IntegerAttr minIntAttr, maxIntAttr; // no initialization needed as we want to
-                                      // clamp to the numeric limits of the type
-  if (failed(tosa::getIntegerClampAttrs(rewriter, op, resultElemTy, minInt,
-                                        maxInt, minIntAttr, maxIntAttr))) {
-    return failure();
-  }
+  // Clamp to the range of the result dtype. The converted element type is
+  // signless, so only the dtype tells that a quint8 result is unsigned.
+  if (!resultElemTy.isInteger())
+    return rewriter.notifyMatchFailure(op, "expected an integer result");
+  unsigned width = resultElemTy.getIntOrFloatBitWidth();
+  bool isUnsigned = hasUnsignedDtype(op.getResult());
+  int64_t minInt = isUnsigned ? 0 : llvm::minIntN(width);
+  int64_t maxInt = isUnsigned ? static_cast<int64_t>(llvm::maxUIntN(width))
+                              : llvm::maxIntN(width);
 
-  auto quantized =
-      emitQuantizeBody(rewriter, op, input, scaleConst, zpConst,
-                       minIntAttr.getInt(), maxIntAttr.getInt(), resultTy);
+  auto quantized = emitQuantizeBody(rewriter, op, input, scaleConst, zpConst,
+                                    minInt, maxInt, resultTy);
   if (failed(quantized))
     return failure();
 
@@ -13972,10 +13986,6 @@ public:
     if (!qtensorTy)
       return rewriter.notifyMatchFailure(op, "input must be a ranked tensor");
 
-    if (qtensorTy.getNumDynamicDims() > 1)
-      return rewriter.notifyMatchFailure(op,
-                                         "multiple dynamic dims not supported");
-
     // Get result type (converted).
     auto resultTensorTy = dyn_cast<RankedTensorType>(
         converter->convertType(op->getResult(0).getType()));
@@ -13988,7 +13998,8 @@ public:
     // matchPattern(m_TorchConstantInt/Float).
     auto dequantized = emitDequantizeBody(
         rewriter, op, converter, qtensor, hasUnsignedDtype(op.getInput()),
-        resultTensorTy, op.getZeroPoint(), op.getScale(), /*axis=*/0);
+        resultTensorTy, resultTensorTy.getElementType(), op.getZeroPoint(),
+        op.getScale(), /*axis=*/0);
     if (failed(dequantized))
       return failure();
 
@@ -14021,10 +14032,17 @@ public:
     if (!matchPattern(op.getAxis(), m_TorchConstantInt(&axis)))
       return rewriter.notifyMatchFailure(op, "axis must be a constant");
 
-    auto dequantized =
-        emitDequantizeBody(rewriter, op, getTypeConverter(), qtensor,
-                           hasUnsignedDtype(op.getInput()), resultTensorTy,
-                           op.getZeroPoints(), op.getScales(), axis);
+    // As in the PT2E reference, the scales are applied in their own type. The
+    // verifier guarantees that it is a float type.
+    auto scalesTy = dyn_cast_or_null<RankedTensorType>(
+        getTypeConverter()->convertType(op.getScales().getType()));
+    if (!scalesTy)
+      return rewriter.notifyMatchFailure(op, "expected ranked scales");
+
+    auto dequantized = emitDequantizeBody(
+        rewriter, op, getTypeConverter(), qtensor,
+        hasUnsignedDtype(op.getInput()), resultTensorTy,
+        scalesTy.getElementType(), op.getZeroPoints(), op.getScales(), axis);
     if (failed(dequantized))
       return failure();
 
