@@ -2120,6 +2120,16 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           return rewriter.notifyMatchFailure(
               binder.op, "Expected weight type having sizes");
         ArrayRef<int64_t> weightShape = weightTy.getSizes();
+        // The dequantize below needs an integer dtype it supports. The dtypes
+        // are checked before any IR is created.
+        auto hasSupportedIntDtype = [](Value v) {
+          auto type = cast<Torch::ValueTensorType>(v.getType());
+          return type.hasDtype() && isa<IntegerType>(type.getDtype()) &&
+                 isSupportedQuantizeDequantizeLinearDtype(type.getDtype());
+        };
+        if (!hasSupportedIntDtype(input) || !hasSupportedIntDtype(weight))
+          return rewriter.notifyMatchFailure(
+              binder.op, "unsupported input or weight dtype");
         SmallVector<int64_t> kernelShape;
         if (binder.s64IntegerArrayAttr(kernelShape, "kernel_shape", {}))
           return failure();
@@ -2165,6 +2175,17 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             return rewriter.notifyMatchFailure(
                 binder.op,
                 "padding list size does not match the number of axes");
+          if (padding.size() == 2 * (rank - 2)) {
+            for (unsigned i = 0; i < rank - 2; i++)
+              if (padding[i] != padding[i + rank - 2])
+                // TODO: Add support for different padding values for the
+                // beginning and ending along each spatial axis
+                return rewriter.notifyMatchFailure(
+                    binder.op,
+                    "unsupported conversion: padding values for the beginning "
+                    "and ending along each spatial axis must be equal");
+            padding.resize(rank - 2);
+          }
         }
         if (binder.s64IntegerArrayAttr(dilations, "dilations",
                                        defaultDilations))
@@ -2181,15 +2202,8 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
 
         auto loc = binder.getLoc();
 
-        // An absent or None zero point stays null and dequantizes with zero
-        // point 0. A present zero point that is not a tensor with sizes fails
-        // the match instead of counting as 0.
-        auto isOmitted = [&](int64_t index) {
-          return index >= binder.getNumOperands() ||
-                 isa<Torch::NoneType>(binder.op->getOperand(index).getType());
-        };
-        if ((!isOmitted(2) && binder.tensorOperandAtIndex(inputZp, 2)) ||
-            (!isOmitted(3) && binder.tensorOperandAtIndex(weightZp, 3)))
+        if (binder.tensorOrNoneOperandAtIndex(inputZp, 2) ||
+            binder.tensorOrNoneOperandAtIndex(weightZp, 3))
           return rewriter.notifyMatchFailure(
               binder.op, "expected tensor or None zero points");
 
@@ -2220,31 +2234,7 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
           }
         }
 
-        SmallVector<Value> cstPadding;
-        if (padding.size() != 2 * (rank - 2)) {
-          for (int64_t i : padding) {
-            cstPadding.push_back(
-                Torch::ConstantIntOp::create(rewriter, binder.getLoc(), i));
-          }
-        } else {
-          for (unsigned i = 0; i < padding.size() / 2; i++) {
-            if (padding[i] != padding[i + (padding.size() / 2)])
-              // TODO: Add support for different padding values for the
-              // beginning and ending along each spatial axis
-              return rewriter.notifyMatchFailure(
-                  binder.op,
-                  "unsupported conversion: padding values for the beginning "
-                  "and ending along each spatial axis must be equal");
-            cstPadding.push_back(Torch::ConstantIntOp::create(
-                rewriter, binder.getLoc(), padding[i]));
-          }
-        }
-
-        Value paddingList = Torch::PrimListConstructOp::create(
-            rewriter, loc,
-            rewriter.getType<Torch::ListType>(
-                rewriter.getType<Torch::IntType>()),
-            cstPadding);
+        Value paddingList = createConstantIntList(binder, rewriter, padding);
         Value dilationsList =
             createConstantIntList(binder, rewriter, dilations);
         Value stridesList = createConstantIntList(binder, rewriter, strides);
@@ -2259,21 +2249,12 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
         // representable (f32 is only exact up to 2^24).
         FloatType computeTy = rewriter.getF64Type();
 
-        // Dequantize input (always per-tensor).
-        Value dequantizedInput;
-        if (failed(createUnitScaleDequantizeTensor(
-                rewriter, loc, input, inputZp, /*axis=*/std::nullopt,
-                dequantizedInput, computeTy)))
-          return rewriter.notifyMatchFailure(
-              binder.op, "failed to dequantize input tensor");
-
-        // Dequantize weight (per-tensor or per-channel).
-        Value dequantizedWeight;
-        if (failed(createUnitScaleDequantizeTensor(
-                rewriter, loc, weight, weightZp, weightAxis, dequantizedWeight,
-                computeTy)))
-          return rewriter.notifyMatchFailure(
-              binder.op, "failed to dequantize weight tensor");
+        // Dequantize the input per tensor and the weight per tensor or per
+        // channel.
+        Value dequantizedInput = createUnitScaleDequantizeTensor(
+            rewriter, loc, input, inputZp, /*axis=*/std::nullopt, computeTy);
+        Value dequantizedWeight = createUnitScaleDequantizeTensor(
+            rewriter, loc, weight, weightZp, weightAxis, computeTy);
 
         auto floatResultTy = rewriter.getType<Torch::ValueTensorType>(
             resultType.getSizes(), computeTy);

@@ -92,6 +92,16 @@ struct OpBinder {
     return success();
   }
 
+  /// Binds an optional ONNX input. An absent or None operand leaves `valueIdx`
+  /// null. A present operand must be a valid tensor.
+  ParseResult tensorOrNoneOperandAtIndex(Value &valueIdx, int64_t idx) {
+    valueIdx = Value();
+    if (idx >= op->getNumOperands() ||
+        isa<Torch::NoneType>(op->getOperand(idx).getType()))
+      return success();
+    return tensorOperandAtIndex(valueIdx, idx);
+  }
+
   ParseResult tensorOperandsList(llvm::SmallVectorImpl<Value> &values) {
     for (uint32_t i = 0; i < op->getNumOperands(); i++) {
       values.push_back(op->getOperand(i));

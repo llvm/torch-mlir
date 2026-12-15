@@ -317,10 +317,12 @@ class OnnxMatMulInteger_ui8i8_broadcastBatch(OnnxTestCase):
 @register_onnx_test
 class OnnxMatMulInteger_zeroPoints(OnnxTestCase):
     # Dynamic quantization layout: a uint8 activation with a per-tensor zero
-    # point and int8 weights with a zero point per column.
+    # point and int8 weights with a zero point per column. The number of rows
+    # is dynamic. The harness materializes it as 2 and infers a static result
+    # shape.
     @annotate_inputs(
         [
-            ("a", torch.uint8, [4, 8], (0, 256)),
+            ("a", torch.uint8, [-1, 8], (0, 256)),
             ("b", torch.int8, [8, 5], (-128, 128)),
         ]
     )
@@ -365,6 +367,24 @@ class OnnxMatMulInteger_runtimeZeroPoints(OnnxTestCase):
             ("a", torch.uint8, [4, 8], (0, 256)),
             ("b", torch.int8, [8, 5], (-128, 128)),
             ("a_zero_point", torch.uint8, [], (128, 256)),
+            ("b_zero_point", torch.int8, [], (-16, 16)),
+        ]
+    )
+    def graph(self):
+        node = onnx.helper.make_node(
+            "MatMulInteger", ["a", "b", "a_zero_point", "b_zero_point"], ["y"]
+        )
+        return [node], ["y"]
+
+
+@register_onnx_test
+class OnnxMatMulInteger_i8_runtimeZeroPoints(OnnxTestCase):
+    # As OnnxMatMulInteger_runtimeZeroPoints with int8 operands and zero points.
+    @annotate_inputs(
+        [
+            ("a", torch.int8, [4, 8], (-128, 128)),
+            ("b", torch.int8, [8, 5], (-128, 128)),
+            ("a_zero_point", torch.int8, [], (-16, 16)),
             ("b_zero_point", torch.int8, [], (-16, 16)),
         ]
     )
