@@ -13663,13 +13663,19 @@ emitDequantizeBody(ConversionPatternRewriter &rewriter, Operation *op,
     axis = toPositiveDim(axis, rank);
     if (!isValidDim(axis, rank))
       return rewriter.notifyMatchFailure(op, "quantization axis out of range");
-    // Tensor qparams hold one value, or one value per index of `axis`.
+    // Tensor qparams hold one value, or one value per index of `axis`. If the
+    // size of `axis` is dynamic, the first known length stands for it, so the
+    // zero points and the scales still agree.
+    int64_t channels = shape[axis];
     auto isAlongAxis = [&](RankedTensorType type) {
       if (type.getRank() != 1)
         return false;
       int64_t length = type.getDimSize(0);
-      return length == 1 || ShapedType::isDynamic(length) ||
-             ShapedType::isDynamic(shape[axis]) || length == shape[axis];
+      if (length == 1 || ShapedType::isDynamic(length))
+        return true;
+      if (ShapedType::isDynamic(channels))
+        channels = length;
+      return length == channels;
     };
     if ((zpTensorTy && !isAlongAxis(zpTensorTy)) ||
         (scaleTensorTy && !isAlongAxis(scaleTensorTy)))

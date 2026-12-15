@@ -245,6 +245,17 @@ func.func @dequantize.self_per_channel_length_mismatch(%arg0: !torch.vtensor<[3,
 }
 
 // -----
+// On a dynamic axis, the scales and the zero points must still have the same
+// length.
+func.func @dequantize.self_per_channel_dynamic_axis_length_mismatch(%arg0: !torch.vtensor<[3,?],si8>, %arg1: !torch.vtensor<[4],f32>, %arg2: !torch.vtensor<[3],si8>) -> !torch.vtensor<[3,?],f32> {
+    %int1 = torch.constant.int 1
+    %0 = torch.aten._make_per_channel_quantized_tensor %arg0, %arg1, %arg2, %int1 : !torch.vtensor<[3,?],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[3],si8>, !torch.int -> !torch.vtensor<[3,?],!torch.qint8>
+    // expected-error @+1 {{failed to legalize operation 'torch.aten.dequantize.self' that was explicitly marked illegal}}
+    %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[3,?],!torch.qint8> -> !torch.vtensor<[3,?],f32>
+    return %1 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
 // A per-channel axis outside the input rank fails to legalize.
 func.func @dequantize.self_per_channel_axis_out_of_range(%arg0: !torch.vtensor<[3,4],si8>, %arg1: !torch.vtensor<[4],f32>, %arg2: !torch.vtensor<[4],si8>) -> !torch.vtensor<[3,4],f32> {
     %int2 = torch.constant.int 2
