@@ -1170,6 +1170,21 @@ public:
       // otherwise fall through to standard emission
     }
 
+    // tosa.negate clamps integer results to the type range, so -INT_MIN would
+    // give INT_MAX. PyTorch wraps (-INT_MIN == INT_MIN), as tosa.sub does.
+    if constexpr (std::is_same_v<AtenOpT, AtenNegOp>) {
+      if (isa<IntegerType>(outType.getElementType())) {
+        auto zeroTy = RankedTensorType::get(
+            SmallVector<int64_t>(cast<RankedTensorType>(outType).getRank(), 1),
+            outType.getElementType());
+        Value zero = tosa::ConstOp::create(
+            rewriter, op->getLoc(), zeroTy,
+            cast<ElementsAttr>(rewriter.getZeroAttr(zeroTy)));
+        rewriter.replaceOpWithNewOp<tosa::SubOp>(op, outType, zero, self);
+        return success();
+      }
+    }
+
     rewriter.replaceOpWithNewOp<TosaOpT>(op, outType, self);
 
     return success();
@@ -8760,10 +8775,9 @@ LogicalResult ConvertAtenOp<AtenToDtypeOp>::matchAndRewriteImpl(
       resultTy.getElementType().getIntOrFloatBitWidth() >= 32)
     return rewriter.notifyMatchFailure(
         op, "unimplemented: float to unsigned integer of 32 or more bits");
-  Value result =
-      tosa::tosaCastTensorToType(rewriter, adaptor.getSelf(), resultTy,
-                                 selfUnsigned, resultUnsigned)
-          .value();
+  Value result = tosa::tosaCastTensorToType(rewriter, adaptor.getSelf(),
+                                            resultTy, selfUnsigned)
+                     .value();
 
   rewriter.replaceOp(op, result);
   return success();
@@ -8795,7 +8809,8 @@ public:
           op, "Only floating-point or integer datatype legalization supported");
 
     Value otherTensor;
-    if constexpr (std::is_same<AtenOpT, AtenRemainderScalarOp>()) {
+    if constexpr (std::is_same_v<AtenOpT, AtenRemainderScalarOp> ||
+                  std::is_same_v<AtenOpT, AtenFmodScalarOp>) {
       Value other = op.getOther();
       if (failed(torchScalarToTosaTensor(rewriter, op, other, otherTensor,
                                          outElemTy, {})))
@@ -8843,15 +8858,9 @@ public:
       if (isa<mlir::FloatType>(outElemTy)) {
         divTensor = truncFloatDiv(rewriter, op, outType, self, otherTensor);
       } else {
-        // TOSA IntDiv requires inputs to be i32
-        auto i32Type = RankedTensorType::get(outType.getShape(),
-                                             rewriter.getIntegerType(32));
-        self = tosa::tosaCastTensorToType(rewriter, self, i32Type).value();
-        otherTensor =
-            tosa::tosaCastTensorToType(rewriter, otherTensor, i32Type).value();
-
-        auto intDivTensor = tosa::IntDivOp::create(rewriter, op->getLoc(),
-                                                   i32Type, self, otherTensor);
+        auto computeType = getIntDivComputeType(outType, rewriter);
+        auto intDivTensor = tosa::createBinaryOpAndCast<tosa::IntDivOp>(
+            rewriter, op, computeType, self, otherTensor);
 
         divTensor =
             tosa::tosaCastTensorToType(rewriter, intDivTensor, outType).value();
@@ -13889,8 +13898,15 @@ static FailureOr<Value> emitQuantizeBody(ConversionPatternRewriter &rewriter,
       tosa::NanPropagationModeAttr::get(rewriter.getContext(),
                                         tosa::NanPropagationMode::PROPAGATE));
 
-  // Cast to the destination integer type
-  return tosa::CastOp::create(rewriter, loc, resultTy, clamped).getResult();
+  // Cast to the destination integer type. tosa.cast from float saturates to
+  // the signed range, which would clip an unsigned range such as [0, 255] at
+  // 127, so convert through i32 first; the narrowing cast keeps the low bits.
+  Value castSrc = clamped;
+  unsigned width = resultTy.getElementType().getIntOrFloatBitWidth();
+  if (width < 32 && maxInt > APInt::getSignedMaxValue(width).getSExtValue())
+    castSrc = tosa::CastOp::create(
+        rewriter, loc, resultTy.clone(rewriter.getI32Type()), clamped);
+  return tosa::CastOp::create(rewriter, loc, resultTy, castSrc).getResult();
 }
 
 // Legalization for aten.quantize_per_tensor

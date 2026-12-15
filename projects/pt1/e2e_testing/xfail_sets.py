@@ -74,10 +74,6 @@ LINALG_CRASHING_SET = {
     "Conv_Transpose2dModule_basic",
     "ConvolutionModule2DTransposeStridedStatic_basic",
     "ConvolutionModule2DTransposeStrided_basic",
-    "GridSamplerBasic1_basic",
-    "GridSamplerBasic2_basic",
-    "GridSamplerBasic3_basic",
-    "GridSamplerBasic4_basic",
     # Crashes due to copy to a smaller destination buffer than the source buffer.
     "SliceCopyStartGreaterThanDimSize_Module_basic",
     # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
@@ -523,6 +519,11 @@ FX_IMPORTER_XFAIL_SET = {
     "ElementwiseClampMinModule_bfloat16",
     "ElementwiseClampModule_bfloat16",
     "ElementwiseReluModule_bfloat16",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
@@ -655,6 +656,16 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "AtenComplexViewModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFftRfft2DLastDim_basic",
     "AtenFftRfft2DMiddleDim_basic",
     "AtenFloatScalarModule_basic",
@@ -972,6 +983,11 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "ElementwiseReluModule_bfloat16",
     # Runtime error: failed to legalize operation 'torch.constant.int'
     "TorchPrimLoopWhileLikeHOPModule_basic",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 FX_IMPORTER_STABLEHLO_CRASHING_SET = {
@@ -2952,6 +2968,16 @@ ONNX_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFftRfft2DLastDim_basic",
     "AtenFftRfft2DMiddleDim_basic",
     "AtenStftCenter1D_basic",
@@ -3479,10 +3505,6 @@ ONNX_CRASHING_SET -= {
     "Conv_Transpose1dModule_basic",
     "Conv_Transpose1dStaticModule_basic",
     "Conv_Transpose2dModule_basic",
-    "GridSamplerBasic1_basic",
-    "GridSamplerBasic2_basic",
-    "GridSamplerBasic3_basic",
-    "GridSamplerBasic4_basic",
 }
 
 FX_IMPORTER_TOSA_XFAIL_SET = {
@@ -3579,6 +3601,16 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFloatScalarModule_basic",
     # TODO: The values are extremely close to the golden values, but the test fails because of strict rtol/atol.
     "AtenInstanceNormModuleFp16_basic",
@@ -3766,7 +3798,6 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "QuantizedDecomposedQuantizePerChannelGroup_basic",
     "QuantizedDecomposedPerChannelGroupGptqSingleCol_basic",
     "QuantizedDecomposedQuantizePerChannelUnsignedZeroPoint_basic",
-    "QuantizedDecomposedQuantizePerTensorUnsigned_basic",
     "QuantizedDecomposedChooseQparamsPerTokenAsymmetric_basic",
     "QuantizedDecomposedChooseQparamsPerTokenSymmetric_basic",
     "QuantizedDecomposedDequantizePerToken3D_basic",
@@ -3935,6 +3966,11 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "SortTensorUInt8_basic",
     "ThresholdBackwardUInt8Module_basic",
     "ThresholdUInt8Module_basic",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 ONNX_TOSA_CRASHING_SET = {
@@ -4209,6 +4245,16 @@ ONNX_TOSA_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFloatScalarModule_basic",
     "AtenIntBoolOpConstFalseModule_basic",
     "AtenIntBoolOpConstTrueModule_basic",

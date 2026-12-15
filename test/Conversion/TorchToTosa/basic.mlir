@@ -110,6 +110,20 @@ func.func @torch.aten.neg$basic(%arg0: !torch.vtensor<[?,?],f32>) -> !torch.vten
 
 // -----
 
+// Integer neg lowers to 0 - x, which wraps like PyTorch (-(-128) == -128);
+// tosa.negate would clamp the result to 127.
+// CHECK-LABEL:   func.func @torch.aten.neg$int(
+// CHECK-NOT:       tosa.negate
+// CHECK:           %[[ZERO:.*]] = tosa.const values(dense<0> : tensor<1x1xi8>) : () -> tensor<1x1xi8>
+// CHECK:           %[[SUB:.*]] = tosa.sub %[[ZERO]], %{{.*}} : (tensor<1x1xi8>, tensor<?x?xi8>) -> tensor<?x?xi8>
+// CHECK-NOT:       tosa.negate
+func.func @torch.aten.neg$int(%arg0: !torch.vtensor<[?,?],si8>) -> !torch.vtensor<[?,?],si8> {
+  %0 = torch.aten.neg %arg0 : !torch.vtensor<[?,?],si8> -> !torch.vtensor<[?,?],si8>
+  return %0 : !torch.vtensor<[?,?],si8>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @torch.aten.floor$basic(
 // CHECK-SAME:                                %[[ARG:.*]]: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
 // CHECK:           %[[ARG_BUILTIN:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,?],f32> -> tensor<?x?xf32>
@@ -3026,6 +3040,23 @@ func.func @torch.aten.remainder.Tensor(%arg0: !torch.vtensor<[2, 4],f32>, %arg1:
 func.func @torch.aten.fmod.Tensor(%arg0: !torch.vtensor<[2, 4],f32>, %arg1: !torch.vtensor<[2, 4],f32>) -> !torch.vtensor<[2, 4],f32> {
   %0 = torch.aten.fmod.Tensor %arg0, %arg1 : !torch.vtensor<[2, 4],f32>, !torch.vtensor<[2, 4],f32> -> !torch.vtensor<[2, 4],f32>
   return %0 : !torch.vtensor<[2, 4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.fmod.Scalar.i64(
+// CHECK:           %[[INPUT:.*]] = torch_c.to_builtin_tensor {{.*}} -> tensor<3xi64>
+// CHECK:           %[[SCALAR:.*]] = tosa.const values(dense<56> : tensor<i64>) : () -> tensor<i64>
+// CHECK:           %[[DIVISOR:.*]] = tosa.reshape %[[SCALAR]], {{.*}} -> tensor<1xi64>
+// CHECK:           %[[QUOTIENT:.*]] = tosa.intdiv %[[INPUT]], %[[DIVISOR]] : (tensor<3xi64>, tensor<1xi64>) -> tensor<3xi64>
+// CHECK:           %[[PRODUCT:.*]] = tosa.mul %[[DIVISOR]], %[[QUOTIENT]], {{.*}} -> tensor<3xi64>
+// CHECK:           %[[DIFFERENCE:.*]] = tosa.sub %[[INPUT]], %[[PRODUCT]] : (tensor<3xi64>, tensor<3xi64>) -> tensor<3xi64>
+// CHECK:           %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[DIFFERENCE]] : tensor<3xi64> -> !torch.vtensor<[3],si64>
+// CHECK:           return %[[RESULT]] : !torch.vtensor<[3],si64>
+func.func @torch.aten.fmod.Scalar.i64(%arg0: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3],si64> {
+  %divisor = torch.constant.int 56
+  %0 = torch.aten.fmod.Scalar %arg0, %divisor : !torch.vtensor<[3],si64>, !torch.int -> !torch.vtensor<[3],si64>
+  return %0 : !torch.vtensor<[3],si64>
 }
 
 // -----
@@ -8565,6 +8596,23 @@ func.func @torch.aten.to.dtype$float_to_uint8(%arg0: !torch.vtensor<[4],f32>) ->
   %none = torch.constant.none
   %0 = torch.aten.to.dtype %arg0, %int0, %false, %false, %none : !torch.vtensor<[4],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],ui8>
   return %0 : !torch.vtensor<[4],ui8>
+}
+
+// -----
+
+// A float to int8 cast also goes through i32, so out-of-range values keep the
+// low bits like PyTorch (200.0 -> -56) instead of saturating to 127.
+// CHECK-LABEL:   func.func @torch.aten.to.dtype$float_to_int8(
+// CHECK:           %[[WIDE:.*]] = tosa.cast %{{.*}} input_unsigned(false) : (tensor<4xf32>) -> tensor<4xi32>
+// CHECK:           %[[OUT:.*]] = tosa.cast %[[WIDE]] input_unsigned(false) : (tensor<4xi32>) -> tensor<4xi8>
+// CHECK:           %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[OUT]] : tensor<4xi8> -> !torch.vtensor<[4],si8>
+// CHECK:           return %[[RESULT]]
+func.func @torch.aten.to.dtype$float_to_int8(%arg0: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],si8> {
+  %int1 = torch.constant.int 1
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %0 = torch.aten.to.dtype %arg0, %int1, %false, %false, %none : !torch.vtensor<[4],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],si8>
+  return %0 : !torch.vtensor<[4],si8>
 }
 
 // -----

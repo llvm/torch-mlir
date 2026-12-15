@@ -117,6 +117,10 @@ LogicalResult ConvertAtenOp<AtenMaxPool1dWithIndicesOp>::matchAndRewrite(
                                        "non-const bool ceil_mode unsupported!");
   }
 
+  if (stride.empty()) {
+    stride = kernelSize;
+  }
+
   SmallVector<int64_t> stablehloStride(inputRank, 1);
   SmallVector<int64_t> stablehloDilation(inputRank, 1);
   SmallVector<int64_t> stablehloKernelSize(inputRank, 1);
@@ -291,6 +295,10 @@ LogicalResult ConvertAtenOp<AtenMaxPool2dWithIndicesOp>::matchAndRewrite(
   if (!(matchPattern(op.getCeilMode(), m_TorchConstantBool(&ceilMode)))) {
     return rewriter.notifyMatchFailure(op,
                                        "non-const bool ceil_mode unsupported!");
+  }
+
+  if (stride.empty()) {
+    stride = kernelSize;
   }
 
   // prepend 1 to kernelSize, stride, dilation until they are of same rank as

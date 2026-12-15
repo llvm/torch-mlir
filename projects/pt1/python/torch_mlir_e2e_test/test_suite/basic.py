@@ -5669,6 +5669,52 @@ def Aten_EmbeddingBagExample_basic(module, tu: TestUtils):
     module.forward(weight, indices, offsets)
 
 
+class Aten_EmbeddingBagPaddingIdxModule(torch.nn.Module):
+    def __init__(self, padding_idx):
+        super().__init__()
+        self.padding_idx = padding_idx
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.int64, True),
+        ]
+    )
+    def forward(self, weight, indices, offsets):
+        return torch.ops.aten._embedding_bag(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq=False,
+            mode=0,
+            sparse=False,
+            per_sample_weights=None,
+            include_last_offset=False,
+            padding_idx=self.padding_idx,
+        )
+
+
+@register_test_case(module_factory=lambda: Aten_EmbeddingBagPaddingIdxModule(8))
+def Aten_EmbeddingBagPaddingIdxModule_basic(module, tu: TestUtils):
+    weight = tu.rand(10, 4)
+    indices = torch.LongTensor([8, 1, 8, 0, 7, 8, 3])
+    offsets = torch.LongTensor([0, 2, 5])
+    module.forward(weight, indices, offsets)
+
+
+@register_test_case(module_factory=lambda: Aten_EmbeddingBagPaddingIdxModule(-2))
+def Aten_EmbeddingBagNegativePaddingIdxModule_basic(module, tu: TestUtils):
+    # _embedding_bag treats any negative padding_idx as no padding, so the
+    # rows of index 8 are summed.
+    weight = tu.rand(10, 4)
+    indices = torch.LongTensor([8, 1, 8, 0, 7, 8, 3])
+    offsets = torch.LongTensor([0, 2, 5])
+    module.forward(weight, indices, offsets)
+
+
 class AtenEmbeddingBagLastBagBoundaryModule(torch.nn.Module):
     """Verifies correct numeric results for embedding_bag when the last bag's
     upper bound is derived from the total number of indices rather than
@@ -5709,6 +5755,279 @@ def AtenEmbeddingBagLastBagBoundaryModule_basic(module, tu: TestUtils):
     weight = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
     indices = torch.LongTensor([0, 1, 2, 3])
     offsets = torch.LongTensor([0, 2])
+    module.forward(weight, indices, offsets)
+
+
+class AtenEmbeddingBagPerSampleWeightsModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.float32, True),
+        ]
+    )
+    def forward(self, weight, indices, offsets, per_sample_weights):
+        return torch.ops.aten.embedding_bag(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq=False,
+            mode=0,
+            sparse=False,
+            per_sample_weights=per_sample_weights,
+            include_last_offset=False,
+            padding_idx=None,
+        )
+
+
+@register_test_case(module_factory=lambda: AtenEmbeddingBagPerSampleWeightsModule())
+def AtenEmbeddingBagPerSampleWeightsModule_basic(module, tu: TestUtils):
+    weight = tu.rand(10, 4)
+    indices = torch.LongTensor([1, 1, 1, 0, 7, 9, 3])
+    offsets = torch.LongTensor([0, 2, 5])
+    per_sample_weights = tu.rand(7, low=-2.0, high=2.0)
+    module.forward(weight, indices, offsets, per_sample_weights)
+
+
+class AtenEmbeddingBagPerSampleWeightsF16Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float16, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.float16, True),
+        ]
+    )
+    def forward(self, weight, indices, offsets, per_sample_weights):
+        return torch.ops.aten.embedding_bag(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq=False,
+            mode=0,
+            sparse=False,
+            per_sample_weights=per_sample_weights,
+            include_last_offset=False,
+            padding_idx=None,
+        )
+
+
+@register_test_case(module_factory=lambda: AtenEmbeddingBagPerSampleWeightsF16Module())
+def AtenEmbeddingBagPerSampleWeightsF16Module_basic(module, tu: TestUtils):
+    # Each weighted row and the partial sums of bag 0 exceed the f16 range,
+    # while the bag sums fit in it.
+    weight = torch.tensor([[60000.0, 1.0], [-60000.0, 2.0]], dtype=torch.float16)
+    indices = torch.LongTensor([0, 1, 0, 0, 1])
+    offsets = torch.LongTensor([0, 2])
+    per_sample_weights = torch.tensor([2.0, 2.0, 1.0, 1.0, 1.0], dtype=torch.float16)
+    module.forward(weight, indices, offsets, per_sample_weights)
+
+
+class AtenEmbeddingBagPaddingIdxModule(torch.nn.Module):
+    def __init__(self, padding_idx):
+        super().__init__()
+        self.padding_idx = padding_idx
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.int64, True),
+        ]
+    )
+    def forward(self, weight, indices, offsets):
+        return torch.ops.aten.embedding_bag(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq=False,
+            mode=0,
+            sparse=False,
+            per_sample_weights=None,
+            include_last_offset=False,
+            padding_idx=self.padding_idx,
+        )
+
+
+@register_test_case(module_factory=lambda: AtenEmbeddingBagPaddingIdxModule(1))
+def AtenEmbeddingBagPaddingIdxModule_basic(module, tu: TestUtils):
+    weight = tu.rand(10, 4)
+    indices = torch.LongTensor([1, 1, 1, 0, 7, 9, 3])
+    offsets = torch.LongTensor([0, 2, 5])
+    module.forward(weight, indices, offsets)
+
+
+@register_test_case(module_factory=lambda: AtenEmbeddingBagPaddingIdxModule(-1))
+def AtenEmbeddingBagNegativePaddingIdxModule_basic(module, tu: TestUtils):
+    # padding_idx -1 refers to the last row, 9. Bag 1 is empty.
+    weight = tu.rand(10, 4)
+    indices = torch.LongTensor([9, 1, 9, 0, 7, 9, 3])
+    offsets = torch.LongTensor([0, 2, 2])
+    module.forward(weight, indices, offsets)
+
+
+class AtenEmbeddingBagPerSampleWeightsPaddingIdxModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.float32, True),
+        ]
+    )
+    def forward(self, weight, indices, offsets, per_sample_weights):
+        return torch.ops.aten.embedding_bag(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq=False,
+            mode=0,
+            sparse=False,
+            per_sample_weights=per_sample_weights,
+            include_last_offset=False,
+            padding_idx=1,
+        )
+
+
+@register_test_case(
+    module_factory=lambda: AtenEmbeddingBagPerSampleWeightsPaddingIdxModule()
+)
+def AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic(module, tu: TestUtils):
+    # Bag 0 holds only padding entries; bag 1 mixes padding and real entries.
+    weight = tu.rand(10, 4)
+    indices = torch.LongTensor([1, 1, 1, 0, 7, 9, 3])
+    offsets = torch.LongTensor([0, 2, 5])
+    per_sample_weights = tu.rand(7, low=-2.0, high=2.0)
+    module.forward(weight, indices, offsets, per_sample_weights)
+
+
+class AtenEmbeddingBagPerSampleWeightsF64Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float64, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.int64, True),
+            ([-1], torch.float64, True),
+        ]
+    )
+    def forward(self, weight, indices, offsets, per_sample_weights):
+        return torch.ops.aten.embedding_bag(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq=False,
+            mode=0,
+            sparse=False,
+            per_sample_weights=per_sample_weights,
+            include_last_offset=False,
+            padding_idx=None,
+        )
+
+
+@register_test_case(module_factory=lambda: AtenEmbeddingBagPerSampleWeightsF64Module())
+def AtenEmbeddingBagPerSampleWeightsF64Module_basic(module, tu: TestUtils):
+    # PyTorch returns offset2bag with one entry per index for f64 weights,
+    # even without padding_idx.
+    weight = tu.rand(10, 4).to(torch.float64)
+    indices = torch.LongTensor([1, 1, 1, 0, 7, 9, 3])
+    offsets = torch.LongTensor([0, 2, 5])
+    per_sample_weights = tu.rand(7, low=-2.0, high=2.0).to(torch.float64)
+    module.forward(weight, indices, offsets, per_sample_weights)
+
+
+class AtenEmbeddingBagPaddingIdxInt32IndicesModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1], torch.int32, True),
+            ([-1], torch.int32, True),
+        ]
+    )
+    def forward(self, weight, indices, offsets):
+        return torch.ops.aten.embedding_bag(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq=False,
+            mode=0,
+            sparse=False,
+            per_sample_weights=None,
+            include_last_offset=False,
+            padding_idx=1,
+        )
+
+
+@register_test_case(
+    module_factory=lambda: AtenEmbeddingBagPaddingIdxInt32IndicesModule()
+)
+def AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic(module, tu: TestUtils):
+    weight = tu.rand(10, 4)
+    indices = torch.IntTensor([1, 1, 1, 0, 7, 9, 3])
+    offsets = torch.IntTensor([0, 2, 5])
+    module.forward(weight, indices, offsets)
+
+
+class AtenEmbeddingBagPaddingIdxStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([10, 4], torch.float32, True),
+            ([7], torch.int64, True),
+            ([3], torch.int64, True),
+        ]
+    )
+    def forward(self, weight, indices, offsets):
+        return torch.ops.aten.embedding_bag(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq=False,
+            mode=0,
+            sparse=False,
+            per_sample_weights=None,
+            include_last_offset=False,
+            padding_idx=1,
+        )
+
+
+@register_test_case(module_factory=lambda: AtenEmbeddingBagPaddingIdxStaticModule())
+def AtenEmbeddingBagPaddingIdxStaticModule_basic(module, tu: TestUtils):
+    # With static shapes, the offset2bag result type has one entry per index.
+    weight = tu.rand(10, 4)
+    indices = torch.LongTensor([1, 1, 1, 0, 7, 9, 3])
+    offsets = torch.LongTensor([0, 2, 5])
     module.forward(weight, indices, offsets)
 
 
