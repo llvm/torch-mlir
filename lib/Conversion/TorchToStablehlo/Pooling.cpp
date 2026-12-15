@@ -662,8 +662,9 @@ public:
     std::copy(kernelSize.begin(), kernelSize.end(),
               stablehloKernelSize.begin() + inputRank - Dim);
     if (Dim == 1) {
+      // The ONNX importer passes asymmetric 1-D padding as [begin, end].
       stablehloPadding[stablehloPadding.size() - 2] = padding[0];
-      stablehloPadding[stablehloPadding.size() - 1] = padding[0];
+      stablehloPadding[stablehloPadding.size() - 1] = padding.back();
     } else if (Dim == 2) {
       stablehloPadding[stablehloPadding.size() - 4] = padding[0];
       stablehloPadding[stablehloPadding.size() - 3] = padding[0];
