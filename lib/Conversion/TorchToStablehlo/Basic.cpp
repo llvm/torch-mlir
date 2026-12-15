@@ -446,6 +446,35 @@ public:
     Value result =
         ChloOpT::create(rewriter, loc, outType, lhs, rhs, bcastDimensions);
 
+    if constexpr (std::is_same_v<AtenOpT, AtenRemainderTensorOp> ||
+                  std::is_same_v<AtenOpT, AtenRemainderScalarOp>) {
+      // StableHLO remainder follows the dividend's sign. PyTorch follows the
+      // divisor's sign, except that an exact zero (including -0.0) is kept.
+      if (!outElemTy.isUnsignedInteger()) {
+        auto compareType = isa<mlir::FloatType>(outElemTy)
+                               ? stablehlo::ComparisonType::FLOAT
+                               : stablehlo::ComparisonType::SIGNED;
+        using Direction = stablehlo::ComparisonDirection;
+        Value zero = hlo::getConstantLike<int64_t>(rewriter, loc, 0, result);
+        Value rhsZero = hlo::getConstantLike<int64_t>(rewriter, loc, 0, rhs);
+        Value nonzero = stablehlo::CompareOp::create(
+            rewriter, loc, result, zero, Direction::NE, compareType);
+        Value remNegative = stablehlo::CompareOp::create(
+            rewriter, loc, result, zero, Direction::LT, compareType);
+        Value rhsNegative = stablehlo::CompareOp::create(
+            rewriter, loc, rhs, rhsZero, Direction::LT, compareType);
+        Value signsDiffer = chlo::BroadcastXorOp::create(
+            rewriter, loc, remNegative.getType(), remNegative, rhsNegative,
+            bcastDimensions);
+        Value needsFix =
+            stablehlo::AndOp::create(rewriter, loc, nonzero, signsDiffer);
+        Value adjusted = chlo::BroadcastAddOp::create(
+            rewriter, loc, outType, result, rhs, bcastDimensions);
+        result = stablehlo::SelectOp::create(rewriter, loc, needsFix, adjusted,
+                                             result);
+      }
+    }
+
     if constexpr (!std::is_same<AtenDivTensorModeOp, AtenOpT>() &&
                   !std::is_same<AtenDivScalarModeOp, AtenOpT>()) {
       rewriter.replaceOp(op, result);
