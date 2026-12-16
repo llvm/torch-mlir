@@ -21,6 +21,9 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include "llvm/Support/MathExtras.h"
+
+#include <algorithm>
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -661,47 +664,90 @@ LogicalResult ConvertAtenOp<AtenSliceScatterOp>::matchAndRewrite(
     return rewriter.notifyMatchFailure(op, "dim is statically invalid");
   }
 
-  auto inputShape = inputType.getShape();
-  auto dimSize = inputShape[dim];
   int64_t step;
-  if (!matchPattern(op.getStep(), m_TorchConstantInt(&step))) {
+  if (!matchPattern(op.getStep(), m_TorchConstantInt(&step)))
     return op->emitError("unimplemented: step is not constant");
-  }
+  if (step <= 0)
+    return op->emitError("slice_scatter requires a positive step");
 
-  int64_t start;
-  if (!matchPattern(op.getStart(), m_TorchConstantInt(&start))) {
-    return op->emitError("unimplemented: start is not constant");
-  } else if (ShapedType::isDynamic(dimSize) and start < 0) {
-    return op->emitError("unimplemented: not support dynamic dimSize when "
-                         "start smaller than 0.");
-  }
-  start = start >= 0 ? start : dimSize + start;
-
-  int64_t end;
-  if (!matchPattern(op.getEnd(), m_TorchConstantInt(&end))) {
-    return op->emitError("unimplemented: end is not constant");
-  } else if (ShapedType::isDynamic(dimSize) and end < 0) {
+  Value src = adaptor.getSrc();
+  auto srcType = cast<RankedTensorType>(src.getType());
+  if (srcType.getRank() != inputRank)
     return op->emitError(
-        "unimplemented: not support dynamic dimSize when end smaller than 0.");
-  }
-  end = end >= 0 ? end : dimSize + end;
+        "slice_scatter requires self and src to have the same rank");
 
-  int64_t size = 0;
-  std::vector<int64_t> indicesVec;
-  for (int64_t i = start; i < end; i += step) {
-    indicesVec.push_back(i);
-    ++size;
+  int64_t dimSize = inputType.getDimSize(dim);
+  int64_t start = 0, end = dimSize;
+  if (!isa<Torch::NoneType>(op.getStart().getType()) &&
+      !matchPattern(op.getStart(), m_TorchConstantInt(&start)))
+    return op->emitError("unimplemented: start is not constant");
+  if (!isa<Torch::NoneType>(op.getEnd().getType()) &&
+      !matchPattern(op.getEnd(), m_TorchConstantInt(&end)))
+    return op->emitError("unimplemented: end is not constant");
+
+  // The source must have exactly the shape of the slice. Use its extent
+  // instead of enumerating up to end, which may be INT64_MAX for x[start:].
+  int64_t count = srcType.getDimSize(dim);
+  if (!ShapedType::isDynamic(dimSize)) {
+    auto normalize = [dimSize](int64_t index) {
+      return std::clamp<int64_t>(index < 0 ? dimSize + index : index, 0,
+                                 dimSize);
+    };
+    start = normalize(start);
+    end = normalize(end);
+    int64_t expected =
+        llvm::divideCeil(std::max<int64_t>(end - start, 0), step);
+    if (!ShapedType::isDynamic(count) && count != expected)
+      return op->emitError(
+          "slice_scatter source size does not match slice length");
+    count = expected;
   }
-  ArrayRef<int64_t> indices(indicesVec);
-  std::vector<int64_t> tmp_shape = {size, 1};
-  ArrayRef<int64_t> shape(tmp_shape);
-  RankedTensorType constType =
-      RankedTensorType::get(shape, rewriter.getIntegerType(64));
-  auto constAttr = DenseElementsAttr::get(
-      RankedTensorType::get(shape, rewriter.getIntegerType(64)), indices);
-  auto const_op =
-      stablehlo::ConstantOp::create(rewriter, loc, constType, constAttr);
-  Value scatterIndices = const_op.getResult();
+  if (count == 0) {
+    rewriter.replaceOp(op, input);
+    return success();
+  }
+
+  Value offset;
+  if (start < 0) {
+    Value size = tensor::DimOp::create(rewriter, loc, input, dim);
+    Value startIndex = toPositiveValidDim(
+        rewriter, loc, op.getStart(), adaptor.getStart(),
+        arith::ConstantIndexOp::create(rewriter, loc, 0), size);
+    offset = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+        ValueRange{castIndexToInt64(rewriter, loc, startIndex)});
+  } else {
+    offset = hlo::getConstTensor<int64_t>(rewriter, op, {start}, {}).value();
+  }
+
+  // A single update is contiguous regardless of the stride.
+  if (step == 1 || count == 1) {
+    Value zero = hlo::getConstTensor<int64_t>(rewriter, op, {0}, {}).value();
+    SmallVector<Value> starts(inputRank, zero);
+    starts[dim] = offset;
+    rewriter.replaceOpWithNewOp<stablehlo::DynamicUpdateSliceOp>(
+        op, resultType, input, src, starts);
+    return success();
+  }
+
+  // Generate strided indices as start + step * iota without a host-side loop.
+  auto indicesType = RankedTensorType::get({count, 1}, rewriter.getI64Type());
+  Value indices;
+  if (ShapedType::isDynamic(count)) {
+    Value length = tensor::DimOp::create(rewriter, loc, src, dim);
+    Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
+    Value shape =
+        tensor::FromElementsOp::create(rewriter, loc, ValueRange{length, one});
+    indices = stablehlo::DynamicIotaOp::create(
+        rewriter, loc, indicesType, shape, rewriter.getI64IntegerAttr(0));
+  } else {
+    indices = stablehlo::IotaOp::create(rewriter, loc, indicesType,
+                                        rewriter.getI64IntegerAttr(0));
+  }
+  Value stride = hlo::getConstantLike(rewriter, loc, step, indices);
+  Value scaled = stablehlo::MulOp::create(rewriter, loc, indices, stride);
+  Value scatterIndices = chlo::BroadcastAddOp::create(
+      rewriter, loc, indicesType, scaled, offset, DenseI64ArrayAttr{});
 
   SmallVector<int64_t> updateWindowDims;
   for (int64_t i = 0; i < inputType.getRank(); ++i) {
@@ -720,7 +766,6 @@ LogicalResult ConvertAtenOp<AtenSliceScatterOp>::matchAndRewrite(
       /*scatterDimsToOperandDim=*/{dim},
       /*indexVectorDim=*/1);
 
-  Value src = adaptor.getSrc();
   auto scatterOp = stablehlo::ScatterOp::create(rewriter, loc, resultType,
                                                 input, scatterIndices, src,
                                                 scatterArgs, false, false);
