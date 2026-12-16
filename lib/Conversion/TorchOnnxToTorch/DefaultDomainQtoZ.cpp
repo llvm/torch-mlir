@@ -1432,8 +1432,12 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         int64_t rankDiff = resultRank - inputRank;
         if (rankDiff == 0) {
           // In this case, no dimension is unsqueezed. Hence just replace the op
-          // with input.
-          rewriter.replaceOp(binder.op, data);
+          // with input, cast to the result type if the two types differ.
+          Value result = data;
+          if (data.getType() != resultType)
+            result = Torch::TensorStaticInfoCastOp::create(rewriter, loc,
+                                                           resultType, data);
+          rewriter.replaceOp(binder.op, result);
           return success();
         }
 
@@ -1477,10 +1481,10 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           result = Torch::AtenUnsqueezeOp::create(rewriter, loc, unsqueezeType,
                                                   result, cstDim);
         }
-        if (result.getType() != resultType &&
-            Torch::isValidSubtype(result.getType(), resultType)) {
-          // "downcast" if the unsqueeze result type is strictly less precise
-          // than the input type
+        if (result.getType() != resultType) {
+          // Cast regardless of which side is more precise; a type mismatch
+          // left on the replaced value causes an unresolved materialization
+          // error downstream.
           result = Torch::TensorStaticInfoCastOp::create(rewriter, loc,
                                                          resultType, result);
         }
