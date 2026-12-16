@@ -149,8 +149,13 @@ public:
     auto outType = cast<TensorType>(
         OpConversionPattern<AtenOpT>::getTypeConverter()->convertType(
             op.getType()));
-    self =
-        hlo::promoteType(rewriter, op.getLoc(), self, outType.getElementType());
+    // Complex abs computes the magnitude and produces a real result directly;
+    // promoting to the result type first would drop the imaginary part.
+    bool isComplexAbs = std::is_same_v<AtenOpT, AtenAbsOp> &&
+                        isa<mlir::ComplexType>(selfType.getElementType());
+    if (!isComplexAbs)
+      self = hlo::promoteType(rewriter, op.getLoc(), self,
+                              outType.getElementType());
     rewriter.replaceOpWithNewOp<StablehloOpT>(op, outType, self);
     return success();
   }
