@@ -351,21 +351,15 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
                                   SmallVector<int64_t> &resultShape,
                                   SmallVector<Value> &resultShapeValue) {
 
-  SmallVector<SmallVector<int64_t>> shapes;
   SmallVector<unsigned> ranks;
-  SmallVector<Value> maxShapeValues;
+  SmallVector<Value> broadcastSizes;
 
-  for (auto input : inputs) {
-    SmallVector<int64_t> shape{
-        cast<BaseTensorType>(input.getType()).getSizes()};
-    shapes.push_back(shape);
-    ranks.push_back(shape.size());
-  }
+  for (auto input : inputs)
+    ranks.push_back(cast<BaseTensorType>(input.getType()).getSizes().size());
 
   Value torchCstOne = Torch::ConstantIntOp::create(
       rewriter, loc, rewriter.getI64IntegerAttr(1));
-  auto maxRankItr = std::max_element(ranks.begin(), ranks.end());
-  unsigned maxRank = *maxRankItr;
+  unsigned maxRank = *llvm::max_element(ranks);
 
   // Check whether the shapes of the tensors are broadcastable or not.
   // Two tensors are “broadcastable” if the following rules hold:
@@ -386,18 +380,38 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
       }
     }
 
-    // Compute shape value of broadcast result,
-    // which is the maximum of dimension sizes across all inputs
-    Value maxShapeVal = sizeInputs.front();
-    for (auto sizeInput : sizeInputs) {
-      maxShapeVal = PrimMaxIntOp::create(rewriter, loc, maxShapeVal, sizeInput);
+    // The size of the broadcast result: a size of 1 broadcasts to the other
+    // sizes, also to 0. A size known to be 1 keeps the broadcast size and a
+    // size known to be another value gives it. Two runtime sizes give
+    // broadcast + (size - broadcast) * (broadcast == 1).
+    Value broadcastSize = sizeInputs.front();
+    for (Value size : llvm::drop_begin(sizeInputs)) {
+      int64_t knownSize;
+      if (matchPattern(size, m_TorchConstantInt(&knownSize))) {
+        if (knownSize != 1)
+          broadcastSize = size;
+        continue;
+      }
+      if (matchPattern(broadcastSize, m_TorchConstantInt(&knownSize))) {
+        if (knownSize == 1)
+          broadcastSize = size;
+        continue;
+      }
+      Value isOne =
+          rewriter.createOrFold<AtenEqIntOp>(loc, broadcastSize, torchCstOne);
+      Value difference =
+          rewriter.createOrFold<AtenSubIntOp>(loc, size, broadcastSize);
+      Value step = rewriter.createOrFold<AtenMulIntOp>(
+          loc, difference, rewriter.createOrFold<AtenIntBoolOp>(loc, isOne));
+      broadcastSize =
+          rewriter.createOrFold<AtenAddIntOp>(loc, broadcastSize, step);
     }
-    maxShapeValues.push_back(maxShapeVal);
+    broadcastSizes.push_back(broadcastSize);
 
     SmallVector<Value> predicates;
     for (auto sizeVal : sizeInputs) {
       Value cmpSizeEquals =
-          Torch::AtenEqIntOp::create(rewriter, loc, sizeVal, maxShapeVal);
+          Torch::AtenEqIntOp::create(rewriter, loc, sizeVal, broadcastSize);
       Value cmpSizeEqualsOne =
           Torch::AtenEqIntOp::create(rewriter, loc, sizeVal, torchCstOne);
       Value anyBoolOpList = PrimListConstructOp::create(
@@ -417,38 +431,15 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
     }
   }
 
-  // If we reach here then it means all shapes are broadcast compatible.
-  auto maxRankIdx = maxRankItr - ranks.begin();
-  resultShape = shapes[maxRankIdx];
-  Value shapeTensor = inputs[maxRankIdx];
-
-  for (unsigned i = 0; i < resultShape.size(); i++) {
-    Value sizeDim = Torch::ConstantIntOp::create(rewriter, loc,
-                                                 rewriter.getI64IntegerAttr(i));
-    resultShapeValue.push_back(
-        rewriter.createOrFold<AtenSizeIntOp>(loc, shapeTensor, sizeDim));
-  }
-  unsigned resultRank = resultShape.size();
-  for (unsigned i = 0; i < maxRank; i++) {
-
-    resultShapeValue[resultRank - i - 1] = maxShapeValues[i];
-    resultShape[resultRank - i - 1] = 1;
-    // Compute result shape if all input shapes are known
-    for (auto [idx, shape] : llvm::enumerate(shapes)) {
-      int shapeIdx = (int)ranks[idx] - (int)i - 1;
-      // Check if dimension is valid for the input shape
-      if (shapeIdx < 0) {
-        continue;
-      }
-
-      if (shape[shapeIdx] == kUnknownSize) {
-        resultShape[resultRank - i - 1] = kUnknownSize;
-        break;
-      }
-
-      resultShape[resultRank - i - 1] =
-          std::max(resultShape[resultRank - i - 1], shape[shapeIdx]);
-    }
+  // If we reach here then it means all shapes are broadcast compatible. A
+  // result size is static exactly when its broadcast size folded to a constant.
+  resultShapeValue.assign(broadcastSizes.rbegin(), broadcastSizes.rend());
+  resultShape.clear();
+  for (Value size : resultShapeValue) {
+    int64_t knownSize;
+    resultShape.push_back(matchPattern(size, m_TorchConstantInt(&knownSize))
+                              ? knownSize
+                              : kUnknownSize);
   }
 }
 

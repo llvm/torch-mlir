@@ -15,6 +15,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
 #include "torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorDialect.h"
 #include "torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorOps.h"
@@ -30,6 +31,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <mlir/IR/BuiltinAttributes.h>
+#include <numeric>
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -637,47 +639,11 @@ static Value wrapNegativeIndices(OpBuilder &b, Location loc, Value input,
 
 namespace {
 
-// Determine the common broadcast shape of all the index tensors.
-std::pair<llvm::SmallVector<Value>, llvm::SmallVector<int64_t>>
-getBroadcastShape(Location loc, llvm::ArrayRef<Value> indices, OpBuilder b) {
-  int64_t indicesRank = 0;
-  for (auto index : indices) {
-    auto indexTy = cast<Torch::ValueTensorType>(index.getType());
-    int64_t rank = indexTy.getSizes().size();
-    indicesRank = std::max(rank, indicesRank);
-  }
-
-  auto maxDim = [](int64_t dim0, int64_t dim1) {
-    if (dim0 == Torch::kUnknownSize || dim1 == Torch::kUnknownSize)
-      return Torch::kUnknownSize;
-    return std::max(dim0, dim1);
-  };
-
-  Value torchCstOne =
-      Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(1));
-  llvm::SmallVector<Value> broadcastSizes(indicesRank, torchCstOne);
-  llvm::SmallVector<int64_t> broadcastShape(indicesRank, 0);
-  for (auto index : indices) {
-    auto indexTy = cast<Torch::ValueTensorType>(index.getType());
-    auto shape = indexTy.getSizes();
-    int32_t rank = shape.size();
-
-    for (int32_t j = 0; j < rank; ++j) {
-      Value dim = Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(j));
-      auto sizeOp = Torch::AtenSizeIntOp::create(b, loc, index, dim);
-      auto size = shape[j];
-
-      int32_t idx = broadcastShape.size() - rank + j;
-      broadcastSizes[idx] =
-          Torch::PrimMaxIntOp::create(b, loc, sizeOp, broadcastSizes[idx]);
-      broadcastShape[idx] = maxDim(size, broadcastShape[idx]);
-    }
-  }
-  return std::make_pair(broadcastSizes, broadcastShape);
-}
-
+// Broadcasts the index tensors to `broadcastShape` with the sizes
+// `broadcastSizes`, and concatenates them into a [batch, depth] tensor.
 Value combinePutIndices(Location loc, llvm::ArrayRef<Value> indicesRef,
-                        OpBuilder b) {
+                        ArrayRef<int64_t> broadcastShape,
+                        ArrayRef<Value> broadcastSizes, OpBuilder b) {
   llvm::SmallVector<Value> indices(indicesRef);
   // Declare commonly used constants up front:
   Value torchCstZero =
@@ -686,8 +652,6 @@ Value combinePutIndices(Location loc, llvm::ArrayRef<Value> indicesRef,
       Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(1));
   Value torchCstNegOne =
       Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(-1));
-
-  auto [broadcastSizes, broadcastShape] = getBroadcastShape(loc, indicesRef, b);
 
   auto mulDim = [](int64_t dim0, int64_t dim1) {
     if (dim0 == Torch::kUnknownSize || dim1 == Torch::kUnknownSize)
@@ -837,10 +801,13 @@ static Value collapseAndMoveBatchDims(Location loc, Value values, int64_t batch,
   return AtenViewOp::create(b, loc, valuesTy, values, outDimsList);
 }
 
-// Broadcast the `values` tensor to the slice size created by the list of index
-// tensors.
+// Broadcast the `values` tensor to the slice size created by the
+// `numIndices` index tensors, which broadcast to `indexShape` with the sizes
+// `indexSizes`.
 static Value broadcastValuesToSliceSize(Location loc, Value input, Value values,
-                                        llvm::ArrayRef<Value> indices,
+                                        size_t numIndices,
+                                        ArrayRef<int64_t> indexShape,
+                                        ArrayRef<Value> indexSizes,
                                         OpBuilder b) {
   auto inputType = cast<ValueTensorType>(input.getType());
   ArrayRef<int64_t> inputStaticShape = inputType.getSizes();
@@ -850,8 +817,9 @@ static Value broadcastValuesToSliceSize(Location loc, Value input, Value values,
   // tensors, the remaining dimensions of the input are indexed in their
   // entirety. Thus, we need to append the remaining dimensions to get the shape
   // of the indexed slice.
-  auto [resultShape, resultStaticShape] = getBroadcastShape(loc, indices, b);
-  for (size_t i = indices.size(); i < inputStaticShape.size(); i++) {
+  SmallVector<int64_t> resultStaticShape(indexShape);
+  SmallVector<Value> resultShape(indexSizes);
+  for (size_t i = numIndices; i < inputStaticShape.size(); i++) {
     Value dim = Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(i));
     resultShape.push_back(AtenSizeIntOp::create(b, loc, input, dim));
     resultStaticShape.push_back(inputStaticShape[i]);
@@ -911,8 +879,15 @@ public:
     if (optionalIndicesCount == 0)
       return rewriter.notifyMatchFailure(op, "Indices list must not be empty.");
 
-    values = broadcastValuesToSliceSize(loc, input, values, optionalIndicesList,
-                                        rewriter);
+    // The index tensors broadcast to one shape, which both the values and the
+    // combined indices use.
+    SmallVector<int64_t> indexShape;
+    SmallVector<Value> indexSizes;
+    Torch::computeBroadcastShape(rewriter, loc, optionalIndicesList, indexShape,
+                                 indexSizes);
+    values =
+        broadcastValuesToSliceSize(loc, input, values, optionalIndicesCount,
+                                   indexShape, indexSizes, rewriter);
     // Filter to available indices and get the indicesMap:
     SmallVector<Value> indicesList;
     SmallVector<int64_t> indicesMap;
@@ -947,7 +922,8 @@ public:
         batchDim = 0;
 
     // Indices are extended, catted, and collapsed into a [batch, depth] tensor:
-    Value indices = combinePutIndices(loc, indicesList, rewriter);
+    Value indices =
+        combinePutIndices(loc, indicesList, indexShape, indexSizes, rewriter);
 
     // Bove batch dimensions to the front and collapse into a single dim:
     values =
@@ -1762,84 +1738,44 @@ public:
 };
 } // namespace
 
+/// Views `input` of shape [heads * groups, rows, cols] as
+/// [heads, groups * rows, cols].
+static Value foldGroupsIntoRows(OpBuilder &b, Location loc, Value input,
+                                int64_t groups) {
+  auto type = cast<RankedTensorType>(input.getType());
+  int64_t heads = type.getDimSize(0);
+  SmallVector<int64_t> expandedShape = {
+      ShapedType::isDynamic(heads) ? ShapedType::kDynamic : heads / groups,
+      groups, type.getDimSize(1), type.getDimSize(2)};
+  Value expanded = tensor::ExpandShapeOp::create(
+      b, loc, type.clone(expandedShape), input,
+      ArrayRef<ReassociationIndices>{{0, 1}, {2}, {3}});
+  return tensor::CollapseShapeOp::create(
+      b, loc, expanded, ArrayRef<ReassociationIndices>{{0}, {1, 2}, {3}});
+}
+
+/// The inverse of foldGroupsIntoRows: views `input` of shape
+/// [heads, groups * rows, cols] as [heads * groups, rows, cols].
+static Value unfoldGroupsFromRows(OpBuilder &b, Location loc, Value input,
+                                  int64_t groups) {
+  auto type = cast<RankedTensorType>(input.getType());
+  int64_t rows = type.getDimSize(1);
+  SmallVector<int64_t> expandedShape = {
+      type.getDimSize(0), groups,
+      ShapedType::isDynamic(rows) ? ShapedType::kDynamic : rows / groups,
+      type.getDimSize(2)};
+  Value expanded = tensor::ExpandShapeOp::create(
+      b, loc, type.clone(expandedShape), input,
+      ArrayRef<ReassociationIndices>{{0}, {1, 2}, {3}});
+  return tensor::CollapseShapeOp::create(
+      b, loc, expanded, ArrayRef<ReassociationIndices>{{0, 1}, {2}, {3}});
+}
+
 namespace {
 class ConvertAtenScaledDotProductAttentionOp
     : public OpConversionPattern<AtenScaledDotProductAttentionOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
-
-  static LogicalResult
-  preProcessGroupQueryAttentionInput(AtenScaledDotProductAttentionOp op,
-                                     ConversionPatternRewriter &rewriter,
-                                     const TypeConverter *typeConverter,
-                                     Value query, Value &key, Value &value) {
-    auto queryTy = cast<ShapedType>(query.getType());
-    auto valueTy = cast<ShapedType>(value.getType());
-    auto keyTy = cast<ShapedType>(key.getType());
-
-    int64_t rank = queryTy.getRank();
-
-    int64_t qNumHeads = queryTy.getDimSize(rank - 3);
-    int64_t vNumHeads = valueTy.getDimSize(rank - 3);
-    int64_t kNumHeads = keyTy.getDimSize(rank - 3);
-
-    if (llvm::any_of(llvm::ArrayRef<int64_t>{qNumHeads, kNumHeads, vNumHeads},
-                     [](int64_t d) { return d == Torch::kUnknownSize; })) {
-      return llvm::failure();
-    }
-
-    if (llvm::all_equal(
-            llvm::ArrayRef<int64_t>{qNumHeads, kNumHeads, vNumHeads}))
-      return llvm::success();
-
-    if ((qNumHeads % kNumHeads) && (qNumHeads % vNumHeads))
-      return llvm::failure();
-
-    int64_t repeatKeyShape = qNumHeads / kNumHeads;
-    int64_t repeatValueShape = qNumHeads / vNumHeads;
-
-    Location loc = op.getLoc();
-
-    // Build result types from key/value types with the head dim changed to
-    // qNumHeads. Using the query type as resType is incorrect because the
-    // query and key/value may differ in non-head dimensions (e.g. sequence
-    // length).
-    auto keyBaseTy = cast<BaseTensorType>(op.getKey().getType());
-    SmallVector<int64_t> keyResShape(keyBaseTy.getSizes());
-    keyResShape[rank - 3] = qNumHeads;
-    Type keyResType = rewriter.getType<ValueTensorType>(
-        keyResShape, keyBaseTy.getOptionalDtype());
-
-    auto valueBaseTy = cast<BaseTensorType>(op.getValue().getType());
-    SmallVector<int64_t> valueResShape(valueBaseTy.getSizes());
-    valueResShape[rank - 3] = qNumHeads;
-    Type valueResType = rewriter.getType<ValueTensorType>(
-        valueResShape, valueBaseTy.getOptionalDtype());
-
-    FailureOr<Value> keyRepeated = repeatTensorElementsForDim(
-        op.getOperation(), rewriter, /*resType=*/keyResType, op.getKey(),
-        /*repeats=*/repeatKeyShape, /*dim=*/rank - 3);
-    if (failed(keyRepeated))
-      return rewriter.notifyMatchFailure(
-          loc, "Failed to repeat the tensor elements for key.");
-
-    FailureOr<Value> valueRepeated = repeatTensorElementsForDim(
-        op.getOperation(), rewriter, /*resType=*/valueResType, op.getValue(),
-        /*repeats=*/repeatValueShape, /*dim=*/rank - 3);
-    if (failed(valueRepeated))
-      return rewriter.notifyMatchFailure(
-          loc, "Failed to repeat the tensor elements for value.");
-
-    key = typeConverter->materializeTargetConversion(
-        rewriter, loc,
-        typeConverter->convertType(keyRepeated.value().getType()),
-        keyRepeated.value());
-    value = typeConverter->materializeTargetConversion(
-        rewriter, loc,
-        typeConverter->convertType(valueRepeated.value().getType()),
-        valueRepeated.value());
-    return success();
-  }
 
   LogicalResult
   matchAndRewrite(AtenScaledDotProductAttentionOp op, OpAdaptor adaptor,
@@ -1859,13 +1795,101 @@ public:
     Value isCausal = op.getIsCausal();
     Value scale = op.getScale();
     Value enableGQA = op.getEnableGqa();
-    Type elementType =
-        cast<ShapedType>(adaptor.getQuery().getType()).getElementType();
+    Type elementType = queryTy.getElementType();
 
     double dropout;
     if (!matchPattern(dropoutP, m_TorchConstantFloat(&dropout)) ||
         dropout > 0.0)
       return rewriter.notifyMatchFailure(loc, "dropout not supported");
+
+    if (queryTy.getRank() != valueTy.getRank() ||
+        queryTy.getRank() != keyTy.getRank())
+      return rewriter.notifyMatchFailure(op, "operand ranks do not match");
+
+    if (queryTy.getRank() < 3)
+      return rewriter.notifyMatchFailure(op, "missing batch dimension");
+
+    if (!isa<Torch::NoneType>(mask.getType()) &&
+        cast<ShapedType>(mask.getType()).getRank() != queryTy.getRank())
+      return rewriter.notifyMatchFailure(
+          loc, "expected an attention mask of the query rank");
+
+    // Verify the scale matches the expected 1/sqrt(headDim).
+    // See:
+    // https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html
+    mlir::FloatAttr scaleAttr{};
+    if (!isa<Torch::NoneType>(scale.getType())) {
+      double scaleFloat;
+      if (!matchPattern(scale, m_TorchConstantFloat(&scaleFloat)))
+        return rewriter.notifyMatchFailure(loc, "scale must be a constant");
+      scaleAttr = rewriter.getF64FloatAttr(scaleFloat);
+    }
+
+    bool isGQAEnabled;
+    if (!matchPattern(enableGQA, m_TorchConstantBool(&isGQAEnabled)))
+      return rewriter.notifyMatchFailure(
+          loc, "Expected enable_gqa flag to be constant bool");
+
+    // Query head h reads KV head h / groups: with `enable_gqa` as in the
+    // reference code below, and without it when K and V have a single head
+    // that broadcasts. K and V are repeated only up to the least common
+    // multiple of their head counts. The rows of each query head attend
+    // independently, so the query heads of a KV head attend as one head with
+    // groups times the rows, and the mask rows follow them. Reference:
+    // https://github.com/pytorch/pytorch/pull/132689/files#diff-e726853e9795dfb6c74ab1e10945f5d5f24540eb7bc633e5c76f69bc258f24d6R612
+    int64_t headDim = queryTy.getRank() - 3;
+    int64_t qNumHeads = queryTy.getDimSize(headDim);
+    int64_t kNumHeads = keyTy.getDimSize(headDim);
+    int64_t vNumHeads = valueTy.getDimSize(headDim);
+    int64_t kvNumHeads = kNumHeads;
+    int64_t groups = 1;
+    if (kNumHeads != qNumHeads || vNumHeads != qNumHeads) {
+      if (llvm::any_of(ArrayRef<int64_t>{qNumHeads, kNumHeads, vNumHeads},
+                       ShapedType::isDynamic))
+        return rewriter.notifyMatchFailure(op, "expected static head counts");
+      if (qNumHeads % kNumHeads != 0 || qNumHeads % vNumHeads != 0)
+        return rewriter.notifyMatchFailure(
+            op, "expected query heads that are a multiple of the key and "
+                "value heads");
+      // Without `enable_gqa`, the heads broadcast as in a batched matmul.
+      auto broadcastsToQuery = [&](int64_t numHeads) {
+        return numHeads == 1 || numHeads == qNumHeads;
+      };
+      if (!isGQAEnabled &&
+          (!broadcastsToQuery(kNumHeads) || !broadcastsToQuery(vNumHeads)))
+        return rewriter.notifyMatchFailure(
+            op, "expected enable_gqa for key or value heads other than 1 and "
+                "the query heads");
+      kvNumHeads = std::lcm(kNumHeads, vNumHeads);
+      groups = qNumHeads / kvNumHeads;
+    }
+
+    // The attention-mask shape is [..., query_seq_len, key_seq_len]. Only
+    // static unit dims of the mask broadcast. A dynamic mask dim is read as
+    // the target dim, as the attention op reads its other dynamic dims.
+    int64_t rank = queryTy.getRank();
+    SmallVector<int64_t> maskShape(queryTy.getShape());
+    maskShape.back() = keyTy.getDimSize(rank - 2);
+    SmallVector<bool> isBroadcastDim;
+    if (!isa<Torch::NoneType>(mask.getType())) {
+      for (auto [maskSize, size] : llvm::zip_equal(
+               cast<ShapedType>(mask.getType()).getShape(), maskShape)) {
+        isBroadcastDim.push_back(maskSize == 1 && size != 1);
+        if (!isBroadcastDim.back() &&
+            failed(verifyCompatibleDims({maskSize, size})))
+          return rewriter.notifyMatchFailure(
+              loc, "expected an attention mask that broadcasts to [..., "
+                   "query_seq_len, key_seq_len]");
+      }
+    }
+    // Creates an empty tensor of the attention-mask shape.
+    auto createEmptyMask = [&](Type maskElementType) -> Value {
+      SmallVector<OpFoldResult> sizes;
+      for (int64_t i = 0; i < rank - 1; ++i)
+        sizes.push_back(tensor::getMixedSize(rewriter, loc, query, i));
+      sizes.push_back(tensor::getMixedSize(rewriter, loc, key, rank - 2));
+      return tensor::EmptyOp::create(rewriter, loc, sizes, maskElementType);
+    };
 
     bool causal;
     if (!matchPattern(isCausal, m_TorchConstantBool(&causal)) || causal) {
@@ -1874,22 +1898,8 @@ public:
             loc, "expected no attention mask when isCausal is true");
       }
 
-      SmallVector<int64_t> maskStatic;
-      SmallVector<Value> maskDyn;
-      for (int i = 0, s = queryTy.getRank() - 1; i < s; ++i) {
-        maskStatic.push_back(queryTy.getDimSize(i));
-        if (maskStatic.back() == ShapedType::kDynamic)
-          maskDyn.push_back(tensor::DimOp::create(rewriter, loc, query, i));
-      }
-
-      maskStatic.push_back(keyTy.getDimSize(keyTy.getRank() - 2));
-      if (maskStatic.back() == ShapedType::kDynamic)
-        maskDyn.push_back(
-            tensor::DimOp::create(rewriter, loc, key, keyTy.getRank() - 2));
-
       Type maskType = getElementTypeOrSelf(queryTy);
-      Value emptyMask =
-          tensor::EmptyOp::create(rewriter, loc, maskStatic, maskType, maskDyn);
+      Value emptyMask = createEmptyMask(maskType);
 
       Value zero = arith::ConstantOp::create(
           rewriter, loc,
@@ -1901,7 +1911,6 @@ public:
       mask =
           linalg::FillOp::create(rewriter, loc, zero, emptyMask).getResult(0);
 
-      int64_t rank = cast<ShapedType>(queryTy).getRank();
       AffineMap maskMap = rewriter.getMultiDimIdentityMap(rank);
       SmallVector<utils::IteratorType> iteratorTypes(
           rank, utils::IteratorType::parallel);
@@ -1920,101 +1929,51 @@ public:
       mask = genericOp.getResult(0);
     }
 
-    // Broadcast the mask to the expected attention-mask shape:
-    // [..., query_seq_len, key_seq_len].
-    if (!isa<Torch::NoneType>(mask.getType())) {
-      auto maskTy = cast<RankedTensorType>(mask.getType());
-      int64_t rank = maskTy.getRank();
-      // Target mask shape: [..., query_seq_len, key_seq_len].
-      SmallVector<int64_t> targetMaskShape(rank);
-      SmallVector<Value> targetMaskDynDimValues(rank);
-      for (int64_t i = 0; i < rank - 2; ++i) {
-        targetMaskShape[i] = queryTy.getDimSize(i);
-        if (targetMaskShape[i] == ShapedType::kDynamic)
-          targetMaskDynDimValues[i] =
-              tensor::DimOp::create(rewriter, loc, query, i);
-      }
+    // Broadcast the mask to the attention-mask shape.
+    if (llvm::is_contained(isBroadcastDim, true)) {
+      SmallVector<AffineExpr> maskExprs;
+      for (auto [i, isBroadcast] : llvm::enumerate(isBroadcastDim))
+        maskExprs.push_back(isBroadcast ? rewriter.getAffineConstantExpr(0)
+                                        : rewriter.getAffineDimExpr(i));
 
-      targetMaskShape[rank - 2] = queryTy.getDimSize(queryTy.getRank() - 2);
-      if (targetMaskShape[rank - 2] == ShapedType::kDynamic)
-        targetMaskDynDimValues[rank - 2] =
-            tensor::DimOp::create(rewriter, loc, query, queryTy.getRank() - 2);
+      SmallVector<AffineMap> affineMaps = {
+          AffineMap::get(/*dimCount=*/rank, /*symbolCount=*/0, maskExprs,
+                         op.getContext()),
+          rewriter.getMultiDimIdentityMap(rank)};
+      SmallVector<utils::IteratorType> iteratorTypes(
+          rank, utils::IteratorType::parallel);
 
-      targetMaskShape[rank - 1] = keyTy.getDimSize(keyTy.getRank() - 2);
-      if (targetMaskShape[rank - 1] == ShapedType::kDynamic)
-        targetMaskDynDimValues[rank - 1] =
-            tensor::DimOp::create(rewriter, loc, key, keyTy.getRank() - 2);
-
-      bool needsBroadcast = false;
-      for (int64_t i = 0; i < rank; ++i) {
-        needsBroadcast |= maskTy.getDimSize(i) != targetMaskShape[i];
-      }
-
-      if (needsBroadcast) {
-        SmallVector<Value> maskDynDims;
-        SmallVector<AffineExpr> maskExprs;
-        for (int64_t i = 0; i < rank; ++i) {
-          bool broadcastDim = maskTy.getDimSize(i) != targetMaskShape[i];
-          maskExprs.push_back(broadcastDim ? rewriter.getAffineConstantExpr(0)
-                                           : rewriter.getAffineDimExpr(i));
-          if (targetMaskShape[i] == ShapedType::kDynamic)
-            maskDynDims.push_back(targetMaskDynDimValues[i]);
-        }
-
-        SmallVector<AffineMap> affineMaps = {
-            AffineMap::get(/*dimCount=*/rank, /*symbolCount=*/0, maskExprs,
-                           op.getContext()),
-            rewriter.getMultiDimIdentityMap(rank)};
-        SmallVector<utils::IteratorType> iteratorTypes(
-            rank, utils::IteratorType::parallel);
-
-        Value emptyMask =
-            tensor::EmptyOp::create(rewriter, loc, targetMaskShape,
-                                    maskTy.getElementType(), maskDynDims);
-        Value newMask = linalg::GenericOp::create(
-                            rewriter, loc, emptyMask.getType(), mask,
-                            ValueRange({emptyMask}), affineMaps, iteratorTypes,
-                            [&](OpBuilder &b, Location loc, ValueRange args) {
-                              linalg::YieldOp::create(b, loc, args[0]);
-                            })
-                            .getResult(0);
-        mask = newMask;
-      }
+      Value emptyMask =
+          createEmptyMask(cast<ShapedType>(mask.getType()).getElementType());
+      mask = linalg::GenericOp::create(
+                 rewriter, loc, emptyMask.getType(), mask,
+                 ValueRange({emptyMask}), affineMaps, iteratorTypes,
+                 [&](OpBuilder &b, Location loc, ValueRange args) {
+                   linalg::YieldOp::create(b, loc, args[0]);
+                 })
+                 .getResult(0);
     }
 
-    // Verify the scale matches the expected 1/sqrt(headDim).
-    // See:
-    // https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html
-    mlir::FloatAttr scaleAttr{};
-    if (!isa<Torch::NoneType>(scale.getType())) {
-      double scaleFloat;
-      if (!matchPattern(scale, m_TorchConstantFloat(&scaleFloat)))
-        return rewriter.notifyMatchFailure(loc, "scale must be a constant");
-      scaleAttr = rewriter.getF64FloatAttr(scaleFloat);
-    }
-
-    if (queryTy.getRank() != valueTy.getRank() ||
-        queryTy.getRank() != keyTy.getRank())
-      return rewriter.notifyMatchFailure(op, "operand ranks do not match");
-
-    if (queryTy.getRank() < 3)
-      return rewriter.notifyMatchFailure(op, "missing batch dimension");
-
-    bool isGQAEnabled;
-    if (!matchPattern(enableGQA, m_TorchConstantBool(&isGQAEnabled)))
-      return rewriter.notifyMatchFailure(
-          loc, "Expected enable_gqa flag to be constant bool");
-
-    // For the cases when `enable_gqa` flag is set to true, we have to
-    // pre-process the inputs specifically key and value by repeating the
-    // elements for the head dim.
-    // The reference code is available here:
-    // https://github.com/pytorch/pytorch/pull/132689/files#diff-e726853e9795dfb6c74ab1e10945f5d5f24540eb7bc633e5c76f69bc258f24d6R612
-    if (enableGQA) {
-      if (failed(preProcessGroupQueryAttentionInput(
-              op, rewriter, getTypeConverter(), query, key, value)))
-        return failure();
-    }
+    // Repeats the heads of the torch tensor `input` up to kvNumHeads. Its
+    // other dims, such as the sequence length, may differ from the query.
+    auto repeatHeads = [&](Value input, int64_t numHeads) -> Value {
+      auto inputTy = cast<BaseTensorType>(input.getType());
+      SmallVector<int64_t> resultShape(inputTy.getSizes());
+      resultShape[headDim] = kvNumHeads;
+      Type resultType = rewriter.getType<ValueTensorType>(
+          resultShape, inputTy.getOptionalDtype());
+      FailureOr<Value> repeated = repeatTensorElementsForDim(
+          op.getOperation(), rewriter, resultType, input,
+          /*repeats=*/kvNumHeads / numHeads, /*dim=*/headDim);
+      assert(succeeded(repeated) && "expected a dense ranked tensor");
+      return getTypeConverter()->materializeTargetConversion(
+          rewriter, loc, getTypeConverter()->convertType(resultType),
+          *repeated);
+    };
+    if (kNumHeads != kvNumHeads)
+      key = repeatHeads(op.getKey(), kNumHeads);
+    if (vNumHeads != kvNumHeads)
+      value = repeatHeads(op.getValue(), vNumHeads);
 
     llvm::SmallVector<ReassociationIndices, 3> reassociation(3);
     for (int i = 0, s = valueTy.getRank() - 2; i < s; ++i)
@@ -2051,6 +2010,11 @@ public:
     if (!isa<mlir::torch::Torch::NoneType>(mask.getType())) {
       mask = collapseBatch(mask);
     }
+    if (groups > 1) {
+      query = foldGroupsIntoRows(rewriter, loc, query, groups);
+      if (!isa<Torch::NoneType>(mask.getType()))
+        mask = foldGroupsIntoRows(rewriter, loc, mask, groups);
+    }
 
     SmallVector<int64_t> outSizes(cast<ShapedType>(query.getType()).getShape());
     SmallVector<int64_t> valueSizes(
@@ -2073,11 +2037,19 @@ public:
     Value attention = AttentionOp::create(rewriter, loc, outType, inputs,
                                           SmallVector<Value>{output}, scaleAttr)
                           .getResult()[0];
+    if (groups > 1)
+      attention = unfoldGroupsFromRows(rewriter, loc, attention, groups);
 
-    if (opTy != outType) {
-      attention = tensor::ExpandShapeOp::create(rewriter, loc, opTy, attention,
-                                                reassociation);
-    }
+    // The result has the query shape with the value head size. The result
+    // type may differ in which sizes are static.
+    SmallVector<int64_t> resultShape(queryTy.getShape());
+    resultShape.back() = valueTy.getShape().back();
+    auto resultTy = RankedTensorType::get(resultShape, elementType);
+    if (resultTy.getRank() != 3)
+      attention = tensor::ExpandShapeOp::create(rewriter, loc, resultTy,
+                                                attention, reassociation);
+    if (resultTy != opTy)
+      attention = tensor::CastOp::create(rewriter, loc, opTy, attention);
 
     rewriter.replaceOp(op, attention);
 

@@ -13,6 +13,7 @@
 #include "torch-mlir/Conversion/TorchOnnxToTorch/Utils.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include <cmath>
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -457,6 +458,22 @@ static Value reshapeToBlockShape(ConversionPatternRewriter &rewriter,
       value, Torch::toIntListConstruct(rewriter, loc, {rows, columns}));
 }
 
+/// Returns the shifts [0, bits, 2 * bits, ...] of the 8 / bits values that one
+/// ui8 holds, lowest bits first, as a ui8 tensor.
+static Value createShiftAmounts(ConversionPatternRewriter &rewriter,
+                                Location loc, int64_t bits) {
+  int64_t valuesPerByte = 8 / bits;
+  SmallVector<APInt> shiftValues;
+  for (int64_t i = 0; i < valuesPerByte; ++i)
+    shiftValues.push_back(APInt(8, i * bits));
+  return Torch::ValueTensorLiteralOp::create(
+      rewriter, loc,
+      DenseElementsAttr::get(
+          RankedTensorType::get({valuesPerByte},
+                                rewriter.getIntegerType(8, /*isSigned=*/false)),
+          shiftValues));
+}
+
 /// Unpacks `packed`, whose ui8 elements each hold 8 / bits values of `bits`
 /// bits along the last dimension, lowest bits first, into one ui8 element per
 /// value. The last dimension grows by 8 / bits:
@@ -480,13 +497,7 @@ static Value unpackLastDimension(ConversionPatternRewriter &rewriter,
       rewriter.getType<Torch::ValueTensorType>(expandedSizes, uint8), packed,
       minusOne);
 
-  SmallVector<APInt> shiftValues;
-  for (int64_t i = 0; i < valuesPerByte; ++i)
-    shiftValues.push_back(APInt(8, i * bits));
-  Value shifts = Torch::ValueTensorLiteralOp::create(
-      rewriter, loc,
-      DenseElementsAttr::get(RankedTensorType::get({valuesPerByte}, uint8),
-                             shiftValues));
+  Value shifts = createShiftAmounts(rewriter, loc, bits);
   expandedSizes.back() = valuesPerByte;
   auto valuesType =
       rewriter.getType<Torch::ValueTensorType>(expandedSizes, uint8);
@@ -502,6 +513,48 @@ static Value unpackLastDimension(ConversionPatternRewriter &rewriter,
   return Torch::AtenFlattenUsingIntsOp::create(
       rewriter, loc, rewriter.getType<Torch::ValueTensorType>(sizes, uint8),
       values, minusTwo, minusOne);
+}
+
+/// Packs `values`, one ui8 element per value of `bits` bits, into 8 / bits
+/// values per ui8 along the last dimension, lowest bits first. This is the
+/// inverse of unpackLastDimension:
+///   OR over i of values[..., (8 / bits) * j + i] << (i * bits)
+static Value packLastDimension(ConversionPatternRewriter &rewriter,
+                               Location loc, Value values, int64_t bits) {
+  assert(llvm::is_contained({2, 4, 8}, bits) && "expected 2, 4 or 8 bits");
+  // 8-bit values already take one byte each.
+  if (bits == 8)
+    return values;
+  auto uint8 = rewriter.getIntegerType(8, /*isSigned=*/false);
+  int64_t valuesPerByte = 8 / bits;
+  SmallVector<int64_t> sizes(
+      cast<Torch::ValueTensorType>(values.getType()).getSizes());
+  assert(sizes.back() != Torch::kUnknownSize &&
+         "expected a static last dimension");
+  sizes.back() /= valuesPerByte;
+  SmallVector<int64_t> groupedSizes(sizes);
+  groupedSizes.push_back(valuesPerByte);
+  auto groupedType =
+      rewriter.getType<Torch::ValueTensorType>(groupedSizes, uint8);
+  Value minusOne = Torch::ConstantIntOp::create(rewriter, loc, -1);
+  Value grouped = Torch::AtenUnflattenIntOp::create(
+      rewriter, loc, groupedType, values, minusOne,
+      Torch::toIntListConstruct(rewriter, loc, {sizes.back(), valuesPerByte}));
+
+  Value shifts = createShiftAmounts(rewriter, loc, bits);
+  Value shifted = Torch::AtenBitwiseLeftShiftTensorOp::create(
+      rewriter, loc, groupedType, grouped, shifts);
+  auto packedType = rewriter.getType<Torch::ValueTensorType>(sizes, uint8);
+  auto selectValue = [&](int64_t i) -> Value {
+    return Torch::AtenSelectIntOp::create(
+        rewriter, loc, packedType, shifted, minusOne,
+        Torch::ConstantIntOp::create(rewriter, loc, i));
+  };
+  Value packed = selectValue(0);
+  for (int64_t i = 1; i < valuesPerByte; ++i)
+    packed = Torch::AtenBitwiseOrTensorOp::create(rewriter, loc, packedType,
+                                                  packed, selectValue(i));
+  return packed;
 }
 
 /// Returns the dequantized [N, paddedK] weight of MatMulNBits:
@@ -683,6 +736,1439 @@ createRMSNormWithInvStdVar(ConversionPatternRewriter &rewriter, Location loc,
   Value output =
       Torch::AtenMulTensorOp::create(rewriter, loc, xType, normalized, scale);
   return {output, invStdVar};
+}
+
+namespace {
+
+/// Positions of the com.microsoft.GroupQueryAttention inputs.
+enum class GqaInput : unsigned {
+  Query,
+  Key,
+  Value,
+  PastKey,
+  PastValue,
+  SeqlensK,
+  TotalSequenceLength,
+  CosCache,
+  SinCache,
+  PositionIds,
+  AttentionBias,
+  HeadSink,
+  KScale,
+  VScale,
+  QNormWeight,
+  KNormWeight,
+  /// The number of inputs.
+  Count,
+};
+
+/// Positions of the com.microsoft.GroupQueryAttention outputs.
+enum class GqaOutput : unsigned {
+  Output,
+  PresentKey,
+  PresentValue,
+  OutputQk,
+  /// The number of outputs.
+  Count,
+};
+
+/// The scores that output_qk returns, as onnxruntime's qk_output selects them.
+enum class GqaQkOutput : int64_t { None, BeforeSoftmax, AfterSoftmax };
+
+/// What matchGroupQueryAttention extracts from a supported
+/// GroupQueryAttention op. Attributes are read as the onnxruntime CPU kernel
+/// reads them. Absent optional inputs and outputs are null, and so are the
+/// k_scale and v_scale of an unquantized cache, which onnxruntime ignores.
+struct GqaInfo {
+  int64_t numHeads;
+  int64_t kvNumHeads;
+  /// The score scale, or 0 for 1 / sqrt(head_size).
+  float scale;
+  /// The cap of the scores, or 0 for none.
+  float softcap;
+  bool doRotary;
+  bool rotaryInterleaved;
+  bool smoothSoftmax;
+  bool causal;
+  /// The window of a causal local attention, or 0 for none.
+  int64_t localWindowSize;
+  /// Whether sliding_window_cache keeps the caches at the past capacity.
+  bool windowed;
+  GqaQkOutput qkOutput;
+  /// 0 for a float cache, else the bits of its quantized values.
+  int64_t kvCacheBitWidth;
+  bool perChannel;
+
+  Value query;
+  Value key;
+  Value value;
+  Value pastKey;
+  Value pastValue;
+  Value seqlensK;
+  Value totalSequenceLength;
+  Value cosCache;
+  Value sinCache;
+  Value positionIds;
+  Value attentionBias;
+  Value headSink;
+  Value kScale;
+  Value vScale;
+
+  Torch::ValueTensorType outputType;
+  Torch::ValueTensorType presentKeyType;
+  Torch::ValueTensorType presentValueType;
+  Torch::ValueTensorType qkType;
+
+  /// The float type of query, key, value and the outputs.
+  Type dtype;
+  /// The element type of the caches: dtype, si8, or ui8 holding two 4-bit
+  /// values.
+  Type cacheDtype;
+  int64_t headSize;
+  /// The cache elements per head: head_size, or head_size / 2 for two 4-bit
+  /// values per ui8.
+  int64_t storedHeadSize;
+  /// Static sizes, or kUnknownSize: the batch and sequence of the query, and
+  /// the rows of the past and present caches.
+  int64_t batch;
+  int64_t seqLen;
+  int64_t pastLen;
+  int64_t presentLen;
+  /// Whether query holds Q, K and V, which onnxruntime detects by an absent
+  /// key.
+  bool packed;
+  /// Whether key and value hold no tokens, so that attention reads the past
+  /// cache alone.
+  bool sharedKv;
+};
+
+} // namespace
+
+/// Returns a `!torch.list<int>` of `values`.
+static Value createIntList(ImplicitLocOpBuilder &b, ArrayRef<Value> values) {
+  return Torch::PrimListConstructOp::create(
+      b, Torch::ListType::get(Torch::IntType::get(b.getContext())), values);
+}
+
+/// Returns the type of `x` with its sizes replaced by `sizes`.
+static Torch::ValueTensorType getTypeWithSizes(Value x,
+                                               ArrayRef<int64_t> sizes) {
+  return Torch::ValueTensorType::get(
+      x.getContext(), sizes,
+      cast<Torch::ValueTensorType>(x.getType()).getOptionalDtype());
+}
+
+/// Views the 1-D tensor `vector` with `rank` dimensions, all of size 1 except
+/// `dim`, so that it broadcasts along `dim` only.
+static Value viewAlongDim(ConversionPatternRewriter &rewriter, Location loc,
+                          Value vector, int64_t dim, int64_t rank) {
+  SmallVector<int64_t> sizes(rank, 1);
+  SmallVector<int64_t> shape(rank, 1);
+  sizes[dim] = cast<Torch::ValueTensorType>(vector.getType()).getSizes()[0];
+  shape[dim] = -1;
+  return Torch::AtenViewOp::create(
+      rewriter, loc, getTypeWithSizes(vector, sizes), vector,
+      Torch::toIntListConstruct(rewriter, loc, shape));
+}
+
+/// Returns [0, 1, ..., length - 1] as si64.
+static Value createRange(ConversionPatternRewriter &rewriter, Location loc,
+                         Value length, int64_t staticLength) {
+  // arange of an int length is si64 by default.
+  Value none = Torch::ConstantNoneOp::create(rewriter, loc);
+  return Torch::AtenArangeOp::create(
+      rewriter, loc,
+      rewriter.getType<Torch::ValueTensorType>(
+          ArrayRef<int64_t>{staticLength},
+          rewriter.getIntegerType(64, /*isSigned=*/true)),
+      length, none, none, none, none);
+}
+
+/// Returns [0, 1, ..., length - 1] as si64, viewed along `dim` of a
+/// rank-`rank` tensor.
+static Value createIndexRange(ConversionPatternRewriter &rewriter, Location loc,
+                              Value length, int64_t staticLength, int64_t dim,
+                              int64_t rank) {
+  return viewAlongDim(rewriter, loc,
+                      createRange(rewriter, loc, length, staticLength), dim,
+                      rank);
+}
+
+/// Returns `x[..., start:end]` along `dim`, whose static size is `size`.
+static Value createSlice(ConversionPatternRewriter &rewriter, Location loc,
+                         Value x, int64_t dim, Value start, Value end,
+                         int64_t size) {
+  SmallVector<int64_t> sizes(
+      cast<Torch::ValueTensorType>(x.getType()).getSizes());
+  sizes[dim] = size;
+  Value dimV = Torch::ConstantIntOp::create(rewriter, loc, dim);
+  Value step = Torch::ConstantIntOp::create(rewriter, loc, 1);
+  return Torch::AtenSliceTensorOp::create(
+      rewriter, loc, getTypeWithSizes(x, sizes), x, dimV, start, end, step);
+}
+
+/// Returns `x` of shape [B, S, numHeads * headSize] as
+/// [B, numHeads, S, headSize].
+static Value splitHeads(ConversionPatternRewriter &rewriter, Location loc,
+                        Value x, int64_t numHeads, int64_t headSize) {
+  ImplicitLocOpBuilder b(loc, rewriter);
+  ArrayRef<int64_t> sizes =
+      cast<Torch::ValueTensorType>(x.getType()).getSizes();
+  // The hidden values in dim 2 unflatten into the heads, which stay in dim 2.
+  Value headDim = Torch::ConstantIntOp::create(b, 2);
+  Value headSizes =
+      Torch::toIntListConstruct(rewriter, loc, {numHeads, headSize});
+  Value heads = Torch::AtenUnflattenIntOp::create(
+      b, getTypeWithSizes(x, {sizes[0], sizes[1], numHeads, headSize}), x,
+      headDim, headSizes);
+  Value sequenceDim = Torch::ConstantIntOp::create(b, 1);
+  return Torch::AtenTransposeIntOp::create(
+      b, getTypeWithSizes(x, {sizes[0], numHeads, sizes[1], headSize}), heads,
+      sequenceDim, headDim);
+}
+
+/// Returns `x` of shape [B, numHeads, S, headSize] as
+/// [B, S, numHeads * headSize].
+static Value mergeHeads(ConversionPatternRewriter &rewriter, Location loc,
+                        Value x) {
+  ImplicitLocOpBuilder b(loc, rewriter);
+  ArrayRef<int64_t> sizes =
+      cast<Torch::ValueTensorType>(x.getType()).getSizes();
+  // Swaps the heads in dim 1 with the sequence in dim 2, then flattens the
+  // heads with the head size.
+  Value dim1 = Torch::ConstantIntOp::create(b, 1);
+  Value dim2 = Torch::ConstantIntOp::create(b, 2);
+  Value transposed = Torch::AtenTransposeIntOp::create(
+      b, getTypeWithSizes(x, {sizes[0], sizes[2], sizes[1], sizes[3]}), x, dim1,
+      dim2);
+  Value dim3 = Torch::ConstantIntOp::create(b, 3);
+  return Torch::AtenFlattenUsingIntsOp::create(
+      b, getTypeWithSizes(x, {sizes[0], sizes[2], sizes[1] * sizes[3]}),
+      transposed, dim2, dim3);
+}
+
+/// Returns `x` converted to `dtype`. A null `x` and one that has `dtype`
+/// already are returned as they are.
+static Value convertToDtype(ConversionPatternRewriter &rewriter, Location loc,
+                            Value x, Type dtype) {
+  if (!x || cast<Torch::ValueTensorType>(x.getType()).getDtype() == dtype)
+    return x;
+  return Torch::convertTensorToDtype(rewriter, loc, x, dtype);
+}
+
+/// Quantizes new cache rows like onnxruntime's MlasKVQuantize: x * (1 / scale)
+/// rounded half to even and clamped to the signed `bitWidth`-bit range, where
+/// a zero scale counts as 1. 8-bit values are stored as si8, 4-bit values as
+/// one ui8 per value, biased by 8 as in the packed cache.
+static Value quantizeKvCache(ConversionPatternRewriter &rewriter, Location loc,
+                             Value x, Value scale, int64_t bitWidth) {
+  ImplicitLocOpBuilder b(loc, rewriter);
+  x = convertToDtype(rewriter, loc, x, rewriter.getF32Type());
+  auto scaleType = cast<Torch::ValueTensorType>(scale.getType());
+  // onnxruntime quantizes with a zero scale as with 1.
+  Value isNonZero = Torch::AtenNeScalarOp::create(
+      b, scaleType.getWithSizesAndDtype(scaleType.getSizes(), b.getI1Type()),
+      scale, Torch::ConstantFloatOp::create(b, APFloat(0.0)));
+  Value nonZeroScale = Torch::AtenWhereScalarOtherOp::create(
+      b, scaleType, isNonZero, scale,
+      Torch::ConstantFloatOp::create(b, APFloat(1.0)));
+  Value inverseScale =
+      Torch::AtenReciprocalOp::create(b, scaleType, nonZeroScale);
+  auto xType = cast<Torch::ValueTensorType>(x.getType());
+  Value scaled = Torch::AtenMulTensorOp::create(b, xType, x, inverseScale);
+  Value rounded = Torch::AtenRoundOp::create(b, xType, scaled);
+  auto [lowest, highest] = createQuantizationBounds(
+      rewriter, loc, rewriter.getIntegerType(bitWidth, /*isSigned=*/true));
+  Value clamped =
+      Torch::AtenClampOp::create(b, xType, rounded, lowest, highest);
+  if (bitWidth == 8)
+    return Torch::convertTensorToDtype(
+        rewriter, loc, clamped, rewriter.getIntegerType(8, /*isSigned=*/true));
+  Value bias = Torch::ConstantFloatOp::create(b, APFloat(8.0));
+  Value alpha = Torch::ConstantIntOp::create(b, 1);
+  Value biased = Torch::AtenAddScalarOp::create(b, xType, clamped, bias, alpha);
+  return Torch::convertTensorToDtype(
+      rewriter, loc, biased, rewriter.getIntegerType(8, /*isSigned=*/false));
+}
+
+/// Dequantizes stored cache values to `dtype`: the stored value, less the
+/// bias of 8 for 4-bit values, times the scale.
+static Value dequantizeKvCache(ConversionPatternRewriter &rewriter,
+                               Location loc, Value stored, Value scale,
+                               int64_t bitWidth, Type dtype) {
+  ImplicitLocOpBuilder b(loc, rewriter);
+  Value x =
+      Torch::convertTensorToDtype(rewriter, loc, stored, rewriter.getF32Type());
+  auto xType = cast<Torch::ValueTensorType>(x.getType());
+  if (bitWidth == 4) {
+    Value bias = Torch::ConstantFloatOp::create(b, APFloat(8.0));
+    Value alpha = Torch::ConstantIntOp::create(b, 1);
+    x = Torch::AtenSubScalarOp::create(b, xType, x, bias, alpha);
+  }
+  x = Torch::AtenMulTensorOp::create(b, xType, x, scale);
+  return convertToDtype(rewriter, loc, x, dtype);
+}
+
+/// Returns onnxruntime's windowed-cache length for per-batch lengths `length`:
+///   length - blockSize * ceil(max(length - capacity, 0) / blockSize)
+/// The cache drops blockSize = capacity - local_window_size + 1 rows at a time
+/// once it is full, so that it compacts only every blockSize steps.
+static Value getWindowedCacheLength(ConversionPatternRewriter &rewriter,
+                                    Location loc, Value length, Value capacity,
+                                    Value blockSize, Value blockSizeMinusOne) {
+  ImplicitLocOpBuilder b(loc, rewriter);
+  auto type = cast<Torch::ValueTensorType>(length.getType());
+  Value one = Torch::ConstantIntOp::create(b, 1);
+  Value excess = Torch::AtenSubScalarOp::create(b, type, length, capacity, one);
+  Value overflow = Torch::AtenClampMinOp::create(
+      b, type, excess, Torch::ConstantIntOp::create(b, 0));
+  Value rounded =
+      Torch::AtenAddScalarOp::create(b, type, overflow, blockSizeMinusOne, one);
+  Value blocks =
+      Torch::AtenFloorDivideScalarOp::create(b, type, rounded, blockSize);
+  Value dropped = Torch::AtenMulScalarOp::create(b, type, blocks, blockSize);
+  return Torch::AtenSubTensorOp::create(b, type, length, dropped, one);
+}
+
+/// Returns whether the sizes `a` and `b` can be equal, where kUnknownSize
+/// matches any size.
+static bool areCompatibleSizes(int64_t a, int64_t b) {
+  return a == Torch::kUnknownSize || b == Torch::kUnknownSize || a == b;
+}
+
+/// Returns whether the sizes `a` and `b` are both static and `a` is smaller.
+static bool isKnownLess(int64_t a, int64_t b) {
+  return a != Torch::kUnknownSize && b != Torch::kUnknownSize && a < b;
+}
+
+/// Returns whether `type` has a dtype and sizes compatible with `sizes`, where
+/// kUnknownSize matches any size.
+static bool hasShapeAndDtype(Torch::ValueTensorType type,
+                             ArrayRef<int64_t> sizes, Type dtype) {
+  return type.hasSizes() && type.getOptionalDtype() == dtype &&
+         succeeded(verifyCompatibleShape(
+             Torch::makeShapeLLVMCompatible(sizes),
+             Torch::makeShapeLLVMCompatible(type.getSizes())));
+}
+
+/// Binds and verifies the inputs, outputs and attributes of a
+/// GroupQueryAttention op. Matching does not create IR.
+static FailureOr<GqaInfo>
+matchGroupQueryAttention(OpBinder binder, ConversionPatternRewriter &rewriter) {
+  Operation *op = binder.op;
+  GqaInfo info;
+  int64_t doRotary, rotaryInterleaved, smoothSoftmax, causal,
+      slidingWindowCache, qkOutput;
+  std::string keyQuantType, valueQuantType;
+  if (binder.s64IntegerAttr(info.numHeads, "num_heads", 0) ||
+      binder.s64IntegerAttr(info.kvNumHeads, "kv_num_heads", 0) ||
+      binder.f32FloatAttr(info.scale, "scale", 0.0f) ||
+      binder.f32FloatAttr(info.softcap, "softcap", 0.0f) ||
+      binder.s64IntegerAttr(doRotary, "do_rotary", 0) ||
+      binder.s64IntegerAttr(rotaryInterleaved, "rotary_interleaved", 0) ||
+      binder.s64IntegerAttr(smoothSoftmax, "smooth_softmax", 0) ||
+      binder.s64IntegerAttr(causal, "causal", 1) ||
+      binder.s64IntegerAttr(info.localWindowSize, "local_window_size", -1) ||
+      binder.s64IntegerAttr(slidingWindowCache, "sliding_window_cache", 0) ||
+      binder.s64IntegerAttr(qkOutput, "qk_output", 0) ||
+      binder.customOpNameStringAttr(keyQuantType, "k_quant_type", "NONE") ||
+      binder.customOpNameStringAttr(valueQuantType, "v_quant_type", "NONE") ||
+      binder.s64IntegerAttr(info.kvCacheBitWidth, "kv_cache_bit_width", 0))
+    return rewriter.notifyMatchFailure(op, "op attributes bind failure");
+  // onnxruntime enables these flags only for the value 1.
+  info.doRotary = doRotary == 1;
+  info.rotaryInterleaved = rotaryInterleaved == 1;
+  info.smoothSoftmax = smoothSoftmax == 1;
+  info.windowed = slidingWindowCache == 1;
+
+  int64_t numHeads = info.numHeads;
+  int64_t kvNumHeads = info.kvNumHeads;
+  if (numHeads <= 0 || kvNumHeads <= 0 || numHeads % kvNumHeads != 0)
+    return rewriter.notifyMatchFailure(
+        op, "expected positive num_heads and kv_num_heads, with num_heads a "
+            "multiple of kv_num_heads");
+  if (causal != 0 && causal != 1)
+    return rewriter.notifyMatchFailure(op, "expected causal to be 0 or 1");
+  info.causal = causal == 1;
+  // A negative local_window_size means no window, like the default -1.
+  if (info.localWindowSize == 0 || (!info.causal && info.localWindowSize != -1))
+    return rewriter.notifyMatchFailure(
+        op, "expected local_window_size to be -1, or nonzero with causal 1");
+  info.localWindowSize = std::max<int64_t>(info.localWindowSize, 0);
+  if (qkOutput < 0 || qkOutput > 2)
+    return rewriter.notifyMatchFailure(op, "expected qk_output 0, 1 or 2");
+  info.qkOutput = static_cast<GqaQkOutput>(qkOutput);
+  // onnxruntime reads the quantization types case-insensitively and rejects
+  // unknown ones. Its CPU kernel quantizes the cache when k_quant_type is not
+  // NONE, and then requires the same v_quant_type, so a known v_quant_type
+  // also makes k_quant_type known. Otherwise it ignores v_quant_type, k_scale
+  // and v_scale.
+  keyQuantType = StringRef(keyQuantType).upper();
+  valueQuantType = StringRef(valueQuantType).upper();
+  bool quantized = keyQuantType != "NONE";
+  if (!llvm::is_contained({"NONE", "PER_TENSOR", "PER_CHANNEL"},
+                          StringRef(valueQuantType)) ||
+      (quantized && valueQuantType != keyQuantType))
+    return rewriter.notifyMatchFailure(
+        op, "expected k_quant_type and v_quant_type of NONE, PER_TENSOR or "
+            "PER_CHANNEL, the same for a quantized cache");
+  info.perChannel = keyQuantType == "PER_CHANNEL";
+  int64_t bitWidth = info.kvCacheBitWidth;
+  if (quantized ? bitWidth != 4 && bitWidth != 8 : bitWidth != 0)
+    return rewriter.notifyMatchFailure(
+        op, "expected kv_cache_bit_width 4 or 8 for a quantized cache and 0 "
+            "otherwise");
+  if (info.windowed && info.localWindowSize == 0)
+    return rewriter.notifyMatchFailure(
+        op, "expected a positive local_window_size with sliding_window_cache");
+
+  // Inputs are positional, and empty ONNX inputs import as `!torch.none`.
+  if (op->getNumOperands() > static_cast<unsigned>(GqaInput::Count) ||
+      !llvm::all_of(op->getOperandTypes(), [](Type type) {
+        return isa<Torch::NoneType, Torch::ValueTensorType>(type);
+      }))
+    return rewriter.notifyMatchFailure(
+        op, "expected at most 16 inputs, each a tensor or absent");
+  auto getInput = [&](GqaInput input) -> Value {
+    unsigned index = static_cast<unsigned>(input);
+    if (index >= op->getNumOperands() ||
+        isa<Torch::NoneType>(op->getOperand(index).getType()))
+      return {};
+    return op->getOperand(index);
+  };
+  info.query = getInput(GqaInput::Query);
+  info.key = getInput(GqaInput::Key);
+  info.value = getInput(GqaInput::Value);
+  info.pastKey = getInput(GqaInput::PastKey);
+  info.pastValue = getInput(GqaInput::PastValue);
+  info.seqlensK = getInput(GqaInput::SeqlensK);
+  info.totalSequenceLength = getInput(GqaInput::TotalSequenceLength);
+  info.cosCache = getInput(GqaInput::CosCache);
+  info.sinCache = getInput(GqaInput::SinCache);
+  info.positionIds = getInput(GqaInput::PositionIds);
+  info.attentionBias = getInput(GqaInput::AttentionBias);
+  info.headSink = getInput(GqaInput::HeadSink);
+  if (quantized) {
+    info.kScale = getInput(GqaInput::KScale);
+    info.vScale = getInput(GqaInput::VScale);
+  }
+  if (!info.query || !info.seqlensK || !info.totalSequenceLength)
+    return rewriter.notifyMatchFailure(
+        op, "expected query, seqlens_k and total_sequence_length");
+  if (!info.key != !info.value)
+    return rewriter.notifyMatchFailure(
+        op, "expected key and value to be both present or both absent");
+  if (!info.pastKey != !info.pastValue)
+    return rewriter.notifyMatchFailure(
+        op, "expected past_key and past_value to be both present or both "
+            "absent");
+  if (!info.cosCache != !info.sinCache || (info.doRotary && !info.cosCache))
+    return rewriter.notifyMatchFailure(
+        op, "expected cos_cache and sin_cache to be both present or both "
+            "absent, and present when do_rotary is set");
+  if (getInput(GqaInput::QNormWeight) || getInput(GqaInput::KNormWeight))
+    return rewriter.notifyMatchFailure(
+        op, "unsupported: q_norm_weight and k_norm_weight, which onnxruntime "
+            "honors only on CUDA and WebGPU");
+  if (quantized && (!info.kScale || !info.vScale))
+    return rewriter.notifyMatchFailure(
+        op, "expected k_scale and v_scale for a quantized cache");
+  // onnxruntime registers f32 scales only, also for the ones it ignores.
+  for (GqaInput input : {GqaInput::KScale, GqaInput::VScale}) {
+    Value scale = getInput(input);
+    if (scale &&
+        !isa_and_nonnull<Float32Type>(
+            cast<Torch::ValueTensorType>(scale.getType()).getOptionalDtype()))
+      return rewriter.notifyMatchFailure(op,
+                                         "expected f32 k_scale and v_scale");
+  }
+  // onnxruntime registers int32 lengths only.
+  Type si32 = rewriter.getIntegerType(32, /*isSigned=*/true);
+  for (Value length : {info.seqlensK, info.totalSequenceLength}) {
+    auto type = cast<Torch::ValueTensorType>(length.getType());
+    if (!type.hasSizes() || type.getOptionalDtype() != si32)
+      return rewriter.notifyMatchFailure(
+          op, "expected si32 seqlens_k and total_sequence_length of known "
+              "rank");
+  }
+
+  auto queryType = cast<Torch::ValueTensorType>(info.query.getType());
+  if (!queryType.hasSizes() || queryType.getSizes().size() != 3 ||
+      queryType.getSizes()[2] == Torch::kUnknownSize ||
+      !isa_and_nonnull<Float32Type, Float16Type, BFloat16Type>(
+          queryType.getOptionalDtype()))
+    return rewriter.notifyMatchFailure(
+        op, "expected a float query of shape [batch, sequence, static hidden]");
+  info.dtype = queryType.getDtype();
+  info.batch = queryType.getSizes()[0];
+  info.seqLen = queryType.getSizes()[1];
+  int64_t batch = info.batch;
+  int64_t seqLen = info.seqLen;
+  int64_t queryHidden = queryType.getSizes()[2];
+  info.packed = !info.key;
+  int64_t headsInQuery = info.packed ? numHeads + 2 * kvNumHeads : numHeads;
+  if (queryHidden % headsInQuery != 0)
+    return rewriter.notifyMatchFailure(
+        op, "expected the query hidden size to be a multiple of the heads it "
+            "holds");
+  info.headSize = queryHidden / headsInQuery;
+  if (info.headSize % 8 != 0)
+    return rewriter.notifyMatchFailure(
+        op, "expected a head size that is a multiple of 8");
+  // Without a past cache, total_sequence_length is the sequence length.
+  int64_t totalSeqLen = info.pastKey ? Torch::kUnknownSize : seqLen;
+  // onnxruntime checks the rotary caches whenever they are given. It rotates
+  // twice the cos_cache width, a multiple of 16 values of a head size that is
+  // a multiple of 16, and needs a cache row for each of the
+  // total_sequence_length positions. The width gives the rotary dim, so it
+  // must be static.
+  if (info.cosCache) {
+    auto cosCacheType = cast<Torch::ValueTensorType>(info.cosCache.getType());
+    auto sinCacheType = cast<Torch::ValueTensorType>(info.sinCache.getType());
+    auto isSupportedRotaryCache = [&]() {
+      if (!hasShapeAndDtype(cosCacheType,
+                            {Torch::kUnknownSize, Torch::kUnknownSize},
+                            info.dtype) ||
+          !hasShapeAndDtype(sinCacheType, cosCacheType.getSizes(), info.dtype))
+        return false;
+      int64_t width = cosCacheType.getSizes()[1];
+      return info.headSize % 16 == 0 && width != Torch::kUnknownSize &&
+             width != 0 && width % 8 == 0 && 2 * width <= info.headSize &&
+             !isKnownLess(cosCacheType.getSizes()[0], totalSeqLen);
+    };
+    if (!isSupportedRotaryCache())
+      return rewriter.notifyMatchFailure(
+          op, "expected a head size that is a multiple of 16, and cos_cache "
+              "and sin_cache of the query dtype and shape [at least "
+              "total_sequence_length, a nonzero multiple of 8 up to head_size "
+              "/ 2]");
+  }
+  // seqlens_k holds one length per batch entry, possibly with unit
+  // dimensions, and total_sequence_length one length, as a scalar or a 1-D
+  // tensor.
+  ArrayRef<int64_t> seqlensSizes =
+      cast<Torch::ValueTensorType>(info.seqlensK.getType()).getSizes();
+  if (seqlensSizes.empty() ||
+      !llvm::all_of(seqlensSizes,
+                    [&](int64_t size) {
+                      return areCompatibleSizes(size, 1) ||
+                             areCompatibleSizes(size, batch);
+                    }) ||
+      !areCompatibleSizes(*Torch::getTensorNumel(info.seqlensK), batch) ||
+      *Torch::getTensorRank(info.totalSequenceLength) > 1 ||
+      !areCompatibleSizes(*Torch::getTensorNumel(info.totalSequenceLength), 1))
+    return rewriter.notifyMatchFailure(
+        op, "expected seqlens_k of shape [batch] with optional unit "
+            "dimensions, and a total_sequence_length scalar or 1-D tensor "
+            "with one element");
+  int64_t kvSeqLen = seqLen;
+  if (!info.packed) {
+    auto keyType = cast<Torch::ValueTensorType>(info.key.getType());
+    auto valueType = cast<Torch::ValueTensorType>(info.value.getType());
+    SmallVector<int64_t> kvSizes{batch, Torch::kUnknownSize,
+                                 kvNumHeads * info.headSize};
+    if (!hasShapeAndDtype(keyType, kvSizes, info.dtype) ||
+        !hasShapeAndDtype(valueType, kvSizes, info.dtype) ||
+        !areCompatibleSizes(keyType.getSizes()[1], valueType.getSizes()[1]))
+      return rewriter.notifyMatchFailure(
+          op, "expected key and value of the query dtype and shape [batch, "
+              "sequence, kv_num_heads * head_size]");
+    kvSeqLen = keyType.getSizes()[1];
+  }
+  info.sharedKv = kvSeqLen == 0;
+  if (!info.sharedKv && !areCompatibleSizes(kvSeqLen, seqLen))
+    return rewriter.notifyMatchFailure(
+        op, "expected key and query of the same sequence length, or an empty "
+            "key");
+  if (info.sharedKv && (!info.pastKey || info.windowed))
+    return rewriter.notifyMatchFailure(
+        op, "expected a past cache and no sliding_window_cache with an empty "
+            "key");
+
+  // Outputs are positional too, and omitted ones import as `!torch.none`.
+  if (op->getNumResults() > static_cast<unsigned>(GqaOutput::Count) ||
+      !llvm::all_of(op->getResultTypes(), [](Type type) {
+        return isa<Torch::NoneType, Torch::ValueTensorType>(type);
+      }))
+    return rewriter.notifyMatchFailure(op, "expected at most 4 tensor outputs");
+  auto getResultType = [&](GqaOutput output) -> Torch::ValueTensorType {
+    unsigned index = static_cast<unsigned>(output);
+    if (index >= op->getNumResults())
+      return {};
+    return dyn_cast<Torch::ValueTensorType>(op->getResult(index).getType());
+  };
+  info.outputType = getResultType(GqaOutput::Output);
+  info.presentKeyType = getResultType(GqaOutput::PresentKey);
+  info.presentValueType = getResultType(GqaOutput::PresentValue);
+  info.qkType = getResultType(GqaOutput::OutputQk);
+  if (!info.outputType ||
+      !hasShapeAndDtype(info.outputType,
+                        {batch, seqLen, numHeads * info.headSize}, info.dtype))
+    return rewriter.notifyMatchFailure(
+        op, "expected an output of the query dtype and shape [batch, "
+            "sequence, num_heads * head_size]");
+  if (!info.presentKeyType != !info.presentValueType)
+    return rewriter.notifyMatchFailure(
+        op, "expected present_key and present_value to be both present or "
+            "both absent");
+  if ((info.qkOutput == GqaQkOutput::None) != !info.qkType)
+    return rewriter.notifyMatchFailure(
+        op, "expected output_qk exactly when qk_output is set");
+  if (info.qkType &&
+      !hasShapeAndDtype(info.qkType, {batch, numHeads, seqLen, totalSeqLen},
+                        info.dtype))
+    return rewriter.notifyMatchFailure(
+        op, "expected an output_qk of the query dtype and shape [batch, "
+            "num_heads, sequence, total_sequence_length]");
+  if ((quantized || info.windowed) && !info.presentKeyType)
+    return rewriter.notifyMatchFailure(
+        op, "expected present_key and present_value for a quantized or "
+            "windowed cache");
+
+  // Quantized caches store int8 values, or two int4 values per ui8.
+  info.cacheDtype = info.dtype;
+  info.storedHeadSize = info.headSize;
+  if (quantized) {
+    info.cacheDtype = rewriter.getIntegerType(8, /*isSigned=*/bitWidth == 8);
+    info.storedHeadSize = info.headSize * bitWidth / 8;
+  }
+  auto isCache = [&](Torch::ValueTensorType type, int64_t length) {
+    return hasShapeAndDtype(type,
+                            {batch, kvNumHeads, length, info.storedHeadSize},
+                            info.cacheDtype);
+  };
+  // Unpacking the 4-bit values of a past cache needs their static packed size.
+  auto isPastCache = [&](Value cache) {
+    auto type = cast<Torch::ValueTensorType>(cache.getType());
+    return isCache(type, Torch::kUnknownSize) &&
+           (bitWidth != 4 || type.getSizes()[3] != Torch::kUnknownSize);
+  };
+  // The present caches hold max(total_sequence_length, past length) rows.
+  if ((info.pastKey &&
+       (!isPastCache(info.pastKey) || !isPastCache(info.pastValue))) ||
+      (info.presentKeyType && (!isCache(info.presentKeyType, totalSeqLen) ||
+                               !isCache(info.presentValueType, totalSeqLen))))
+    return rewriter.notifyMatchFailure(
+        op, "expected past and present caches of shape [batch, kv_num_heads, "
+            "sequence, head_size], int8 or packed int4 when quantized");
+  // Both sides of a cache have the same length, of which the static one is
+  // kept.
+  info.pastLen = info.presentLen = Torch::kUnknownSize;
+  int64_t pastValueLen = Torch::kUnknownSize;
+  int64_t presentValueLen = Torch::kUnknownSize;
+  if (info.pastKey) {
+    info.pastLen =
+        cast<Torch::ValueTensorType>(info.pastKey.getType()).getSizes()[2];
+    pastValueLen =
+        cast<Torch::ValueTensorType>(info.pastValue.getType()).getSizes()[2];
+  }
+  if (info.presentKeyType) {
+    info.presentLen = info.presentKeyType.getSizes()[2];
+    presentValueLen = info.presentValueType.getSizes()[2];
+  }
+  if (!areCompatibleSizes(info.pastLen, pastValueLen) ||
+      !areCompatibleSizes(info.presentLen, presentValueLen))
+    return rewriter.notifyMatchFailure(
+        op, "expected past and present caches of equal length per side");
+  if (info.pastLen == Torch::kUnknownSize)
+    info.pastLen = pastValueLen;
+  if (info.presentLen == Torch::kUnknownSize)
+    info.presentLen = presentValueLen;
+  // onnxruntime keeps the past rows, and a present cache longer than the past
+  // one holds total_sequence_length = past rows + new rows.
+  if (isKnownLess(info.presentLen, info.pastLen) ||
+      (!info.windowed && isKnownLess(info.pastLen, info.presentLen) &&
+       kvSeqLen != Torch::kUnknownSize &&
+       info.presentLen != info.pastLen + kvSeqLen))
+    return rewriter.notifyMatchFailure(
+        op, "expected present caches as long as the past ones, or longer by "
+            "the key length");
+  // Attention reads total_sequence_length rows, which a growing present cache
+  // holds exactly, and which output_qk and attention_bias span.
+  int64_t attendedLen =
+      !info.windowed && isKnownLess(info.pastLen, info.presentLen)
+          ? info.presentLen
+          : Torch::kUnknownSize;
+  if (info.qkType &&
+      (isKnownLess(info.presentLen, info.qkType.getSizes()[3]) ||
+       !areCompatibleSizes(attendedLen, info.qkType.getSizes()[3])))
+    return rewriter.notifyMatchFailure(
+        op, "expected an output_qk no longer than the present caches, and as "
+            "long as a growing one");
+  // A windowed cache keeps the capacity of the past cache, and drops
+  // capacity - local_window_size + 1 rows at a time.
+  if (info.windowed && (!info.pastKey || info.qkOutput != GqaQkOutput::None ||
+                        !areCompatibleSizes(info.presentLen, info.pastLen)))
+    return rewriter.notifyMatchFailure(
+        op, "expected present caches as long as the past ones, and no "
+            "qk_output, with sliding_window_cache");
+  if (info.windowed && isKnownLess(info.pastLen, info.localWindowSize))
+    return rewriter.notifyMatchFailure(
+        op, "expected a past capacity of at least local_window_size with "
+            "sliding_window_cache");
+  // onnxruntime moves the rows of a quantized windowed cache in 16-byte
+  // vectors.
+  if (info.windowed && quantized && info.storedHeadSize % 16 != 0)
+    return rewriter.notifyMatchFailure(
+        op, "expected a head size that is a multiple of 16 for an 8-bit, or "
+            "of 32 for a 4-bit, sliding_window_cache");
+  if (quantized) {
+    int64_t scaleSize = info.perChannel ? kvNumHeads * info.headSize : 1;
+    for (Value scale : {info.kScale, info.vScale}) {
+      if (Torch::getTensorNumel(scale) != scaleSize)
+        return rewriter.notifyMatchFailure(
+            op, "expected k_scale and v_scale with one element, or one per KV "
+                "head and channel for PER_CHANNEL");
+    }
+  }
+  if (info.attentionBias) {
+    auto type = cast<Torch::ValueTensorType>(info.attentionBias.getType());
+    auto hasBiasShape = [&](int64_t biasBatch) {
+      return hasShapeAndDtype(
+          type, {biasBatch, Torch::kUnknownSize, seqLen, totalSeqLen},
+          info.dtype);
+    };
+    // Without a window, total_sequence_length is at most the present length.
+    if ((!hasBiasShape(1) && !hasBiasShape(batch)) ||
+        !llvm::is_contained({int64_t(1), numHeads, Torch::kUnknownSize},
+                            type.getSizes()[1]) ||
+        (!info.windowed && isKnownLess(info.presentLen, type.getSizes()[3])) ||
+        !areCompatibleSizes(attendedLen, type.getSizes()[3]))
+      return rewriter.notifyMatchFailure(
+          op, "expected attention_bias of the query dtype and shape [batch or "
+              "1, num_heads or 1, sequence, total_sequence_length]");
+  }
+  if (info.headSink &&
+      !hasShapeAndDtype(cast<Torch::ValueTensorType>(info.headSink.getType()),
+                        {numHeads}, info.dtype))
+    return rewriter.notifyMatchFailure(
+        op, "expected head_sink of the query dtype and shape [num_heads]");
+  if (info.positionIds) {
+    auto type = cast<Torch::ValueTensorType>(info.positionIds.getType());
+    if (!hasShapeAndDtype(type, {batch, Torch::kUnknownSize},
+                          rewriter.getIntegerType(64, /*isSigned=*/true)) ||
+        isKnownLess(type.getSizes()[1], seqLen))
+      return rewriter.notifyMatchFailure(
+          op, "expected int64 position_ids of shape [batch, at least "
+              "sequence]");
+  }
+  return info;
+}
+
+/// Returns attention of `q` over `keys` and `values` with the scores
+/// computed explicitly, for what scaled_dot_product_attention cannot express:
+/// softcap, a softmax sink and output_qk. `valid` masks the scores and `bias`
+/// is added to them when present. Also returns the scores or probabilities
+/// that qk_output selects, or null. Both are computed in `computeDtype` and
+/// returned in the query dtype.
+static std::pair<Value, Value>
+createScoreAttention(ConversionPatternRewriter &rewriter, Location loc,
+                     const GqaInfo &info, Type computeDtype, Value q,
+                     Value keys, Value values, Value valid, Value bias) {
+  ImplicitLocOpBuilder b(loc, rewriter);
+  q = convertToDtype(rewriter, loc, q, computeDtype);
+  keys = convertToDtype(rewriter, loc, keys, computeDtype);
+  values = convertToDtype(rewriter, loc, values, computeDtype);
+  bias = convertToDtype(rewriter, loc, bias, computeDtype);
+  int64_t batch = info.batch;
+  int64_t seqLen = info.seqLen;
+  int64_t numHeads = info.numHeads;
+  int64_t bufferLen =
+      cast<Torch::ValueTensorType>(keys.getType()).getSizes()[2];
+  int64_t kvNumHeads = info.kvNumHeads;
+  Value none = Torch::ConstantNoneOp::create(b);
+  Value one = Torch::ConstantIntOp::create(b, 1);
+  // Query head h reads KV head h / groups. The queries of the groups that
+  // share a KV head are viewed as one sequence of groups * sequence rows, so
+  // that the matmuls read each KV head once instead of a copy per query head.
+  int64_t groups = numHeads / kvNumHeads;
+  int64_t groupedLen =
+      seqLen == Torch::kUnknownSize ? Torch::kUnknownSize : groups * seqLen;
+  // Views [batch, num_heads, sequence, n] as
+  // [batch, kv_num_heads, groups * sequence, n].
+  auto groupQueries = [&](Value x) -> Value {
+    if (groups == 1)
+      return x;
+    int64_t n = cast<Torch::ValueTensorType>(x.getType()).getSizes()[3];
+    Value headDim = Torch::ConstantIntOp::create(b, 1);
+    Value headSizes =
+        Torch::toIntListConstruct(rewriter, loc, {kvNumHeads, groups});
+    Value split = Torch::AtenUnflattenIntOp::create(
+        b, getTypeWithSizes(x, {batch, kvNumHeads, groups, seqLen, n}), x,
+        headDim, headSizes);
+    Value groupDim = Torch::ConstantIntOp::create(b, 2);
+    Value sequenceDim = Torch::ConstantIntOp::create(b, 3);
+    return Torch::AtenFlattenUsingIntsOp::create(
+        b, getTypeWithSizes(x, {batch, kvNumHeads, groupedLen, n}), split,
+        groupDim, sequenceDim);
+  };
+  // The inverse of groupQueries. A dynamic sequence size is kUnknownSize, -1,
+  // which unflatten infers.
+  auto ungroupQueries = [&](Value x) -> Value {
+    if (groups == 1)
+      return x;
+    int64_t n = cast<Torch::ValueTensorType>(x.getType()).getSizes()[3];
+    Value rowDim = Torch::ConstantIntOp::create(b, 2);
+    Value rowSizes = Torch::toIntListConstruct(rewriter, loc, {groups, seqLen});
+    Value split = Torch::AtenUnflattenIntOp::create(
+        b, getTypeWithSizes(x, {batch, kvNumHeads, groups, seqLen, n}), x,
+        rowDim, rowSizes);
+    Value kvHeadDim = Torch::ConstantIntOp::create(b, 1);
+    Value groupDim = Torch::ConstantIntOp::create(b, 2);
+    return Torch::AtenFlattenUsingIntsOp::create(
+        b, getTypeWithSizes(x, {batch, numHeads, seqLen, n}), split, kvHeadDim,
+        groupDim);
+  };
+  auto scoresType = b.getType<Torch::ValueTensorType>(
+      ArrayRef<int64_t>{batch, numHeads, seqLen, bufferLen}, computeDtype);
+  Value rowDim = Torch::ConstantIntOp::create(b, 2);
+  Value channelDim = Torch::ConstantIntOp::create(b, 3);
+  Value keysT = Torch::AtenTransposeIntOp::create(
+      b, getTypeWithSizes(keys, {batch, kvNumHeads, info.headSize, bufferLen}),
+      keys, rowDim, channelDim);
+  Value groupedQ = groupQueries(q);
+  Value groupedScores = Torch::AtenMatmulOp::create(
+      b, getTypeWithSizes(groupedQ, {batch, kvNumHeads, groupedLen, bufferLen}),
+      groupedQ, keysT);
+  Value scores = ungroupQueries(groupedScores);
+  double scale = info.scale != 0.0f
+                     ? info.scale
+                     : 1.0f / std::sqrt(static_cast<float>(info.headSize));
+  scores = Torch::AtenMulScalarOp::create(
+      b, scoresType, scores, Torch::ConstantFloatOp::create(b, APFloat(scale)));
+  if (info.softcap > 0.0f) {
+    Value softcap = Torch::ConstantFloatOp::create(
+        b, APFloat(static_cast<double>(info.softcap)));
+    Value scaled =
+        Torch::AtenDivScalarOp::create(b, scoresType, scores, softcap);
+    scores = Torch::AtenMulScalarOp::create(
+        b, scoresType, Torch::AtenTanhOp::create(b, scoresType, scaled),
+        softcap);
+  }
+  if (bias)
+    scores = Torch::AtenAddTensorOp::create(b, scoresType, scores, bias, one);
+  // onnxruntime reports masked scores as 0.
+  Value qk;
+  if (info.qkOutput == GqaQkOutput::BeforeSoftmax)
+    qk = Torch::AtenWhereScalarOtherOp::create(
+        b, scoresType, valid, scores,
+        Torch::ConstantFloatOp::create(b, APFloat(0.0)));
+  scores = Torch::AtenWhereScalarOtherOp::create(
+      b, scoresType, valid, scores,
+      Torch::ConstantFloatOp::create(
+          b, APFloat::getInf(APFloat::IEEEdouble(), /*Negative=*/true)));
+
+  Value probabilities;
+  if (info.headSink || info.smoothSoftmax) {
+    // A sink adds exp(sink) to the softmax denominator, as a column of the
+    // scores that the probabilities leave out. smooth_softmax is a zero sink.
+    // Subtracting shift = max(row max, sink) keeps the exponentials finite,
+    // also for fully masked rows, whose probabilities become zeros.
+    auto rowType = b.getType<Torch::ValueTensorType>(
+        ArrayRef<int64_t>{batch, numHeads, seqLen, 1}, computeDtype);
+    Value lastDims = Torch::toIntListConstruct(rewriter, loc, {3});
+    Value keepDim = Torch::ConstantBoolOp::create(b, true);
+    Value rowMax =
+        Torch::AtenAmaxOp::create(b, rowType, scores, lastDims, keepDim);
+    Value sink, shift;
+    if (Value headSink =
+            convertToDtype(rewriter, loc, info.headSink, computeDtype)) {
+      sink = viewAlongDim(rewriter, loc, headSink, 1, 4);
+      shift = Torch::AtenMaximumOp::create(b, rowType, rowMax, sink);
+    } else {
+      Value zero = Torch::ConstantFloatOp::create(b, APFloat(0.0));
+      shift = Torch::AtenClampMinOp::create(b, rowType, rowMax, zero);
+    }
+    Value shifted =
+        Torch::AtenSubTensorOp::create(b, scoresType, scores, shift, one);
+    Value exps = Torch::AtenExpOp::create(b, scoresType, shifted);
+    Value sum = Torch::AtenSumDimIntListOp::create(b, rowType, exps, lastDims,
+                                                   keepDim, none);
+    Value shiftedSink =
+        sink ? Value(
+                   Torch::AtenSubTensorOp::create(b, rowType, sink, shift, one))
+             : Value(Torch::AtenNegOp::create(b, rowType, shift));
+    Value sinkExp = Torch::AtenExpOp::create(b, rowType, shiftedSink);
+    Value denominator =
+        Torch::AtenAddTensorOp::create(b, rowType, sum, sinkExp, one);
+    probabilities =
+        Torch::AtenDivTensorOp::create(b, scoresType, exps, denominator);
+  } else {
+    Value lastDim = Torch::ConstantIntOp::create(b, 3);
+    probabilities =
+        Torch::AtenSoftmaxIntOp::create(b, scoresType, scores, lastDim, none);
+  }
+  if (info.qkOutput == GqaQkOutput::AfterSoftmax)
+    qk = probabilities;
+  Value groupedProbabilities = groupQueries(probabilities);
+  Value groupedAttention = Torch::AtenMatmulOp::create(
+      b,
+      getTypeWithSizes(groupedProbabilities,
+                       {batch, kvNumHeads, groupedLen, info.headSize}),
+      groupedProbabilities, values);
+  Value attention = ungroupQueries(groupedAttention);
+  return {convertToDtype(rewriter, loc, attention, info.dtype),
+          convertToDtype(rewriter, loc, qk, info.dtype)};
+}
+
+/// Lowers com.microsoft.GroupQueryAttention as the onnxruntime CPU kernel
+/// computes it. Only the new K and V rows are written into the caches, and the
+/// other rows keep the past contents, as with onnxruntime's shared past and
+/// present buffer. Attention reads one buffer per side: the first
+/// total_sequence_length rows of the cache, or for sliding_window_cache the
+/// resident rows followed by the new ones, and masks the rows that hold no
+/// token of a batch entry.
+static LogicalResult
+convertGroupQueryAttention(OpBinder binder,
+                           ConversionPatternRewriter &rewriter) {
+  FailureOr<GqaInfo> matched = matchGroupQueryAttention(binder, rewriter);
+  if (failed(matched))
+    return failure();
+  const GqaInfo &info = *matched;
+  Operation *op = binder.op;
+  Location loc = binder.getLoc();
+  ImplicitLocOpBuilder b(loc, rewriter);
+  int64_t numHeads = info.numHeads;
+  int64_t kvNumHeads = info.kvNumHeads;
+  int64_t headSize = info.headSize;
+  int64_t bitWidth = info.kvCacheBitWidth;
+  int64_t batch = info.batch;
+  int64_t seqLen = info.seqLen;
+  Type si64 = rewriter.getIntegerType(64, /*isSigned=*/true);
+  Type i1 = rewriter.getI1Type();
+  Value none = Torch::ConstantNoneOp::create(b);
+  Value cstFalse = Torch::ConstantBoolOp::create(b, false);
+  auto createConstant = [&](int64_t value) -> Value {
+    return Torch::ConstantIntOp::create(b, value);
+  };
+  Value zero = createConstant(0);
+  Value one = createConstant(1);
+  Value batchV = Torch::getTensorDimSize(rewriter, info.query, 0);
+  Value seqLenV = Torch::getTensorDimSize(rewriter, info.query, 1);
+  // total_sequence_length as a rank-0 tensor, so that the first-prompt flag
+  // compared from it broadcasts against the batch entries. A 1-D
+  // total_sequence_length may have a dynamic size, which does not broadcast.
+  Value totalSeqLenTensor = info.totalSequenceLength;
+  if (*Torch::getTensorRank(totalSeqLenTensor) != 0)
+    totalSeqLenTensor = Torch::AtenSelectIntOp::create(
+        b, getTypeWithSizes(totalSeqLenTensor, {}), totalSeqLenTensor, zero,
+        zero);
+  // total_sequence_length as an int, read from the host once and only where
+  // a size needs it.
+  Value totalSeqLenV;
+  auto getTotalSeqLen = [&]() -> Value {
+    if (!totalSeqLenV)
+      totalSeqLenV = Torch::AtenItemOp::create(b, b.getType<Torch::IntType>(),
+                                               totalSeqLenTensor);
+    return totalSeqLenV;
+  };
+
+  Value query = info.query, key = info.key, value = info.value;
+  if (info.packed) {
+    int64_t queryEnd = numHeads * headSize;
+    int64_t keyEnd = queryEnd + kvNumHeads * headSize;
+    int64_t valueEnd = keyEnd + kvNumHeads * headSize;
+    Value queryEndV = createConstant(queryEnd);
+    Value keyEndV = createConstant(keyEnd);
+    Value valueEndV = createConstant(valueEnd);
+    query =
+        createSlice(rewriter, loc, info.query, 2, zero, queryEndV, queryEnd);
+    key = createSlice(rewriter, loc, info.query, 2, queryEndV, keyEndV,
+                      keyEnd - queryEnd);
+    value = createSlice(rewriter, loc, info.query, 2, keyEndV, valueEndV,
+                        valueEnd - keyEnd);
+  }
+  Value q = splitHeads(rewriter, loc, query, numHeads, headSize);
+  // A shared KV cache adds no rows.
+  Value k, v;
+  if (!info.sharedKv) {
+    k = splitHeads(rewriter, loc, key, kvNumHeads, headSize);
+    v = splitHeads(rewriter, loc, value, kvNumHeads, headSize);
+  }
+
+  // seqlens_k holds the total length - 1 of each batch entry, possibly with
+  // unit dimensions.
+  Value seqlens = info.seqlensK;
+  if (*Torch::getTensorRank(seqlens) != 1)
+    seqlens = Torch::AtenViewOp::create(
+        b, getTypeWithSizes(seqlens, {batch}), seqlens,
+        Torch::toIntListConstruct(rewriter, loc, {-1}));
+  seqlens = Torch::convertTensorToDtype(rewriter, loc, seqlens, si64);
+  auto perBatchType = cast<Torch::ValueTensorType>(seqlens.getType());
+  // The tokens of each batch entry, including this step.
+  Value totalTokens =
+      Torch::AtenAddScalarOp::create(b, perBatchType, seqlens, one, one);
+  // The tokens that seqlens_k counts before this step. The clamp keeps the
+  // cache indices in bounds for seqlens_k shorter than the sequence.
+  Value cachedTokens = Torch::AtenSubScalarOp::create(
+      b, perBatchType, totalTokens, seqLenV, one);
+  cachedTokens =
+      Torch::AtenClampMinOp::create(b, perBatchType, cachedTokens, zero);
+  // onnxruntime treats a step whose sequence_length equals
+  // total_sequence_length as the first prompt, which follows no cached tokens
+  // whatever seqlens_k holds. A windowed cache counts them from seqlens_k
+  // alone, and only its rotary positions follow the first-prompt rule. Both
+  // are created on first use.
+  Value isFirstPrompt, pastTokens;
+  auto getIsFirstPrompt = [&]() -> Value {
+    if (!isFirstPrompt)
+      isFirstPrompt = Torch::AtenEqScalarOp::create(
+          b, b.getType<Torch::ValueTensorType>(ArrayRef<int64_t>{}, i1),
+          totalSeqLenTensor, seqLenV);
+    return isFirstPrompt;
+  };
+  auto getPastTokens = [&]() -> Value {
+    if (!pastTokens)
+      pastTokens = Torch::AtenWhereScalarSelfOp::create(
+          b, perBatchType, getIsFirstPrompt(), zero, cachedTokens);
+    return pastTokens;
+  };
+
+  if (info.doRotary) {
+    auto positionsType = b.getType<Torch::ValueTensorType>(
+        ArrayRef<int64_t>{batch, seqLen}, si64);
+    Value sequencePositions =
+        createIndexRange(rewriter, loc, seqLenV, seqLen, 1, 2);
+    Value positions;
+    if (info.positionIds) {
+      // On the first prompt (sequence_length == total_sequence_length),
+      // onnxruntime reads only position_ids[0, 0] and counts up from it.
+      Value first = createSlice(
+          rewriter, loc,
+          createSlice(rewriter, loc, info.positionIds, 0, zero, one, 1), 1,
+          zero, one, 1);
+      Value firstPromptPositions = Torch::AtenAddTensorOp::create(
+          b, getTypeWithSizes(first, {1, seqLen}), first, sequencePositions,
+          one);
+      // Later, it reads the first batch * sequence_length positions in
+      // order, also when position_ids is wider than the sequence.
+      Value laterPositions = info.positionIds;
+      if (seqLen == Torch::kUnknownSize ||
+          cast<Torch::ValueTensorType>(laterPositions.getType())
+                  .getSizes()[1] != seqLen) {
+        Value flat = Torch::AtenFlattenUsingIntsOp::create(
+            b, getTypeWithSizes(laterPositions, {Torch::kUnknownSize}),
+            laterPositions, zero, one);
+        Value count =
+            rewriter.createOrFold<Torch::AtenMulIntOp>(loc, batchV, seqLenV);
+        flat = createSlice(rewriter, loc, flat, 0, zero, count,
+                           Torch::kUnknownSize);
+        laterPositions = Torch::AtenViewOp::create(
+            b, positionsType, flat, createIntList(b, {batchV, seqLenV}));
+      }
+      positions =
+          Torch::AtenWhereSelfOp::create(b, positionsType, getIsFirstPrompt(),
+                                         firstPromptPositions, laterPositions);
+    } else {
+      positions = Torch::AtenAddTensorOp::create(
+          b, positionsType, viewAlongDim(rewriter, loc, getPastTokens(), 0, 2),
+          sequencePositions, one);
+    }
+    // A cache narrower than head_size / 2 rotates only the first
+    // 2 * cos_cache.dim(1) values of each head.
+    int64_t cacheWidth =
+        cast<Torch::ValueTensorType>(info.cosCache.getType()).getSizes()[1];
+    Value interleaved = createConstant(info.rotaryInterleaved);
+    Value rotaryDimV = createConstant(2 * cacheWidth);
+    Value rotaryScale = Torch::ConstantFloatOp::create(b, APFloat(1.0));
+    auto rotate = [&](Value x, int64_t heads) -> Value {
+      Value headsV = createConstant(heads);
+      return Torch::OnnxVariantRotaryEmbeddingOp::create(
+          b, x.getType(), x, positions, info.cosCache, info.sinCache,
+          interleaved, /*is_packed_batching=*/zero, headsV, rotaryDimV,
+          rotaryScale);
+    };
+    q = rotate(q, numHeads);
+    if (k)
+      k = rotate(k, kvNumHeads);
+  }
+
+  Value kScale, vScale;
+  if (bitWidth) {
+    SmallVector<int64_t> scaleShape{1, info.perChannel ? kvNumHeads : 1, 1,
+                                    info.perChannel ? headSize : 1};
+    auto viewScale = [&](Value scale) -> Value {
+      return Torch::AtenViewOp::create(
+          b, getTypeWithSizes(scale, scaleShape), scale,
+          Torch::toIntListConstruct(rewriter, loc, scaleShape));
+    };
+    kScale = viewScale(info.kScale);
+    vScale = viewScale(info.vScale);
+    // The new 4-bit values are held one per ui8 until they are written to a
+    // cache.
+    if (k) {
+      k = quantizeKvCache(rewriter, loc, k, kScale, bitWidth);
+      v = quantizeKvCache(rewriter, loc, v, vScale, bitWidth);
+    }
+  }
+  // Attention reads one KV buffer per side. Per batch entry, rows
+  // [0, attentionPast) precede the first query, and the rows from
+  // attentionTotal on hold no token. attentionPast is pastTokens unless the
+  // cache is windowed. With a past cache, the buffers are built as caches in
+  // their stored layout, from which the presents are taken.
+  Value keyBuffer = k, valueBuffer = v;
+  Value keyCache, valueCache;
+  int64_t bufferLen = seqLen;
+  Value bufferLenV = seqLenV;
+  Value attentionPast;
+  Value attentionTotal = totalTokens;
+  // For a windowed cache: the absolute position of buffer row 0, which only
+  // attention_bias reads, and the buffer row of each present row.
+  Value bufferStart, compactIndex;
+  // [0, bufferLen) as si64, for both the buffer rows and the score columns.
+  Value bufferRange;
+  int64_t pastLen = info.pastLen;
+  int64_t presentLen = info.presentLen;
+  // A present cache of sequence_length rows over an empty past cache makes
+  // this step the first prompt, whose buffers hold the new rows alone.
+  bool appendsToEmptyPast = k && !info.windowed && pastLen == 0 &&
+                            seqLen != Torch::kUnknownSize &&
+                            presentLen == seqLen;
+  if (info.pastKey && !appendsToEmptyPast) {
+    Value pastLenV = Torch::getTensorDimSize(rewriter, info.pastKey, 2);
+    // The first row that the new rows overwrite, and the rows that the past
+    // cache lacks.
+    Value writeStart, padRows;
+    if (info.windowed) {
+      // The resident rows hold the latest positions and the new rows follow
+      // them. The present cache drops whole blocks of the oldest rows, which
+      // needs a capacity of at least local_window_size. The matcher checks a
+      // static capacity.
+      Value window = createConstant(info.localWindowSize);
+      if (pastLen == Torch::kUnknownSize) {
+        Value fitsWindow = Torch::AtenGeIntOp::create(b, pastLenV, window);
+        Torch::RuntimeAssertOp::create(
+            b, fitsWindow,
+            b.getStringAttr("expected a past capacity of at least "
+                            "local_window_size with sliding_window_cache"));
+      }
+      Value blockSizeMinusOne =
+          rewriter.createOrFold<Torch::AtenSubIntOp>(loc, pastLenV, window);
+      Value blockSize = rewriter.createOrFold<Torch::AtenAddIntOp>(
+          loc, blockSizeMinusOne, one);
+      Value residentBefore = getWindowedCacheLength(
+          rewriter, loc, cachedTokens, pastLenV, blockSize, blockSizeMinusOne);
+      Value tokensAfter = Torch::AtenAddScalarOp::create(
+          b, perBatchType, cachedTokens, seqLenV, one);
+      Value residentAfter = getWindowedCacheLength(
+          rewriter, loc, tokensAfter, pastLenV, blockSize, blockSizeMinusOne);
+      writeStart = residentBefore;
+      attentionPast = residentBefore;
+      attentionTotal = Torch::AtenAddScalarOp::create(
+          b, perBatchType, residentBefore, seqLenV, one);
+      if (info.attentionBias)
+        bufferStart = Torch::AtenSubTensorOp::create(
+            b, perBatchType, cachedTokens, residentBefore, one);
+      padRows = seqLenV;
+      bufferLen =
+          pastLen == Torch::kUnknownSize || seqLen == Torch::kUnknownSize
+              ? Torch::kUnknownSize
+              : pastLen + seqLen;
+      bufferLenV =
+          rewriter.createOrFold<Torch::AtenAddIntOp>(loc, pastLenV, seqLenV);
+      // Present row r is buffer row r + dropped. The rows past the residents
+      // read a clamped row and hold no token.
+      Value dropped = Torch::AtenSubTensorOp::create(
+          b, perBatchType, attentionTotal, residentAfter, one);
+      Value presentRows =
+          createIndexRange(rewriter, loc, pastLenV, pastLen, 2, 4);
+      auto rowsType = b.getType<Torch::ValueTensorType>(
+          ArrayRef<int64_t>{batch, 1, pastLen, 1}, si64);
+      Value sourceRows = Torch::AtenAddTensorOp::create(
+          b, rowsType, presentRows, viewAlongDim(rewriter, loc, dropped, 0, 4),
+          one);
+      Value lastRow =
+          rewriter.createOrFold<Torch::AtenSubIntOp>(loc, bufferLenV, one);
+      sourceRows =
+          Torch::AtenClampOp::create(b, rowsType, sourceRows, none, lastRow);
+      compactIndex = Torch::AtenExpandOp::create(
+          b,
+          getTypeWithSizes(sourceRows,
+                           {batch, kvNumHeads, pastLen, info.storedHeadSize}),
+          sourceRows,
+          createIntList(b, {batchV, createConstant(kvNumHeads), pastLenV,
+                            createConstant(info.storedHeadSize)}),
+          cstFalse);
+    } else {
+      writeStart = getPastTokens();
+      // The present cache holds max(total_sequence_length, past length)
+      // rows: a growing cache appends, a fixed-capacity one keeps its size.
+      bufferLen = presentLen;
+      if (presentLen != Torch::kUnknownSize)
+        bufferLenV = createConstant(presentLen);
+      else
+        bufferLenV = Torch::PrimMaxIntOp::create(b, getTotalSeqLen(), pastLenV);
+      if (pastLen != presentLen || presentLen == Torch::kUnknownSize)
+        padRows = rewriter.createOrFold<Torch::AtenSubIntOp>(loc, bufferLenV,
+                                                             pastLenV);
+    }
+    // Only the new rows are written, from writeStart of each batch entry on,
+    // so that a backend can update the cache in place. The other rows keep the
+    // past contents, as in onnxruntime's shared past and present buffer. Each
+    // written row is indexed by its batch entry, KV head and buffer row.
+    Value writeIndices;
+    if (k) {
+      // A key of dynamic length may hold no tokens at runtime, which
+      // onnxruntime reads as a shared KV cache. It then writes no row.
+      int64_t newRows = cast<Torch::ValueTensorType>(k.getType()).getSizes()[2];
+      Value newRowsV = Torch::getTensorDimSize(rewriter, k, 2);
+      Value batchIndex = createIndexRange(rewriter, loc, batchV, batch, 0, 3);
+      Value headIndex = createIndexRange(
+          rewriter, loc, createConstant(kvNumHeads), kvNumHeads, 1, 3);
+      Value newRowRange =
+          createIndexRange(rewriter, loc, newRowsV, newRows, 2, 3);
+      Value writeRows = Torch::AtenAddTensorOp::create(
+          b,
+          b.getType<Torch::ValueTensorType>(
+              ArrayRef<int64_t>{batch, 1, newRows}, si64),
+          viewAlongDim(rewriter, loc, writeStart, 0, 3), newRowRange, one);
+      writeIndices = Torch::PrimListConstructOp::create(
+          b,
+          Torch::ListType::get(
+              cast<Torch::BaseTensorType>(writeRows.getType())
+                  .getWithSizesAndDtype(std::nullopt, nullptr)),
+          ValueRange{batchIndex, headIndex, writeRows});
+    }
+    auto bufferType = b.getType<Torch::ValueTensorType>(
+        ArrayRef<int64_t>{batch, kvNumHeads, bufferLen, info.storedHeadSize},
+        info.cacheDtype);
+    // The rows that the past cache lacks are 0 until written.
+    Value fill;
+    if (padRows)
+      fill = bitWidth ? zero
+                      : Value(Torch::ConstantFloatOp::create(b, APFloat(0.0)));
+    auto buildCache = [&](Value past, Value current) -> Value {
+      Value cache = past;
+      if (padRows)
+        cache = Torch::AtenConstantPadNdOp::create(
+            b, bufferType, cache, createIntList(b, {zero, zero, zero, padRows}),
+            fill);
+      if (!current)
+        return cache;
+      if (bitWidth == 4)
+        current = packLastDimension(rewriter, loc, current, 4);
+      return Torch::AtenIndexPutHackedTwinOp::create(b, bufferType, cache,
+                                                     writeIndices, current,
+                                                     /*accumulate=*/cstFalse);
+    };
+    keyCache = buildCache(info.pastKey, k);
+    valueCache = buildCache(info.pastValue, v);
+    keyBuffer = keyCache;
+    valueBuffer = valueCache;
+    // Attention reads the first total_sequence_length rows. A growing cache
+    // holds exactly these, a windowed one masks its rows, and any other cache
+    // is sliced to them, so that attention skips the rows without a token.
+    if (!info.windowed && !isKnownLess(pastLen, presentLen)) {
+      bufferLen = Torch::kUnknownSize;
+      bufferLenV = getTotalSeqLen();
+      keyBuffer =
+          createSlice(rewriter, loc, keyBuffer, 2, zero, bufferLenV, bufferLen);
+      valueBuffer = createSlice(rewriter, loc, valueBuffer, 2, zero, bufferLenV,
+                                bufferLen);
+    }
+    if (bitWidth == 4) {
+      keyBuffer = unpackLastDimension(rewriter, loc, keyBuffer, 4);
+      valueBuffer = unpackLastDimension(rewriter, loc, valueBuffer, 4);
+    }
+    // Attention masks the rows of each batch entry from attentionTotal on. A
+    // float cache may hold anything there, such as NaN, which a mask does not
+    // remove, so attention reads these rows as 0. Without a window, the
+    // buffer holds total_sequence_length rows, which are all tokens of a single
+    // batch entry.
+    if (!bitWidth && (batch != 1 || info.windowed)) {
+      bufferRange = createRange(rewriter, loc, bufferLenV, bufferLen);
+      Value isTokenRow = Torch::AtenLtTensorOp::create(
+          b,
+          b.getType<Torch::ValueTensorType>(
+              ArrayRef<int64_t>{batch, 1, bufferLen, 1}, i1),
+          viewAlongDim(rewriter, loc, bufferRange, 2, 4),
+          viewAlongDim(rewriter, loc, attentionTotal, 0, 4));
+      Value zeroF = Torch::ConstantFloatOp::create(b, APFloat(0.0));
+      keyBuffer = Torch::AtenWhereScalarOtherOp::create(
+          b, keyBuffer.getType(), isTokenRow, keyBuffer, zeroF);
+      valueBuffer = Torch::AtenWhereScalarOtherOp::create(
+          b, valueBuffer.getType(), isTokenRow, valueBuffer, zeroF);
+    }
+  }
+
+  // The present caches, in the declared types.
+  auto getPresent = [&](Value cache, Torch::ValueTensorType type) -> Value {
+    Value present = cache;
+    if (compactIndex) {
+      Torch::ValueTensorType compactType = getTypeWithSizes(
+          cache,
+          cast<Torch::ValueTensorType>(compactIndex.getType()).getSizes());
+      present = Torch::AtenGatherOp::create(
+          b, compactType, cache, createConstant(2), compactIndex, cstFalse);
+    }
+    return Torch::adjustStaticInformation(b, loc, present, type,
+                                          /*userAllowsRefinement=*/false);
+  };
+  Value presentKey, presentValue;
+  if (info.presentKeyType) {
+    // Without a past cache, the caches hold the new rows alone.
+    if (!keyCache) {
+      keyCache = keyBuffer;
+      valueCache = valueBuffer;
+      if (bitWidth == 4) {
+        keyCache = packLastDimension(rewriter, loc, keyBuffer, 4);
+        valueCache = packLastDimension(rewriter, loc, valueBuffer, 4);
+      }
+    }
+    presentKey = getPresent(keyCache, info.presentKeyType);
+    presentValue = getPresent(valueCache, info.presentValueType);
+  }
+  // softcap, a sink and output_qk need the scores explicitly. The scores,
+  // their softmax and the weighted sum are reductions, so they run in at least
+  // f32.
+  bool explicitScores = info.softcap > 0.0f || info.headSink ||
+                        info.smoothSoftmax ||
+                        info.qkOutput != GqaQkOutput::None;
+  Type attentionDtype = explicitScores
+                            ? Torch::getDefaultAccType(rewriter, info.dtype)
+                            : info.dtype;
+  Value attentionKey = keyBuffer, attentionValue = valueBuffer;
+  if (bitWidth) {
+    attentionKey = dequantizeKvCache(rewriter, loc, keyBuffer, kScale, bitWidth,
+                                     attentionDtype);
+    attentionValue = dequantizeKvCache(rewriter, loc, valueBuffer, vScale,
+                                       bitWidth, attentionDtype);
+  }
+
+  // valid[b, 0, i, j]: whether query i of batch entry b reads buffer row j.
+  if (!bufferRange)
+    bufferRange = createRange(rewriter, loc, bufferLenV, bufferLen);
+  Value columns = viewAlongDim(rewriter, loc, bufferRange, 3, 4);
+  Value visibleEnd = viewAlongDim(rewriter, loc, attentionTotal, 0, 4);
+  int64_t maskQueries = 1;
+  if (info.causal) {
+    maskQueries = seqLen;
+    Value queryRows = createIndexRange(rewriter, loc, seqLenV, seqLen, 2, 4);
+    auto endType = b.getType<Torch::ValueTensorType>(
+        ArrayRef<int64_t>{batch, 1, seqLen, 1}, si64);
+    Value firstQueryEnd = viewAlongDim(
+        rewriter, loc, attentionPast ? attentionPast : getPastTokens(), 0, 4);
+    Value queryEnds = Torch::AtenAddScalarOp::create(b, queryRows.getType(),
+                                                     queryRows, one, one);
+    Value causalEnd = Torch::AtenAddTensorOp::create(b, endType, firstQueryEnd,
+                                                     queryEnds, one);
+    visibleEnd =
+        Torch::AtenMinimumOp::create(b, endType, causalEnd, visibleEnd);
+  }
+  auto maskType = b.getType<Torch::ValueTensorType>(
+      ArrayRef<int64_t>{batch, 1, maskQueries, bufferLen}, i1);
+  Value valid = Torch::AtenLtTensorOp::create(b, maskType, columns, visibleEnd);
+  if (info.localWindowSize) {
+    Value windowStart = Torch::AtenSubScalarOp::create(
+        b, visibleEnd.getType(), visibleEnd,
+        createConstant(info.localWindowSize), one);
+    valid = Torch::AtenLogicalAndOp::create(
+        b, maskType, valid,
+        Torch::AtenGeTensorOp::create(b, maskType, columns, windowStart));
+  }
+
+  // attention_bias over the buffer rows. Its columns are the absolute
+  // positions [0, total_sequence_length), which the other buffers hold in
+  // order, so only a windowed buffer reads them from the position of its row
+  // 0.
+  Value bias = info.attentionBias;
+  if (bias) {
+    auto biasType = cast<Torch::ValueTensorType>(bias.getType());
+    // A dynamic batch or head dim holds 1 or the full size at runtime. The
+    // elementwise lowerings broadcast only static unit dims, so such a dim is
+    // expanded to the full size.
+    SmallVector<int64_t> sizes(biasType.getSizes());
+    bool dynamicBatch = sizes[0] == Torch::kUnknownSize;
+    bool dynamicHeads = sizes[1] == Torch::kUnknownSize;
+    int64_t biasHeads = dynamicHeads ? numHeads : sizes[1];
+    if (bufferStart) {
+      // The gather reads the bias rows expanded to the batch and heads, which
+      // a bias of these static sizes already has.
+      int64_t biasLen = sizes[3];
+      Value biasLenV = Torch::getTensorDimSize(rewriter, bias, 3);
+      Value biasColumns = Torch::AtenAddTensorOp::create(
+          b,
+          b.getType<Torch::ValueTensorType>(
+              ArrayRef<int64_t>{batch, 1, 1, bufferLen}, si64),
+          viewAlongDim(rewriter, loc, bufferStart, 0, 4), columns, one);
+      biasColumns = Torch::AtenClampOp::create(
+          b, biasColumns.getType(), biasColumns, zero,
+          rewriter.createOrFold<Torch::AtenSubIntOp>(loc, biasLenV, one));
+      Value heads = createConstant(biasHeads);
+      SmallVector<int64_t> rowSizes{batch, biasHeads, seqLen, biasLen};
+      Value biasRows = bias;
+      if (biasType.getSizes() != ArrayRef<int64_t>(rowSizes) ||
+          llvm::is_contained(ArrayRef<int64_t>(rowSizes).take_front(3),
+                             Torch::kUnknownSize))
+        biasRows = Torch::AtenExpandOp::create(
+            b, getTypeWithSizes(bias, rowSizes), bias,
+            createIntList(b, {batchV, heads, seqLenV, biasLenV}), cstFalse);
+      Value gatherIndex = Torch::AtenExpandOp::create(
+          b,
+          getTypeWithSizes(biasColumns, {batch, biasHeads, seqLen, bufferLen}),
+          biasColumns, createIntList(b, {batchV, heads, seqLenV, bufferLenV}),
+          cstFalse);
+      bias = Torch::AtenGatherOp::create(
+          b, getTypeWithSizes(bias, {batch, biasHeads, seqLen, bufferLen}),
+          biasRows, createConstant(3), gatherIndex, cstFalse);
+    } else if (dynamicBatch || dynamicHeads) {
+      Value keep = createConstant(-1);
+      Value batchSize = dynamicBatch ? batchV : keep;
+      Value headsSize = dynamicHeads ? createConstant(numHeads) : keep;
+      if (dynamicBatch)
+        sizes[0] = batch;
+      sizes[1] = biasHeads;
+      Value expandedSizes =
+          createIntList(b, {batchSize, headsSize, keep, keep});
+      bias = Torch::AtenExpandOp::create(b, getTypeWithSizes(bias, sizes), bias,
+                                         expandedSizes, cstFalse);
+    }
+  }
+
+  Value attention, qk;
+  if (explicitScores) {
+    std::tie(attention, qk) =
+        createScoreAttention(rewriter, loc, info, attentionDtype, q,
+                             attentionKey, attentionValue, valid, bias);
+  } else {
+    // scaled_dot_product_attention keeps the query dtype and leaves the
+    // accumulation type of its reductions to the attention lowering.
+    Value mask = valid;
+    if (bias) {
+      auto biasType = cast<Torch::ValueTensorType>(bias.getType());
+      mask = Torch::AtenWhereScalarOtherOp::create(
+          b,
+          b.getType<Torch::ValueTensorType>(
+              ArrayRef<int64_t>{batch, biasType.getSizes()[1], seqLen,
+                                bufferLen},
+              info.dtype),
+          valid, bias,
+          Torch::ConstantFloatOp::create(
+              b, APFloat::getInf(APFloat::IEEEdouble(), /*Negative=*/true)));
+    }
+    Value scale = info.scale != 0.0f
+                      ? Value(Torch::ConstantFloatOp::create(
+                            b, APFloat(static_cast<double>(info.scale))))
+                      : none;
+    Value dropout = Torch::ConstantFloatOp::create(b, APFloat(0.0));
+    Value enableGqa = Torch::ConstantBoolOp::create(b, true);
+    attention = Torch::AtenScaledDotProductAttentionOp::create(
+        b, q.getType(), q, attentionKey, attentionValue, mask, dropout,
+        /*is_causal=*/cstFalse, scale, enableGqa);
+  }
+
+  Value output = mergeHeads(rewriter, loc, attention);
+  output = Torch::adjustStaticInformation(b, loc, output, info.outputType,
+                                          /*userAllowsRefinement=*/false);
+  if (qk)
+    qk = Torch::adjustStaticInformation(b, loc, qk, info.qkType,
+                                        /*userAllowsRefinement=*/false);
+  // Results are positional, and omitted ones import as `!torch.none`.
+  SmallVector<Value> results{output, presentKey, presentValue, qk};
+  results.resize(op->getNumResults());
+  llvm::replace(results, Value(), none);
+  rewriter.replaceOp(op, results);
+  return success();
 }
 
 void mlir::torch::onnx_c::populateComMicrosoftDomain(
@@ -1246,736 +2732,7 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
         return success();
       });
 
-  patterns.onOp(
-      "GroupQueryAttention", 1,
-      [](OpBinder binder, ConversionPatternRewriter &rewriter) {
-        SmallVector<Value> operands;
-        SmallVector<Type> resultTypes;
-        int64_t doRotary, kvNumHeads, localWindowSize, numHeads,
-            rotaryInterleaved, smoothSoftmax, causal;
-        std::string kQuantType, vQuantType;
-        float scale, softcap;
-        if (binder.tensorOperandsList(operands))
-          return rewriter.notifyMatchFailure(binder.op,
-                                             "operands bind failure");
-
-        if (binder.tensorResultTypes(resultTypes))
-          return rewriter.notifyMatchFailure(binder.op,
-                                             "result types bind failure");
-
-        if (resultTypes.size() != 3)
-          return rewriter.notifyMatchFailure(binder.op,
-                                             "expected 3 result types");
-
-        if (binder.s64IntegerAttr(doRotary, "do_rotary") ||
-            binder.s64IntegerAttr(kvNumHeads, "kv_num_heads") ||
-            binder.s64IntegerAttr(localWindowSize, "local_window_size", -1) ||
-            binder.s64IntegerAttr(numHeads, "num_heads") ||
-            binder.s64IntegerAttr(rotaryInterleaved, "rotary_interleaved") ||
-            binder.f32FloatAttr(scale, "scale") ||
-            binder.s64IntegerAttr(smoothSoftmax, "smooth_softmax") ||
-            binder.f32FloatAttr(softcap, "softcap") ||
-            binder.s64IntegerAttr(causal, "causal", 1) ||
-            binder.customOpNameStringAttr(kQuantType, "k_quant_type", "NONE") ||
-            binder.customOpNameStringAttr(vQuantType, "v_quant_type", "NONE"))
-          return rewriter.notifyMatchFailure(binder.op,
-                                             "op attributes bind failure");
-
-        // The lowering always builds a causal mask over a floating-point KV
-        // cache, which is what onnxruntime does with its default attributes.
-        if (causal != 1)
-          return rewriter.notifyMatchFailure(
-              binder.op, "Unimplemented: only causal attention (causal = 1) "
-                         "is supported");
-        if (kQuantType != "NONE" || vQuantType != "NONE")
-          return rewriter.notifyMatchFailure(
-              binder.op, "Unimplemented: quantized KV cache (k_quant_type / "
-                         "v_quant_type) is not supported");
-
-        // This lowering supports two input formats:
-        // 1. Separate Q, K, V inputs (9 operands with rotary, 7 without):
-        //    query, key, value, past_key, past_value, seqlens_k, total_seq_len,
-        //    [cos_cache, sin_cache]
-        // 2. Packed QKV input using the ONNX positional layout, where key
-        //    and value are omitted (imported as torch.constant.none):
-        //    packed_qkv, none, none, past_key, past_value, seqlens_k,
-        //    total_seq_len, [cos_cache, sin_cache]
-        //    This matches onnxruntime, which detects packed QKV by checking
-        //    whether the key input is absent.
-        // Operands beyond the expected count (e.g. position_ids,
-        // attention_bias, head_sink in newer onnxruntime versions, or empty
-        // trailing inputs from exporters) are accepted only when they are
-        // absent (torch.constant.none). Non-empty extra inputs are not
-        // supported by this lowering and make the match fail.
-        auto isNone = [](Value v) { return isa<Torch::NoneType>(v.getType()); };
-        int numOperands = operands.size();
-        int expectedNumOperands = doRotary ? 9 : 7;
-        if (numOperands < expectedNumOperands)
-          return rewriter.notifyMatchFailure(
-              binder.op, "Expected at least " +
-                             std::to_string(expectedNumOperands) +
-                             " operands (query, key, value, past_key, "
-                             "past_value, seqlens_k, total_sequence_length" +
-                             (doRotary ? ", cos_cache, sin_cache)" : ")"));
-        for (int idx = expectedNumOperands; idx < numOperands; ++idx)
-          if (!isNone(operands[idx]))
-            return rewriter.notifyMatchFailure(
-                binder.op, "Unsupported non-empty optional input at operand "
-                           "index " +
-                               std::to_string(idx));
-        // Fixed ONNX input positions, shared by both input formats.
-        constexpr int queryIdx = 0;
-        constexpr int keyIdx = 1;
-        constexpr int valueIdx = 2;
-        constexpr int pastKeyIdx = 3;
-        constexpr int pastValueIdx = 4;
-        constexpr int seqlensKIdx = 5;
-        // index 6 (total_sequence_length) is unused
-        constexpr int cosCacheIdx = 7;
-        constexpr int sinCacheIdx = 8;
-
-        bool keyIsNone = isNone(operands[keyIdx]);
-        bool valueIsNone = isNone(operands[valueIdx]);
-        if (keyIsNone != valueIsNone)
-          return rewriter.notifyMatchFailure(
-              binder.op, "Expected key and value to be both present or "
-                         "both absent");
-        bool isPackedQKV = keyIsNone;
-
-        // Bind the required inputs; this fails the match if any of them is
-        // absent.
-        Value query, key, value, pastKey, pastValue, seqlensK;
-        Value cosCache, sinCache;
-        if (binder.tensorOperandAtIndex(query, queryIdx) ||
-            binder.tensorOperandAtIndex(pastKey, pastKeyIdx) ||
-            binder.tensorOperandAtIndex(pastValue, pastValueIdx) ||
-            binder.tensorOperandAtIndex(seqlensK, seqlensKIdx))
-          return rewriter.notifyMatchFailure(
-              binder.op, "Expected query, past_key, past_value and seqlens_k "
-                         "to be present");
-        if (doRotary && (binder.tensorOperandAtIndex(cosCache, cosCacheIdx) ||
-                         binder.tensorOperandAtIndex(sinCache, sinCacheIdx)))
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "Expected cos_cache and sin_cache when do_rotary is enabled");
-
-        if (kvNumHeads == 0)
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "kv_num_heads is a required attribute and should be non-zero");
-
-        if (localWindowSize != -1)
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "Unimplemented: local_window_size attribute is not supported, "
-              "hence it should have default value equal to -1");
-
-        if (numHeads == 0)
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "num_heads is a required attribute and should be non-zero");
-
-        if (smoothSoftmax > 0)
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "Unimplemented: smooth_softmax attribute is not supported, hence "
-              "it should have a value <= 0 (disabled)");
-
-        if (softcap != 0.0f)
-          return rewriter.notifyMatchFailure(
-              binder.op, "Unimplemented: softcap attribute is not supported, "
-                         "hence it should have default value equal to 0.0");
-
-        Location loc = binder.getLoc();
-        MLIRContext *context = binder.op->getContext();
-
-        if (isPackedQKV) {
-          // Packed QKV mode: first operand contains Q, K, V concatenated
-          Value packedQKV = query;
-
-          // Split packed QKV into separate Q, K, V tensors
-          // packed_qkv shape: [batch, seq, q_hidden + k_hidden + v_hidden]
-          // where q_hidden = num_heads * head_size
-          //       k_hidden = kv_num_heads * head_size
-          //       v_hidden = kv_num_heads * head_size
-          Torch::ValueTensorType packedType =
-              cast<Torch::ValueTensorType>(packedQKV.getType());
-          if (!packedType.hasSizes() || packedType.getSizes().size() != 3)
-            return rewriter.notifyMatchFailure(
-                binder.op, "Expected packed QKV input to have 3 dimensions");
-
-          SmallVector<int64_t> packedDims{packedType.getSizes()};
-          int64_t batchSize = packedDims[0];        // may be dynamic
-          int64_t sequenceLength = packedDims[1];   // may be dynamic
-          int64_t packedHiddenSize = packedDims[2]; // must be static
-
-          if (packedHiddenSize == Torch::kUnknownSize)
-            return rewriter.notifyMatchFailure(
-                binder.op,
-                "Expected packed QKV hidden dimension (dim 2) to be static");
-
-          // Calculate head_size from past_key shape: [batch, kv_num_heads,
-          // past_seq, head_size]
-          Torch::ValueTensorType pastKeyType =
-              cast<Torch::ValueTensorType>(pastKey.getType());
-          if (!(pastKeyType.hasSizes() && pastKeyType.getSizes().size() == 4))
-            return rewriter.notifyMatchFailure(
-                binder.op, "Expected past_key to have 4 dimensions");
-
-          int64_t headSize = pastKeyType.getSizes()[3];
-          if (headSize == Torch::kUnknownSize)
-            return rewriter.notifyMatchFailure(
-                binder.op, "Expected past_key head_size (dim 3) to be static");
-
-          int64_t qHiddenSize = numHeads * headSize;
-          int64_t kvHiddenSize = kvNumHeads * headSize;
-
-          // Validate packed hidden size
-          if (packedHiddenSize != qHiddenSize + 2 * kvHiddenSize)
-            return rewriter.notifyMatchFailure(
-                binder.op, "Packed QKV hidden size mismatch: expected " +
-                               std::to_string(qHiddenSize + 2 * kvHiddenSize) +
-                               " but got " + std::to_string(packedHiddenSize));
-
-          Value cstOne = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(1));
-          Value cstTwo = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(2));
-          Value cstZero = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(0));
-          Value cstQHidden = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(qHiddenSize));
-          Value cstQPlusKVHidden = Torch::ConstantIntOp::create(
-              rewriter, loc,
-              rewriter.getI64IntegerAttr(qHiddenSize + kvHiddenSize));
-          Value cstPackedHidden = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(packedHiddenSize));
-
-          // Slice Q: packed_qkv[:, :, 0:q_hidden]
-          // batch and seq dimensions may be dynamic
-          SmallVector<int64_t> querySizes{batchSize, sequenceLength,
-                                          qHiddenSize};
-          Torch::ValueTensorType queryType = Torch::ValueTensorType::get(
-              context, querySizes, packedType.getOptionalDtype());
-          query = Torch::AtenSliceTensorOp::create(
-              rewriter, loc, queryType, packedQKV,
-              /*dim=*/cstTwo, /*start=*/cstZero, /*end=*/cstQHidden,
-              /*step=*/cstOne);
-
-          // Slice K: packed_qkv[:, :, q_hidden:q_hidden+kv_hidden]
-          SmallVector<int64_t> kvSizes{batchSize, sequenceLength, kvHiddenSize};
-          Torch::ValueTensorType keyType = Torch::ValueTensorType::get(
-              context, kvSizes, packedType.getOptionalDtype());
-          key = Torch::AtenSliceTensorOp::create(rewriter, loc, keyType,
-                                                 packedQKV,
-                                                 /*dim=*/cstTwo,
-                                                 /*start=*/cstQHidden,
-                                                 /*end=*/cstQPlusKVHidden,
-                                                 /*step=*/cstOne);
-
-          // Slice V: packed_qkv[:, :, q_hidden+kv_hidden:]
-          Torch::ValueTensorType valueType = Torch::ValueTensorType::get(
-              context, kvSizes, packedType.getOptionalDtype());
-          value = Torch::AtenSliceTensorOp::create(
-              rewriter, loc, valueType, packedQKV,
-              /*dim=*/cstTwo, /*start=*/cstQPlusKVHidden,
-              /*end=*/cstPackedHidden,
-              /*step=*/cstOne);
-        } else {
-          // Separate Q, K, V mode
-          key = operands[keyIdx];
-          value = operands[valueIdx];
-        }
-
-        Torch::ValueTensorType queryType =
-            cast<Torch::ValueTensorType>(query.getType());
-        if (!queryType.hasSizes() || queryType.getSizes().size() != 3)
-          return rewriter.notifyMatchFailure(
-              binder.op, "Expected `query` input to have 3 dimensions");
-
-        SmallVector<int64_t> queryDims{queryType.getSizes()};
-        int64_t batchSize = queryDims[0];
-        int64_t sequenceLength = queryDims[1];
-        int64_t hiddenSize = queryDims[2];
-        if (hiddenSize == Torch::kUnknownSize)
-          return rewriter.notifyMatchFailure(
-              binder.op,
-              "Expected `query` hidden dimension (dim 2) to be static");
-        int64_t headSize = hiddenSize / numHeads;
-
-        // For dynamic dimensions, use aten.size.int to get runtime values
-        Value cstZeroDim = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(0));
-        Value cstBatchSize =
-            rewriter.createOrFold<Torch::AtenSizeIntOp>(loc, query, cstZeroDim);
-        Value cstOneDim = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(1));
-        Value cstSequenceLength =
-            rewriter.createOrFold<Torch::AtenSizeIntOp>(loc, query, cstOneDim);
-
-        Value cstHeadSize = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(headSize));
-        Value cstNumHeads = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(numHeads));
-        Value cstKVNumHeads = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(kvNumHeads));
-
-        Value cstNone = Torch::ConstantNoneOp::create(rewriter, loc);
-        Value cstFalse = Torch::ConstantBoolOp::create(rewriter, loc, false);
-        Value cstIntZero = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(0));
-        Value cstIntOne = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(1));
-        Value cstDim1 = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(1));
-        Value cstDim2 = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(2));
-        Value cstInt64Dtype = Torch::ConstantIntOp::create(
-            rewriter, loc,
-            rewriter.getI64IntegerAttr((int)torch_upstream::ScalarType::Long));
-
-        Type intListType = Torch::ListType::get(Torch::IntType::get(context));
-
-        // Convert seqlens_k to int64 unconditionally (may be si32 from ONNX).
-        Torch::ValueTensorType seqLensKType =
-            cast<Torch::ValueTensorType>(seqlensK.getType());
-        if (seqLensKType.getOptionalDtype() &&
-            seqLensKType.getOptionalDtype().isInteger(32)) {
-          seqlensK = Torch::AtenToDtypeOp::create(
-              rewriter, loc,
-              seqLensKType.getWithSizesAndDtype(
-                  seqLensKType.getOptionalSizes(),
-                  rewriter.getIntegerType(/*width=*/64, /*isSigned=*/true)),
-              seqlensK, cstInt64Dtype, /*non_blocking=*/cstFalse,
-              /*copy=*/cstFalse, /*memory_format=*/cstNone);
-        }
-
-        // Reshape Q/K/V from [batch, seq, hidden] to [batch, heads, seq,
-        // head_size]. This requires:
-        // 1. Reshape to [batch, seq, heads, head_size]
-        // 2. Transpose dims 1 and 2 to get [batch, heads, seq, head_size]
-        // A direct reshape would incorrectly interleave heads and sequence
-        // positions.
-
-        // Unflatten query: [batch, seq, hidden] -> [batch, seq, num_heads,
-        // head_size]
-        SmallVector<int64_t> queryIntermediateSizesInt{
-            batchSize, sequenceLength, numHeads, headSize};
-        Value unflattenSizesList = Torch::PrimListConstructOp::create(
-            rewriter, loc, intListType,
-            llvm::SmallVector<Value>{cstNumHeads, cstHeadSize});
-        Value qIntermediate = Torch::AtenUnflattenIntOp::create(
-            rewriter, loc,
-            queryType.getWithSizesAndDtype(queryIntermediateSizesInt,
-                                           queryType.getOptionalDtype()),
-            query, /*dim=*/cstDim2, unflattenSizesList);
-
-        // Transpose query: [batch, seq, num_heads, head_size] -> [batch,
-        // num_heads, seq, head_size]
-        SmallVector<int64_t> queryFinalSizesInt{batchSize, numHeads,
-                                                sequenceLength, headSize};
-        Value qInput = Torch::AtenTransposeIntOp::create(
-            rewriter, loc,
-            queryType.getWithSizesAndDtype(queryFinalSizesInt,
-                                           queryType.getOptionalDtype()),
-            qIntermediate, cstDim1, cstDim2);
-
-        // Unflatten key: [batch, seq, kv_hidden] -> [batch, seq, kv_num_heads,
-        // head_size]
-        SmallVector<int64_t> kvIntermediateSizesInt{batchSize, sequenceLength,
-                                                    kvNumHeads, headSize};
-        Value kvUnflattenSizesList = Torch::PrimListConstructOp::create(
-            rewriter, loc, intListType,
-            llvm::SmallVector<Value>{cstKVNumHeads, cstHeadSize});
-        Torch::ValueTensorType keyType =
-            cast<Torch::ValueTensorType>(key.getType());
-        Value kIntermediate = Torch::AtenUnflattenIntOp::create(
-            rewriter, loc,
-            keyType.getWithSizesAndDtype(kvIntermediateSizesInt,
-                                         keyType.getOptionalDtype()),
-            key, /*dim=*/cstDim2, kvUnflattenSizesList);
-
-        // Transpose key: [batch, seq, kv_num_heads, head_size] -> [batch,
-        // kv_num_heads, seq, head_size]
-        SmallVector<int64_t> kvFinalSizesInt{batchSize, kvNumHeads,
-                                             sequenceLength, headSize};
-        Value kInput = Torch::AtenTransposeIntOp::create(
-            rewriter, loc,
-            keyType.getWithSizesAndDtype(kvFinalSizesInt,
-                                         keyType.getOptionalDtype()),
-            kIntermediate, cstDim1, cstDim2);
-
-        // Unflatten value: [batch, seq, kv_hidden] -> [batch, seq,
-        // kv_num_heads, head_size]
-        Torch::ValueTensorType valueType =
-            cast<Torch::ValueTensorType>(value.getType());
-        Value vIntermediate = Torch::AtenUnflattenIntOp::create(
-            rewriter, loc,
-            valueType.getWithSizesAndDtype(kvIntermediateSizesInt,
-                                           valueType.getOptionalDtype()),
-            value, /*dim=*/cstDim2, kvUnflattenSizesList);
-
-        // Transpose value: [batch, seq, kv_num_heads, head_size] -> [batch,
-        // kv_num_heads, seq, head_size]
-        Value vInput = Torch::AtenTransposeIntOp::create(
-            rewriter, loc,
-            valueType.getWithSizesAndDtype(kvFinalSizesInt,
-                                           valueType.getOptionalDtype()),
-            vIntermediate, cstDim1, cstDim2);
-
-        Value qRotary = qInput, kRotary = kInput;
-        if (doRotary) {
-
-          // Generating position_ids for rotary_embedding:
-          //   total_seqlens = seqlens_k + 1
-          //   past_seqlens = total_seqlens - sequence_length
-          //   pos_ids = torch.arange(sequence_length).repeat(batch_size, 1)
-          //   pos_ids = pos_ids + past_seqlens.view(-1, 1)
-          //
-          // This works for all cases:
-          // - Pure prefill: past_seqlens = 0, positions = [0, 1, ..., seq-1]
-          // - Single decode: past_seqlens = past_len, positions = [past_len]
-          // - Multi-token with past: positions = [past_len, ...,
-          // past_len+seq-1]
-          SmallVector<int64_t> positionIdsSizeInt{batchSize, sequenceLength};
-          Torch::ValueTensorType positionIdsType = Torch::ValueTensorType::get(
-              context, positionIdsSizeInt,
-              IntegerType::get(context, 64, IntegerType::Signed));
-
-          Value cstInterleaved = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(rotaryInterleaved));
-          Value cstFloatOne = Torch::ConstantFloatOp::create(
-              rewriter, loc, rewriter.getType<Torch::FloatType>(),
-              rewriter.getF64FloatAttr(1.0));
-
-          // total_seqlens = seqlens_k + 1 (per ONNX spec, seqlens_k = total -
-          // 1)
-          Value totalSeqLens = Torch::AtenAddScalarOp::create(
-              rewriter, loc, seqlensK.getType(), /*self=*/seqlensK,
-              /*other=*/cstIntOne,
-              /*alpha=*/cstIntOne);
-
-          // past_seqlens = total_seqlens - sequence_length
-          Value pastSeqLens = Torch::AtenSubScalarOp::create(
-              rewriter, loc, totalSeqLens.getType(), /*self=*/totalSeqLens,
-              /*other=*/cstSequenceLength, /*alpha=*/cstIntOne);
-
-          // Create position IDs: arange(seq_len).repeat(batch, 1) +
-          // past_seqlens
-          Torch::ValueTensorType initPosIdsType = Torch::ValueTensorType::get(
-              context, {sequenceLength},
-              IntegerType::get(context, 64, IntegerType::Signed));
-          Value initPosIds = Torch::AtenArangeOp::create(
-              rewriter, loc, initPosIdsType, cstSequenceLength, cstInt64Dtype,
-              /*layout=*/cstNone,
-              /*device=*/cstNone, /*pin_memory=*/cstNone);
-          Value repeatValuesList = Torch::PrimListConstructOp::create(
-              rewriter, loc, intListType,
-              llvm::SmallVector<Value>{cstBatchSize, cstIntOne});
-          Value positionIds = Torch::AtenRepeatOp::create(
-              rewriter, loc, positionIdsType, initPosIds,
-              /*repeats=*/repeatValuesList);
-
-          // Unsqueeze past_seqlens: [batch] -> [batch, 1] for broadcasting
-          Torch::ValueTensorType seqLensViewType = Torch::ValueTensorType::get(
-              context, llvm::SmallVector<int64_t>{batchSize, 1},
-              IntegerType::get(context, 64, IntegerType::Signed));
-          pastSeqLens = Torch::AtenUnsqueezeOp::create(
-              rewriter, loc, seqLensViewType, pastSeqLens, cstDim1);
-
-          // Add past_seqlens to get final position IDs
-          positionIds = Torch::AtenAddTensorOp::create(
-              rewriter, loc, positionIdsType, positionIds, pastSeqLens,
-              /*alpha=*/cstIntOne);
-
-          // GQA rotates the first 2 * cos_cache.dim(1) values of each head, so
-          // a cache narrower than head_size / 2 gives a partial rotation.
-          int64_t rotaryEmbeddingDim = 0;
-          auto cosCacheType = cast<Torch::ValueTensorType>(cosCache.getType());
-          if (cosCacheType.hasSizes() && cosCacheType.getSizes().size() == 2 &&
-              cosCacheType.getSizes()[1] != Torch::kUnknownSize)
-            rotaryEmbeddingDim = 2 * cosCacheType.getSizes()[1];
-          Value cstRotaryEmbeddingDim = Torch::ConstantIntOp::create(
-              rewriter, loc, rewriter.getI64IntegerAttr(rotaryEmbeddingDim));
-
-          // Performing RotaryEmbedding over Query and Key.
-          qRotary = Torch::OnnxVariantRotaryEmbeddingOp::create(
-              rewriter, loc, qInput.getType(), qInput, positionIds, cosCache,
-              sinCache, cstInterleaved, /*is_packed_batching=*/cstIntZero,
-              /*num_heads=*/cstNumHeads,
-              /*rotary_embedding_dim=*/cstRotaryEmbeddingDim,
-              /*scale=*/cstFloatOne);
-
-          kRotary = Torch::OnnxVariantRotaryEmbeddingOp::create(
-              rewriter, loc, kInput.getType(), kInput, positionIds, cosCache,
-              sinCache, cstInterleaved, /*is_packed_batching=*/cstIntZero,
-              /*num_heads=*/cstKVNumHeads,
-              /*rotary_embedding_dim=*/cstRotaryEmbeddingDim,
-              /*scale=*/cstFloatOne);
-        }
-
-        // Build present_key/present_value by padding past with zeros, then
-        // scattering current K/V into the correct per-batch position.
-        //
-        // Why pad instead of cat? With cat(past, current), the current token
-        // ends up at position past_seq_len. With variable seqlens_k, ORT places
-        // the current token at seqlens_k[b] and leaves position past_seq_len as
-        // zero/uninitialized. Using cat+scatter leaves a stale copy of the
-        // current token at past_seq_len which doesn't match ORT's output.
-        // Padding with zeros then scattering avoids this.
-        //
-        // constant_pad_nd pads innermost dims first: [0, 0, 0, seq_len]
-        //   dim 3 (head_size): [0, 0]  -- no padding
-        //   dim 2 (seq):       [0, seq_len] -- extend by seq_len on the right
-        Value cstFloatZero = Torch::ConstantFloatOp::create(
-            rewriter, loc, rewriter.getType<Torch::FloatType>(),
-            rewriter.getF64FloatAttr(0.0));
-        Value padList = Torch::PrimListConstructOp::create(
-            rewriter, loc, intListType,
-            SmallVector<Value>{cstIntZero, cstIntZero, cstIntZero,
-                               cstSequenceLength});
-        Value presentKey = Torch::AtenConstantPadNdOp::create(
-            rewriter, loc, resultTypes[1], pastKey, padList, cstFloatZero);
-        Value presentValue = Torch::AtenConstantPadNdOp::create(
-            rewriter, loc, resultTypes[2], pastValue, padList, cstFloatZero);
-
-        // Scatter current K/V into the padded buffer at position pastLen[b]+q.
-        // pastLen = seqlens_k + 1 - seq_len
-        Value totalSeqForScatter = Torch::AtenAddScalarOp::create(
-            rewriter, loc, seqlensK.getType(), seqlensK, cstIntOne, cstIntOne);
-        Value pastLen = Torch::AtenSubScalarOp::create(
-            rewriter, loc, totalSeqForScatter.getType(), totalSeqForScatter,
-            cstSequenceLength, cstIntOne);
-
-        // qRange: [0, 1, ..., seqLen-1] — shared by scatter and mask.
-        Torch::ValueTensorType qRangeType = Torch::ValueTensorType::get(
-            context, {sequenceLength},
-            rewriter.getIntegerType(64, /*isSigned=*/true));
-        Value qRange = Torch::AtenArangeOp::create(
-            rewriter, loc, qRangeType, cstSequenceLength, cstInt64Dtype,
-            /*layout=*/cstNone, /*device=*/cstNone, /*pin_memory=*/cstNone);
-
-        // pastLen -> [B, 1, 1, 1] via unsqueeze chain for 4D scatter index
-        // broadcasting
-        auto intSiType = rewriter.getIntegerType(64, /*isSigned=*/true);
-        Value cstDim3 = Torch::ConstantIntOp::create(
-            rewriter, loc, rewriter.getI64IntegerAttr(3));
-        // [batch] -> [batch, 1]
-        Torch::ValueTensorType pastLenUnsq1Type = Torch::ValueTensorType::get(
-            context, SmallVector<int64_t>{batchSize, 1}, intSiType);
-        Value pastLenUnsq1 = Torch::AtenUnsqueezeOp::create(
-            rewriter, loc, pastLenUnsq1Type, pastLen, cstDim1);
-        // [batch, 1] -> [batch, 1, 1]
-        Torch::ValueTensorType pastLenUnsq2Type = Torch::ValueTensorType::get(
-            context, SmallVector<int64_t>{batchSize, 1, 1}, intSiType);
-        Value pastLenUnsq2 = Torch::AtenUnsqueezeOp::create(
-            rewriter, loc, pastLenUnsq2Type, pastLenUnsq1, cstDim2);
-        // [batch, 1, 1] -> [batch, 1, 1, 1]
-        Torch::ValueTensorType pastLenView4dType = Torch::ValueTensorType::get(
-            context, SmallVector<int64_t>{batchSize, 1, 1, 1}, intSiType);
-        Value pastLenView4d = Torch::AtenUnsqueezeOp::create(
-            rewriter, loc, pastLenView4dType, pastLenUnsq2, cstDim3);
-
-        // qRange -> [1, 1, seq, 1] via unsqueeze chain for scatter
-        // [seq] -> [1, seq]
-        Torch::ValueTensorType qUnsq0Type = Torch::ValueTensorType::get(
-            context, SmallVector<int64_t>{1, sequenceLength}, intSiType);
-        Value qUnsq0 = Torch::AtenUnsqueezeOp::create(rewriter, loc, qUnsq0Type,
-                                                      qRange, cstIntZero);
-        // [1, seq] -> [1, 1, seq]
-        Torch::ValueTensorType qUnsq1Type = Torch::ValueTensorType::get(
-            context, SmallVector<int64_t>{1, 1, sequenceLength}, intSiType);
-        Value qUnsq1 = Torch::AtenUnsqueezeOp::create(rewriter, loc, qUnsq1Type,
-                                                      qUnsq0, cstIntZero);
-        // [1, 1, seq] -> [1, 1, seq, 1]
-        Torch::ValueTensorType scatterQViewType = Torch::ValueTensorType::get(
-            context, SmallVector<int64_t>{1, 1, sequenceLength, 1}, intSiType);
-        Value scatterQRangeView = Torch::AtenUnsqueezeOp::create(
-            rewriter, loc, scatterQViewType, qUnsq1, cstDim3);
-
-        // scatterIdxBase = pastLen[B,1,1,1] + qRange[1,1,seq,1]
-        //               -> [B, 1, seq, 1]
-        SmallVector<int64_t> scatterIdxBaseSizes{batchSize, 1, sequenceLength,
-                                                 1};
-        Torch::ValueTensorType scatterIdxBaseType = Torch::ValueTensorType::get(
-            context, scatterIdxBaseSizes,
-            rewriter.getIntegerType(64, /*isSigned=*/true));
-        Value scatterIdxBase = Torch::AtenAddTensorOp::create(
-            rewriter, loc, scatterIdxBaseType, pastLenView4d, scatterQRangeView,
-            cstIntOne);
-
-        // Expand to [B, kv_heads, seq, head_size] to match current K/V shape
-        SmallVector<int64_t> scatterExpandSizes{batchSize, kvNumHeads,
-                                                sequenceLength, headSize};
-        Torch::ValueTensorType scatterIdxType = Torch::ValueTensorType::get(
-            context, scatterExpandSizes,
-            rewriter.getIntegerType(64, /*isSigned=*/true));
-        Value scatterExpandSizeList = Torch::PrimListConstructOp::create(
-            rewriter, loc, intListType,
-            SmallVector<Value>{cstBatchSize, cstKVNumHeads, cstSequenceLength,
-                               cstHeadSize});
-        Value scatterIdx = Torch::AtenExpandOp::create(
-            rewriter, loc, scatterIdxType, scatterIdxBase,
-            scatterExpandSizeList, /*implicit=*/cstFalse);
-
-        // Scatter current K/V into buffer at position pastLen[b] + q
-        presentKey = Torch::AtenScatterSrcOp::create(
-            rewriter, loc, resultTypes[1], presentKey, cstDim2, scatterIdx,
-            kRotary);
-        presentValue = Torch::AtenScatterSrcOp::create(
-            rewriter, loc, resultTypes[2], presentValue, cstDim2, scatterIdx,
-            vInput);
-
-        // Generate causal attention mask.
-        // With scatter, KV layout matches ORT: current at pastLen[b].
-        // Simple boolean mask: k <= pastLen[b] + q
-        // Mask shape: [batch, 1, seqLen, kvSeqLen] (i1).
-        Value attnMask = cstNone;
-
-        // Get the KV sequence length from presentKey shape
-        Torch::ValueTensorType presentKeyType =
-            cast<Torch::ValueTensorType>(presentKey.getType());
-        if (presentKeyType.hasSizes() &&
-            presentKeyType.getSizes().size() == 4) {
-          int64_t kvSeqLen = presentKeyType.getSizes()[2];
-
-          // Only generate mask if KV sequence length is dynamic or > 0
-          // For dynamic shapes or non-trivial sequences, we need to mask
-          if (kvSeqLen == Torch::kUnknownSize || kvSeqLen > 0) {
-            // Get KV sequence dimension size
-            Value kvSeqLenVal = Torch::AtenSizeIntOp::create(
-                rewriter, loc, rewriter.getType<Torch::IntType>(), presentKey,
-                cstDim2);
-
-            // kRange: [0, 1, 2, ..., kvSeqLen-1] shape [kvSeqLen]
-            Torch::ValueTensorType kRangeType = Torch::ValueTensorType::get(
-                context, {kvSeqLen},
-                rewriter.getIntegerType(64, /*isSigned=*/true));
-            Value kRange = Torch::AtenArangeOp::create(
-                rewriter, loc, kRangeType, kvSeqLenVal, cstInt64Dtype,
-                /*layout=*/cstNone, /*device=*/cstNone, /*pin_memory=*/cstNone);
-
-            // Reshape for broadcasting:
-            // pastLen: [batch] -> [batch, 1, 1]
-            // qRange: [seqLen] -> [1, seqLen, 1]  (reuses qRange from above)
-            // kRange: [kvSeqLen] -> [1, 1, kvSeqLen]
-
-            // pastLen -> [batch, 1, 1] via unsqueeze chain
-            // [batch] -> [batch, 1]
-            Torch::ValueTensorType pastLenMaskUnsq1Type =
-                Torch::ValueTensorType::get(
-                    context, SmallVector<int64_t>{batchSize, 1}, intSiType);
-            Value pastLenMaskUnsq1 = Torch::AtenUnsqueezeOp::create(
-                rewriter, loc, pastLenMaskUnsq1Type, pastLen, cstDim1);
-            // [batch, 1] -> [batch, 1, 1]
-            Torch::ValueTensorType seqlensViewType =
-                Torch::ValueTensorType::get(
-                    context, SmallVector<int64_t>{batchSize, 1, 1}, intSiType);
-            Value pastLenView = Torch::AtenUnsqueezeOp::create(
-                rewriter, loc, seqlensViewType, pastLenMaskUnsq1, cstDim2);
-
-            // qRange -> [1, seqLen, 1] via unsqueeze chain
-            // [seqLen] -> [1, seqLen]
-            Torch::ValueTensorType qMaskUnsq0Type = Torch::ValueTensorType::get(
-                context, SmallVector<int64_t>{1, sequenceLength}, intSiType);
-            Value qMaskUnsq0 = Torch::AtenUnsqueezeOp::create(
-                rewriter, loc, qMaskUnsq0Type, qRange, cstIntZero);
-            // [1, seqLen] -> [1, seqLen, 1]
-            Torch::ValueTensorType qViewType = Torch::ValueTensorType::get(
-                context, SmallVector<int64_t>{1, sequenceLength, 1}, intSiType);
-            Value qRangeView = Torch::AtenUnsqueezeOp::create(
-                rewriter, loc, qViewType, qMaskUnsq0, cstDim2);
-
-            // kRange -> [1, 1, kvSeqLen] via unsqueeze chain
-            // [kvSeqLen] -> [1, kvSeqLen]
-            Torch::ValueTensorType kUnsq0Type = Torch::ValueTensorType::get(
-                context, SmallVector<int64_t>{1, kvSeqLen}, intSiType);
-            Value kUnsq0 = Torch::AtenUnsqueezeOp::create(
-                rewriter, loc, kUnsq0Type, kRange, cstIntZero);
-            // [1, kvSeqLen] -> [1, 1, kvSeqLen]
-            Torch::ValueTensorType kViewType = Torch::ValueTensorType::get(
-                context, SmallVector<int64_t>{1, 1, kvSeqLen}, intSiType);
-            Value kRangeView = Torch::AtenUnsqueezeOp::create(
-                rewriter, loc, kViewType, kUnsq0, cstIntZero);
-
-            // Causal mask: k <= pastLen + q
-            // pastLenView[batch,1,1] + qRangeView[1,seqLen,1]
-            // -> [batch, seqLen, 1]
-            SmallVector<int64_t> pastLenPlusQSizes{batchSize, sequenceLength,
-                                                   1};
-            Torch::ValueTensorType pastLenPlusQType =
-                Torch::ValueTensorType::get(
-                    context, pastLenPlusQSizes,
-                    rewriter.getIntegerType(64, /*isSigned=*/true));
-            Value pastLenPlusQ = Torch::AtenAddTensorOp::create(
-                rewriter, loc, pastLenPlusQType, pastLenView, qRangeView,
-                cstIntOne);
-
-            // kRangeView[1,1,kvSeqLen] <= pastLenPlusQ[batch,seqLen,1]
-            // -> [batch, seqLen, kvSeqLen]
-            SmallVector<int64_t> maskBoolSizes{batchSize, sequenceLength,
-                                               kvSeqLen};
-            Torch::ValueTensorType maskBoolType = Torch::ValueTensorType::get(
-                context, maskBoolSizes, rewriter.getI1Type());
-            Value causalMask = Torch::AtenLeTensorOp::create(
-                rewriter, loc, maskBoolType, kRangeView, pastLenPlusQ);
-
-            // Unsqueeze to [batch, 1, seqLen, kvSeqLen] for SDPA.
-            // Pass the boolean mask directly — downstream backends (e.g.
-            // IREE's iree_linalg_ext.attention) handle bool-to-float
-            // conversion internally.
-            SmallVector<int64_t> attnMaskSizes{batchSize, 1, sequenceLength,
-                                               kvSeqLen};
-            Torch::ValueTensorType attnMaskType = Torch::ValueTensorType::get(
-                context, attnMaskSizes, rewriter.getI1Type());
-            attnMask = Torch::AtenUnsqueezeOp::create(
-                rewriter, loc, attnMaskType, causalMask, cstDim1);
-          }
-        }
-
-        // Do attention with full KV cache (past + current) and mask.
-        Value cstEnableGQA = Torch::ConstantBoolOp::create(rewriter, loc, true);
-        Value cstScale = cstNone;
-        if (scale != 0.0f)
-          cstScale = Torch::ConstantFloatOp::create(
-              rewriter, loc, rewriter.getType<Torch::FloatType>(),
-              rewriter.getF64FloatAttr(scale));
-
-        // Use presentKey/presentValue (full KV cache) for attention, not just
-        // the current token's K/V. This is essential for proper KV caching.
-        Value attention = Torch::AtenScaledDotProductAttentionOp::create(
-            rewriter, loc, qRotary.getType(), qRotary, presentKey, presentValue,
-            /*attn_mask=*/attnMask,
-            /*dropout_p=*/cstFloatZero, /*is_causal=*/cstFalse, cstScale,
-            cstEnableGQA);
-
-        // Reshaping the attention result from:
-        //    (batch_size, num_heads, sequence_length, head_size)
-        // -> (batch_size, sequence_length, hidden_size)
-        // This requires:
-        // 1. Transpose dims 1 and 2: [batch, num_heads, seq, head_size]
-        //                         -> [batch, seq, num_heads, head_size]
-        // 2. Reshape: [batch, seq, num_heads, head_size] -> [batch, seq,
-        // hidden]
-        // Transpose: [batch, num_heads, seq, head_size] -> [batch, seq,
-        // num_heads, head_size]
-        SmallVector<int64_t> attnTransposedSizes{batchSize, sequenceLength,
-                                                 numHeads, headSize};
-        Torch::ValueTensorType attnType =
-            cast<Torch::ValueTensorType>(attention.getType());
-        Value attnTransposed = Torch::AtenTransposeIntOp::create(
-            rewriter, loc,
-            attnType.getWithSizesAndDtype(attnTransposedSizes,
-                                          attnType.getOptionalDtype()),
-            attention, cstDim1, cstDim2);
-
-        // Flatten: [batch, seq, num_heads, head_size] -> [batch, seq, hidden]
-        attention = Torch::AtenFlattenUsingIntsOp::create(
-            rewriter, loc, resultTypes[0], attnTransposed, cstDim2, cstDim3);
-
-        rewriter.replaceOp(binder.op, {attention, presentKey, presentValue});
-        return success();
-      });
+  patterns.onOp("GroupQueryAttention", 1, convertGroupQueryAttention);
   patterns.onOp(
       "QLinearAdd", 1,
       [](OpBinder binder, ConversionPatternRewriter &rewriter) {

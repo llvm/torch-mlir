@@ -1787,3 +1787,31 @@ def IndexPutMixedIntBoolModule_basic(module, tu: TestUtils):
     mask = torch.tensor([True, False, True, True, False])
     values = tu.rand(3)
     module.forward(input_t, idx, mask, values)
+
+
+# index_put with an all-false mask: the mask selects no rows, to which the
+# one-element column index broadcasts, so nothing is written.
+class IndexPutEmptyMaskModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1], torch.bool, True),
+            ([1], torch.int64, True),
+        ]
+    )
+    def forward(self, input, mask, cols):
+        input = input.clone()
+        input[mask, cols] = 0.0
+        return input
+
+
+@register_test_case(module_factory=lambda: IndexPutEmptyMaskModule())
+def IndexPutEmptyMaskModule_basic(module, tu: TestUtils):
+    module.forward(
+        tu.rand(4, 5), torch.zeros(4, dtype=torch.bool), tu.randint(1, high=5)
+    )

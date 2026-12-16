@@ -141,6 +141,23 @@ public:
     if (padRank > (uint64_t)rank)
       return rewriter.notifyMatchFailure(op, "padding exceeds tensor rank");
 
+    // Reject static crops that exceed a static dim before creating IR. The pad
+    // list holds (low, high) pairs starting from the last dim.
+    for (uint64_t i = 0; i < padRank; ++i) {
+      int64_t dimSize = type.getDimSize(rank - 1 - i);
+      if (ShapedType::isDynamic(dimSize))
+        continue;
+      int64_t crop = 0;
+      for (Value amount : {padVals[2 * i], padVals[2 * i + 1]}) {
+        int64_t constant;
+        if (matchPattern(amount, m_TorchConstantInt(&constant)))
+          crop += std::max<int64_t>(-constant, 0);
+      }
+      if (crop > dimSize)
+        return rewriter.notifyMatchFailure(op,
+                                           "expected crops that fit the dim");
+    }
+
     // Start with zero pad and crop amounts for the leading dims that the pad
     // list does not cover.
     int64_t noPad = rank - padRank;
@@ -180,19 +197,24 @@ public:
         size = rewriter.createOrFold<arith::SubIOp>(
             loc, size,
             getValueOrCreateConstantIndexOp(rewriter, loc, highCrop[dim]));
-        std::optional<int64_t> staticSize = getConstantIntValue(size);
-        if (staticSize && *staticSize < 0)
-          return rewriter.notifyMatchFailure(op,
-                                             "expected crops that fit the dim");
         // Check at runtime that the crops fit the dim, unless the cropped size
-        // is static or the shapes are strict.
-        if (!staticSize && !isAssumingStrictSymbolicShapes(rewriter)) {
+        // is static, which the check above covers, or the shapes are strict.
+        if (!getConstantIntValue(size) &&
+            !isAssumingStrictSymbolicShapes(rewriter)) {
           Value fits = arith::CmpIOp::create(
               rewriter, loc, arith::CmpIPredicate::sge, size,
               arith::ConstantIndexOp::create(rewriter, loc, 0));
           cf::AssertOp::create(
               rewriter, loc, fits,
               rewriter.getStringAttr("expected crops that fit the dim"));
+        }
+        // A static low crop that reaches the end of a static dim, as a zero
+        // crop of an empty dim does, fits only if the result is empty. The
+        // static zero size keeps the slice offset, which must lie inside the
+        // dim, out of the IR.
+        if (isEqualConstantIntOrValue(lowCrop[dim], dimSize)) {
+          sizes.push_back(zero);
+          continue;
         }
         sizes.push_back(getAsOpFoldResult(size));
       }

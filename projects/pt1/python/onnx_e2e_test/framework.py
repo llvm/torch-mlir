@@ -197,6 +197,9 @@ class OnnxTestCase:
     # Evaluate the reference with ONNX Runtime instead of onnx.reference, for
     # ops that onnx.reference does not implement correctly.
     use_onnxruntime_reference: bool = False
+    # Outputs that ONNX Runtime writes into the buffer of an input, by output
+    # name, such as a present KV cache that shares the buffer of its past one.
+    onnxruntime_shared_buffers: Optional[dict[str, str]] = None
 
     def graph(self):
         raise NotImplementedError
@@ -226,7 +229,11 @@ class OnnxTestCase:
         # Local imports so that the pure descriptor path (registration) does not
         # pull in the reference evaluator / numpy input machinery.
         from .config import materialize_inputs
-        from .reference import mark_onnxruntime_reference, run_reference
+        from .reference import (
+            mark_onnxruntime_reference,
+            mark_onnxruntime_shared_buffers,
+            run_reference,
+        )
 
         annotations = cls._input_annotations()
         # A -1 in an annotation shape marks a dynamic dim: TensorPlaceholder /
@@ -277,6 +284,8 @@ class OnnxTestCase:
         )
         if cls.use_onnxruntime_reference:
             mark_onnxruntime_reference(probe_model)
+        if cls.onnxruntime_shared_buffers:
+            mark_onnxruntime_shared_buffers(probe_model, cls.onnxruntime_shared_buffers)
         numpy_inputs = materialize_inputs(cls.input_placeholders(), seed=0)
         feed = {
             annotation[0]: arr for (annotation, arr) in zip(annotations, numpy_inputs)
@@ -305,4 +314,6 @@ class OnnxTestCase:
         )
         if cls.use_onnxruntime_reference:
             mark_onnxruntime_reference(model)
+        if cls.onnxruntime_shared_buffers:
+            mark_onnxruntime_shared_buffers(model, cls.onnxruntime_shared_buffers)
         return model

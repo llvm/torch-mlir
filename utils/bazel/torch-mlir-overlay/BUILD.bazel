@@ -759,6 +759,7 @@ cc_library(
         ":TorchMLIRTMTensorOpsIncGen",
         ":TorchMLIRTMTensorScalarLoopOpInterfaceIncGen",
         "@llvm-project//mlir:AffineDialect",
+        "@llvm-project//mlir:ArithUtils",
         "@llvm-project//mlir:ControlFlowInterfaces",
         "@llvm-project//mlir:Dialect",
         "@llvm-project//mlir:DialectUtils",
