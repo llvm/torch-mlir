@@ -805,13 +805,14 @@ func.func @torch.aten.transpose$no_convert$incompatible_result(%arg0: !torch.vte
 // -----
 
 // A rank-4 input (batch, num_heads, seq, head_size) is rotated with
-// position_ids indexing dims 0 and 2.
+// position_ids indexing dims 0 and 2. Static shapes need no runtime check.
 // CHECK-DAG: #[[$ID:.+]] = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
 // CHECK-DAG: #[[$POS:.+]] = affine_map<(d0, d1, d2, d3) -> (d0, d2)>
 // CHECK-LABEL:   func.func @torch.onnx.rotary_embedding$rank4(
 // CHECK:           %[[SIN:.*]] = torch_c.to_builtin_tensor %arg3 : !torch.vtensor<[4,3],f32> -> tensor<4x3xf32>
 // CHECK:           %[[COS:.*]] = torch_c.to_builtin_tensor %arg2 : !torch.vtensor<[4,3],f32> -> tensor<4x3xf32>
 // CHECK:           %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[1,3,2,6],f32> -> tensor<1x3x2x6xf32>
+// CHECK-NOT:       cf.assert
 // CHECK:           %[[EMPTY:.*]] = tensor.empty() : tensor<1x3x2x6xf32>
 // CHECK-DAG:       %[[ROT_DIM:.*]] = arith.constant 6 : index
 // CHECK-DAG:       %[[HALF_ROT_DIM:.*]] = arith.constant 3 : index
@@ -845,11 +846,25 @@ func.func @torch.onnx.rotary_embedding$rank4(%arg0: !torch.vtensor<[1,3,2,6],f32
 
 // -----
 
-// A rank-4 input with a dynamic batch and seq keeps both dims dynamic.
+// A rank-4 input with a dynamic batch and seq keeps both dims dynamic. The
+// dynamic position_ids dims must match them at runtime.
 // CHECK-DAG: #[[$ID:.+]] = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
 // CHECK-DAG: #[[$POS:.+]] = affine_map<(d0, d1, d2, d3) -> (d0, d2)>
 // CHECK-LABEL:   func.func @torch.onnx.rotary_embedding$rank4_dynamic(
+// CHECK:           %[[POS_IDS:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[?,?],si64> -> tensor<?x?xi64>
 // CHECK:           %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[?,1,?,6],f32> -> tensor<?x1x?x6xf32>
+// CHECK:           %[[C0:.*]] = arith.constant 0 : index
+// CHECK:           %[[POS_BATCH:.*]] = tensor.dim %[[POS_IDS]], %[[C0]] : tensor<?x?xi64>
+// CHECK:           %[[C0_0:.*]] = arith.constant 0 : index
+// CHECK:           %[[IN_BATCH:.*]] = tensor.dim %[[INPUT]], %[[C0_0]] : tensor<?x1x?x6xf32>
+// CHECK:           %[[SAME_BATCH:.*]] = arith.cmpi eq, %[[POS_BATCH]], %[[IN_BATCH]] : index
+// CHECK:           cf.assert %[[SAME_BATCH]], "expected position_ids of shape (batch, seq), (1) or ()"
+// CHECK:           %[[C1:.*]] = arith.constant 1 : index
+// CHECK:           %[[POS_SEQ:.*]] = tensor.dim %[[POS_IDS]], %[[C1]] : tensor<?x?xi64>
+// CHECK:           %[[C2:.*]] = arith.constant 2 : index
+// CHECK:           %[[IN_SEQ:.*]] = tensor.dim %[[INPUT]], %[[C2]] : tensor<?x1x?x6xf32>
+// CHECK:           %[[SAME_SEQ:.*]] = arith.cmpi eq, %[[POS_SEQ]], %[[IN_SEQ]] : index
+// CHECK:           cf.assert %[[SAME_SEQ]], "expected position_ids of shape (batch, seq), (1) or ()"
 // CHECK:           %[[BATCH:.*]] = tensor.dim %[[INPUT]], %{{.*}} : tensor<?x1x?x6xf32>
 // CHECK:           %[[SEQ:.*]] = tensor.dim %[[INPUT]], %{{.*}} : tensor<?x1x?x6xf32>
 // CHECK:           %[[EMPTY:.*]] = tensor.empty(%[[BATCH]], %[[SEQ]]) : tensor<?x1x?x6xf32>
@@ -865,18 +880,24 @@ func.func @torch.onnx.rotary_embedding$rank4_dynamic(%arg0: !torch.vtensor<[?,1,
 // -----
 
 // A cache length known only at runtime reads the caches at the position ids.
-// Only the cos_cache width, which gives the rotary dim, must be static.
+// Only the cos_cache width, which gives the rotary dim, must be static. A
+// cache dim that is dynamic in either cache must match at runtime.
 // CHECK-LABEL:   func.func @torch.onnx.rotary_embedding$dynamic_cache_length(
 // CHECK:           %[[SIN:.*]] = torch_c.to_builtin_tensor %arg3 : !torch.vtensor<[?,?],f32> -> tensor<?x?xf32>
 // CHECK:           %[[COS:.*]] = torch_c.to_builtin_tensor %arg2 : !torch.vtensor<[?,3],f32> -> tensor<?x3xf32>
-// CHECK:           %[[HALF_ROT_DIM:.*]] = arith.constant 3 : index
-// CHECK:           linalg.generic
-// CHECK:           ^bb0(%{{.*}}: f32, %[[POS_ID:.*]]: i64, %{{.*}}: f32):
-// CHECK:             %[[H:.*]] = linalg.index 3 : index
-// CHECK:             %[[CACHE_IDX:.*]] = arith.remsi %[[H]], %[[HALF_ROT_DIM]] : index
-// CHECK:             %[[POS_IDX:.*]] = arith.index_cast %[[POS_ID]] : i64 to index
-// CHECK:             tensor.extract %[[COS]]{{\[}}%[[POS_IDX]], %[[CACHE_IDX]]] : tensor<?x3xf32>
-// CHECK:             tensor.extract %[[SIN]]{{\[}}%[[POS_IDX]], %[[CACHE_IDX]]] : tensor<?x?xf32>
+// CHECK:           %[[C0:.*]] = arith.constant 0 : index
+// CHECK:           %[[COS_LEN:.*]] = tensor.dim %[[COS]], %[[C0]] : tensor<?x3xf32>
+// CHECK:           %[[C0_0:.*]] = arith.constant 0 : index
+// CHECK:           %[[SIN_LEN:.*]] = tensor.dim %[[SIN]], %[[C0_0]] : tensor<?x?xf32>
+// CHECK:           %[[SAME_LEN:.*]] = arith.cmpi eq, %[[COS_LEN]], %[[SIN_LEN]] : index
+// CHECK:           cf.assert %[[SAME_LEN]], "expected cos_cache and sin_cache of the same shape"
+// CHECK:           %[[C1:.*]] = arith.constant 1 : index
+// CHECK:           %[[SIN_WIDTH:.*]] = tensor.dim %[[SIN]], %[[C1]] : tensor<?x?xf32>
+// CHECK:           %[[COS_WIDTH:.*]] = arith.constant 3 : index
+// CHECK:           %[[SAME_WIDTH:.*]] = arith.cmpi eq, %[[COS_WIDTH]], %[[SIN_WIDTH]] : index
+// CHECK:           cf.assert %[[SAME_WIDTH]], "expected cos_cache and sin_cache of the same shape"
+// CHECK:             tensor.extract %[[COS]]{{\[}}%{{.*}}, %{{.*}}] : tensor<?x3xf32>
+// CHECK:             tensor.extract %[[SIN]]{{\[}}%{{.*}}, %{{.*}}] : tensor<?x?xf32>
 func.func @torch.onnx.rotary_embedding$dynamic_cache_length(%arg0: !torch.vtensor<[1,2,3,6],f32>, %arg1: !torch.vtensor<[1,3],si64>, %arg2: !torch.vtensor<[?,3],f32>, %arg3: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[1,2,3,6],f32> {
   %int0 = torch.constant.int 0
   %float = torch.constant.float 1.000000e+00
@@ -910,11 +931,20 @@ func.func @torch.onnx.rotary_embedding$no_convert$cache_shapes(%arg0: !torch.vte
 // -----
 
 // A rank-3 input (batch, seq, num_heads * head_size) is expanded to
-// (batch, seq, num_heads, head_size) with position_ids indexing dims 0 and 1.
+// (batch, seq, num_heads, head_size) with position_ids indexing dims 0 and 1,
+// which the dynamic position_ids dims must match at runtime.
 // CHECK-DAG: #[[$ID:.+]] = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
 // CHECK-DAG: #[[$POS:.+]] = affine_map<(d0, d1, d2, d3) -> (d0, d1)>
 // CHECK-LABEL:   func.func @torch.onnx.rotary_embedding$rank3_dynamic(
+// CHECK:           %[[POS_IDS:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[?,?],si64> -> tensor<?x?xi64>
 // CHECK:           %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[?,?,8],f32> -> tensor<?x?x8xf32>
+// CHECK:           cf.assert
+// CHECK:           %[[C1:.*]] = arith.constant 1 : index
+// CHECK:           %[[POS_SEQ:.*]] = tensor.dim %[[POS_IDS]], %[[C1]] : tensor<?x?xi64>
+// CHECK:           %[[C1_0:.*]] = arith.constant 1 : index
+// CHECK:           %[[IN_SEQ:.*]] = tensor.dim %[[INPUT]], %[[C1_0]] : tensor<?x?x8xf32>
+// CHECK:           %[[SAME_SEQ:.*]] = arith.cmpi eq, %[[POS_SEQ]], %[[IN_SEQ]] : index
+// CHECK:           cf.assert %[[SAME_SEQ]], "expected position_ids of shape (batch, seq), (1) or ()"
 // CHECK:           %[[BATCH:.*]] = tensor.dim %[[INPUT]], %{{.*}} : tensor<?x?x8xf32>
 // CHECK:           %[[SEQ:.*]] = tensor.dim %[[INPUT]], %{{.*}} : tensor<?x?x8xf32>
 // CHECK:           %[[EXPANDED:.*]] = tensor.expand_shape %[[INPUT]] {{\[}}[0], [1], [2, 3]] output_shape [%[[BATCH]], %[[SEQ]], 2, 4] : tensor<?x?x8xf32> into tensor<?x?x2x4xf32>
@@ -980,6 +1010,23 @@ func.func @torch.onnx.rotary_embedding$position_offset(%arg0: !torch.vtensor<[1,
   %float = torch.constant.float 1.000000e+00
   %0 = torch.onnx.rotary_embedding %arg0, %arg1, %arg2, %arg3, %int0, %int0, %int0, %int0, %float : !torch.vtensor<[1,3,2,6],f32>, !torch.vtensor<[],si64>, !torch.vtensor<[4,3],f32>, !torch.vtensor<[4,3],f32>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.float -> !torch.vtensor<[1,3,2,6],f32>
   return %0 : !torch.vtensor<[1,3,2,6],f32>
+}
+
+// -----
+
+// A rank-1 position_ids of dynamic size must hold one offset at runtime.
+// CHECK-LABEL:   func.func @torch.onnx.rotary_embedding$dynamic_position_offset(
+// CHECK:           %[[POS_IDS:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[?],si64> -> tensor<?xi64>
+// CHECK:           %[[C0:.*]] = arith.constant 0 : index
+// CHECK:           %[[SIZE:.*]] = tensor.dim %[[POS_IDS]], %[[C0]] : tensor<?xi64>
+// CHECK:           %[[ONE:.*]] = arith.constant 1 : index
+// CHECK:           %[[IS_ONE:.*]] = arith.cmpi eq, %[[SIZE]], %[[ONE]] : index
+// CHECK:           cf.assert %[[IS_ONE]], "expected position_ids of shape (batch, seq), (1) or ()"
+func.func @torch.onnx.rotary_embedding$dynamic_position_offset(%arg0: !torch.vtensor<[2,3,2,6],f32>, %arg1: !torch.vtensor<[?],si64>, %arg2: !torch.vtensor<[4,3],f32>, %arg3: !torch.vtensor<[4,3],f32>) -> !torch.vtensor<[2,3,2,6],f32> {
+  %int0 = torch.constant.int 0
+  %float = torch.constant.float 1.000000e+00
+  %0 = torch.onnx.rotary_embedding %arg0, %arg1, %arg2, %arg3, %int0, %int0, %int0, %int0, %float : !torch.vtensor<[2,3,2,6],f32>, !torch.vtensor<[?],si64>, !torch.vtensor<[4,3],f32>, !torch.vtensor<[4,3],f32>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.float -> !torch.vtensor<[2,3,2,6],f32>
+  return %0 : !torch.vtensor<[2,3,2,6],f32>
 }
 
 // -----

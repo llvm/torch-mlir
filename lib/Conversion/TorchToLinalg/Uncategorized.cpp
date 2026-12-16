@@ -5583,6 +5583,40 @@ public:
     if (failed(parameters))
       return failure();
 
+    // ONNX Runtime requires cos_cache and sin_cache of the same shape and
+    // position_ids of shape (batch, seq), (1) or (). The body relies on these
+    // shapes, so check the sizes known only at runtime. getRotaryParameters
+    // has compared the static ones.
+    auto checkSameSize = [&](OpFoldResult lhs, OpFoldResult rhs,
+                             StringRef message) {
+      if (isa<Attribute>(lhs) && isa<Attribute>(rhs))
+        return;
+      Value lhsValue = getValueOrCreateConstantIndexOp(rewriter, loc, lhs);
+      Value rhsValue = getValueOrCreateConstantIndexOp(rewriter, loc, rhs);
+      Value isSameSize = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::eq, lhsValue, rhsValue);
+      cf::AssertOp::create(rewriter, loc, isSameSize,
+                           rewriter.getStringAttr(message));
+    };
+    for (int64_t dim = 0; dim < 2; ++dim) {
+      OpFoldResult cosSize = tensor::getMixedSize(rewriter, loc, cosCache, dim);
+      OpFoldResult sinSize = tensor::getMixedSize(rewriter, loc, sinCache, dim);
+      checkSameSize(cosSize, sinSize,
+                    "expected cos_cache and sin_cache of the same shape");
+    }
+    int64_t positionIdsRank =
+        cast<RankedTensorType>(positionIds.getType()).getRank();
+    for (int64_t dim = 0; dim < positionIdsRank; ++dim) {
+      OpFoldResult size = tensor::getMixedSize(rewriter, loc, positionIds, dim);
+      OpFoldResult expectedSize =
+          positionIdsRank == 1
+              ? OpFoldResult(rewriter.getIndexAttr(1))
+              : tensor::getMixedSize(rewriter, loc, input,
+                                     dim == 0 ? 0 : inputType.getRank() - 2);
+      checkSameSize(size, expectedSize,
+                    "expected position_ids of shape (batch, seq), (1) or ()");
+    }
+
     // A rank-4 input is (batch, num_heads, seq, head_size). A rank-3 input
     // (batch, seq, num_heads * head_size) is expanded to
     // (batch, seq, num_heads, head_size).
@@ -5610,8 +5644,6 @@ public:
     AffineMap identityMap =
         AffineMap::getMultiDimIdentityMap(4, rewriter.getContext());
     // A single position_ids value is an offset added to the seq index.
-    int64_t positionIdsRank =
-        cast<RankedTensorType>(positionIds.getType()).getRank();
     AffineMap positionIdsMap =
         positionIdsRank == 2
             ? identityMap.getSubMap({0, seqDim})
