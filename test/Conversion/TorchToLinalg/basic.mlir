@@ -688,6 +688,20 @@ func.func @torch.aten.neg.f16(%arg0: !torch.vtensor<[?,?],f16>) -> !torch.vtenso
 
 // -----
 
+// CHECK-LABEL:     func.func @torch.aten.neg.si32
+// CHECK: linalg.generic {{.*}} {
+// CHECK-NEXT:    ^bb0(%[[LHS:.*]]: i32, %{{.*}}: i32):
+// CHECK-NEXT:      %[[ZERO:.*]] = arith.constant 0 : i32
+// CHECK-NEXT:      %[[NEG:.*]] = arith.subi %[[ZERO]], %[[LHS]] : i32
+// CHECK-NEXT:      linalg.yield %[[NEG]] : i32
+// CHECK-NEXT:    } -> tensor<?x?xi32>
+func.func @torch.aten.neg.si32(%arg0: !torch.vtensor<[?,?],si32>) -> !torch.vtensor<[?,?],si32> {
+  %0 = torch.aten.neg %arg0 : !torch.vtensor<[?,?],si32> -> !torch.vtensor<[?,?],si32>
+  return %0 : !torch.vtensor<[?,?],si32>
+}
+
+// -----
+
 // CHECK-LABEL:  func.func @torch.aten.cat$convert(
 // CHECK-SAME:         %[[ARG0:.*]]: !torch.vtensor<[?,?],f32>, %[[ARG1:.*]]: !torch.vtensor<[?,?],si32>) -> !torch.vtensor<[?,?],f32> {
 // CHECK:         %[[INT0:.*]] = torch.constant.int 0

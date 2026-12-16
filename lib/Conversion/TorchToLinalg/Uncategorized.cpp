@@ -590,7 +590,13 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     return createFpOpWithDtype<math::RsqrtOp>(b, converter, payloadArgs[0], op);
   }
   if (isa<AtenNegOp>(op)) {
-    return createFpOpWithDtype<arith::NegFOp>(b, converter, payloadArgs[0], op);
+    Value self = payloadArgs[0];
+    if (isa<IntegerType>(self.getType())) {
+      Value zero =
+          arith::ConstantOp::create(b, loc, b.getZeroAttr(self.getType()));
+      return arith::SubIOp::create(b, loc, zero, self);
+    }
+    return createFpOpWithDtype<arith::NegFOp>(b, converter, self, op);
   }
   if (isa<AtenSinOp>(op)) {
     return createFpOpWithDtype<math::SinOp>(b, converter, payloadArgs[0], op);
