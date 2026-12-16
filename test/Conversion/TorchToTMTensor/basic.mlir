@@ -215,10 +215,9 @@ func.func @index_put_negative_index(%arg0: !torch.vtensor<[5,4],f32>, %arg1: !to
 
 // -----
 
-// With sizes known only at runtime, the first index gives the broadcast size,
-// and the second one replaces it where it is 1, also by 0:
-// rows + (cols - rows) * (rows == 1). Both sizes must be that size or 1. The
-// values and the indices broadcast to that size.
+// Two runtime sizes give the broadcast size rows + (cols - rows) * (rows == 1),
+// so a size of 1 broadcasts to any size, also to 0. Both sizes are asserted to
+// be that size or 1. The values and the indices broadcast to that size.
 // CHECK-LABEL: @index_put_dynamic_index_sizes
 // CHECK:         %[[ONE:.+]] = torch.constant.int 1{{$}}
 // CHECK:         %[[ROWS:.+]] = torch.aten.size.int %arg1, %{{.+}} : !torch.vtensor<[?],si64>, !torch.int -> !torch.int
@@ -230,15 +229,46 @@ func.func @index_put_negative_index(%arg0: !torch.vtensor<[5,4],f32>, %arg1: !to
 // CHECK-NEXT:    %[[SIZE:.+]] = torch.aten.add.int %[[ROWS]], %[[STEP]] :
 // CHECK-NEXT:    torch.aten.eq.int %[[ROWS]], %[[SIZE]] :
 // CHECK:         torch.aten.eq.int %[[COLS]], %[[SIZE]] :
-// CHECK:         torch.runtime.assert %{{.+}}, "tensors are not broadcast compatible"
+// CHECK:         %[[COMPATIBLE:.+]] = torch.aten.all.bool %{{.+}} :
+// CHECK-NEXT:    torch.runtime.assert %[[COMPATIBLE]], "tensors are not broadcast compatible"
 // CHECK:         %[[SIZES:.+]] = torch.prim.ListConstruct %[[SIZE]] :
 // CHECK-NEXT:    torch.aten.broadcast_to %arg3, %[[SIZES]] :
-// CHECK-NOT:     "tensors are not broadcast compatible"
 // CHECK:         %[[INDEX_SIZES:.+]] = torch.prim.ListConstruct %[[SIZE]] :
 // CHECK-NEXT:    torch.aten.broadcast_to %{{.+}}, %[[INDEX_SIZES]] :
 func.func @index_put_dynamic_index_sizes(%input: !torch.vtensor<[4,5],f32>, %rows: !torch.vtensor<[?],si64>, %cols: !torch.vtensor<[?],si64>, %values: !torch.vtensor<[?],f32>) -> !torch.vtensor<[4,5],f32> {
   %false = torch.constant.bool false
   %indices = torch.prim.ListConstruct %rows, %cols : (!torch.vtensor<[?],si64>, !torch.vtensor<[?],si64>) -> !torch.list<vtensor>
+  %0 = torch.aten.index_put.hacked_twin %input, %indices, %values, %false : !torch.vtensor<[4,5],f32>, !torch.list<vtensor>, !torch.vtensor<[?],f32>, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// Strict symbolic shapes are assumed to be broadcast compatible, so the
+// dynamic sizes get no assert.
+// CHECK-LABEL: @index_put_dynamic_index_sizes_strict
+// CHECK:         %[[SIZE:.+]] = torch.aten.add.int
+// CHECK-NOT:     torch.runtime.assert
+// CHECK:         %[[SIZES:.+]] = torch.prim.ListConstruct %[[SIZE]] :
+// CHECK-NEXT:    torch.aten.broadcast_to %arg3, %[[SIZES]] :
+func.func @index_put_dynamic_index_sizes_strict(%input: !torch.vtensor<[4,5],f32>, %rows: !torch.vtensor<[?],si64>, %cols: !torch.vtensor<[?],si64>, %values: !torch.vtensor<[?],f32>) -> !torch.vtensor<[4,5],f32> attributes {torch.assume_strict_symbolic_shapes} {
+  %false = torch.constant.bool false
+  %indices = torch.prim.ListConstruct %rows, %cols : (!torch.vtensor<[?],si64>, !torch.vtensor<[?],si64>) -> !torch.list<vtensor>
+  %0 = torch.aten.index_put.hacked_twin %input, %indices, %values, %false : !torch.vtensor<[4,5],f32>, !torch.list<vtensor>, !torch.vtensor<[?],f32>, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// A size of 1 broadcasts to a static size of 0, so the values and the indices
+// are empty and nothing is written.
+// CHECK-LABEL: @index_put_static_empty_index
+// CHECK:         torch.aten.broadcast_to %arg3, %{{.+}} : !torch.vtensor<[?],f32>, !torch.list<int> -> !torch.vtensor<[0],f32>
+// CHECK:         torch.aten.broadcast_to %{{.+}}, %{{.+}} : !torch.vtensor<[1],si64>, !torch.list<int> -> !torch.vtensor<[0],si64>
+// CHECK:         tm_tensor.scatter {{.*}} ins(%{{.+}}, %{{.+}} : tensor<0x1x1xf32>, tensor<0x2xi64>) outs(%{{.+}} : tensor<4x5xf32>)
+func.func @index_put_static_empty_index(%input: !torch.vtensor<[4,5],f32>, %rows: !torch.vtensor<[0],si64>, %cols: !torch.vtensor<[1],si64>, %values: !torch.vtensor<[?],f32>) -> !torch.vtensor<[4,5],f32> {
+  %false = torch.constant.bool false
+  %indices = torch.prim.ListConstruct %rows, %cols : (!torch.vtensor<[0],si64>, !torch.vtensor<[1],si64>) -> !torch.list<vtensor>
   %0 = torch.aten.index_put.hacked_twin %input, %indices, %values, %false : !torch.vtensor<[4,5],f32>, !torch.list<vtensor>, !torch.vtensor<[?],f32>, !torch.bool -> !torch.vtensor<[4,5],f32>
   return %0 : !torch.vtensor<[4,5],f32>
 }

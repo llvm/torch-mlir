@@ -1789,8 +1789,8 @@ def IndexPutMixedIntBoolModule_basic(module, tu: TestUtils):
     module.forward(input_t, idx, mask, values)
 
 
-# index_put with an all-false mask: the mask selects no rows, to which the
-# one-element column index broadcasts, so nothing is written.
+# An all-false mask selects no rows, so nothing is written. The one-element
+# column index broadcasts to the empty selection.
 class IndexPutEmptyMaskModule(torch.nn.Module):
     def __init__(self):
         super().__init__()

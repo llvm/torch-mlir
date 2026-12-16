@@ -12,6 +12,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 
 using namespace mlir;
@@ -344,8 +345,6 @@ SmallVector<int64_t> Torch::getTorchaoQparamsShape(ArrayRef<int64_t> inputSizes,
   return shape;
 }
 
-// Checks whether the inputs are broadcast compatible or not. If
-// yes, then computes the final broadcast shape.
 void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
                                   ArrayRef<Value> inputs,
                                   SmallVector<int64_t> &resultShape,
@@ -360,6 +359,7 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
   Value torchCstOne = Torch::ConstantIntOp::create(
       rewriter, loc, rewriter.getI64IntegerAttr(1));
   unsigned maxRank = *llvm::max_element(ranks);
+  bool elideDynamicCheck = isAssumingStrictSymbolicShapes(rewriter);
 
   // Check whether the shapes of the tensors are broadcastable or not.
   // Two tensors are “broadcastable” if the following rules hold:
@@ -380,10 +380,11 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
       }
     }
 
-    // The size of the broadcast result: a size of 1 broadcasts to the other
-    // sizes, also to 0. A size known to be 1 keeps the broadcast size and a
-    // size known to be another value gives it. Two runtime sizes give
-    // broadcast + (size - broadcast) * (broadcast == 1).
+    // The broadcast size is not the max of the sizes, as a size of 1
+    // broadcasts to any other size, also to 0. A size known to be 1 keeps the
+    // broadcast size and a size known to be another value replaces it. Two
+    // runtime sizes give:
+    //   broadcast + (size - broadcast) * (broadcast == 1)
     Value broadcastSize = sizeInputs.front();
     for (Value size : llvm::drop_begin(sizeInputs)) {
       int64_t knownSize;
@@ -408,6 +409,13 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
     }
     broadcastSizes.push_back(broadcastSize);
 
+    // Dynamic sizes are assumed to be broadcast compatible in strict mode.
+    if (elideDynamicCheck && llvm::any_of(sizeInputs, [](Value size) {
+          int64_t knownSize;
+          return !matchPattern(size, m_TorchConstantInt(&knownSize));
+        }))
+      continue;
+
     SmallVector<Value> predicates;
     for (auto sizeVal : sizeInputs) {
       Value cmpSizeEquals =
@@ -431,8 +439,8 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
     }
   }
 
-  // If we reach here then it means all shapes are broadcast compatible. A
-  // result size is static exactly when its broadcast size folded to a constant.
+  // A result size is static exactly when its broadcast size folds to a
+  // constant.
   resultShapeValue.assign(broadcastSizes.rbegin(), broadcastSizes.rend());
   resultShape.clear();
   for (Value size : resultShapeValue) {

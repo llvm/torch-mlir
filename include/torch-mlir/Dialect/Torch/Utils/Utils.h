@@ -194,8 +194,12 @@ Type getBuiltInTypeForTorchScalar(Type type);
 Value getDtypeIntValueForType(PatternRewriter &rewriter, Location loc,
                               Type dtype);
 
-// Checks whether the inputs are broadcast compatible or not. If
-// yes, then computes the final broadcast shape.
+/// Emits a runtime assert that the inputs are broadcast compatible and computes
+/// the broadcast shape. The assert is omitted for dynamic sizes if the function
+/// assumes strict symbolic shapes. A size of 1 broadcasts to any other size,
+/// also to 0. A result size is static if it folds to a constant, so it can be
+/// more static than the types of the inputs. A pattern that replaces an op with
+/// a value of this shape casts it to the type of the op.
 void computeBroadcastShape(PatternRewriter &rewriter, Location loc,
                            ArrayRef<Value> inputs,
                            SmallVector<int64_t> &resultShape,

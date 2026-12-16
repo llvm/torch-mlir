@@ -637,8 +637,8 @@ static Value wrapNegativeIndices(OpBuilder &b, Location loc, Value input,
 
 namespace {
 
-// Broadcasts the index tensors to `broadcastShape` with the sizes
-// `broadcastSizes`, and concatenates them into a [batch, depth] tensor.
+/// Broadcasts the index tensors to `broadcastShape` with the sizes
+/// `broadcastSizes`, and concatenates them into a [batch, depth] tensor.
 Value combinePutIndices(Location loc, llvm::ArrayRef<Value> indicesRef,
                         ArrayRef<int64_t> broadcastShape,
                         ArrayRef<Value> broadcastSizes, OpBuilder b) {
@@ -799,9 +799,9 @@ static Value collapseAndMoveBatchDims(Location loc, Value values, int64_t batch,
   return AtenViewOp::create(b, loc, valuesTy, values, outDimsList);
 }
 
-// Broadcast the `values` tensor to the slice size created by the
-// `numIndices` index tensors, which broadcast to `indexShape` with the sizes
-// `indexSizes`.
+/// Broadcasts the `values` tensor to the slice size created by the
+/// `numIndices` index tensors, which broadcast to `indexShape` with the sizes
+/// `indexSizes`.
 static Value broadcastValuesToSliceSize(Location loc, Value input, Value values,
                                         size_t numIndices,
                                         ArrayRef<int64_t> indexShape,
@@ -889,18 +889,14 @@ public:
     // Filter to available indices and get the indicesMap:
     SmallVector<Value> indicesList;
     SmallVector<int64_t> indicesMap;
-    int64_t numBatchDims = 0;
     for (int i = 0, s = optionalIndicesList.size(); i < s; ++i) {
       if (isa<Torch::NoneType>(optionalIndicesList[i].getType()))
         continue;
       indicesList.push_back(
           wrapNegativeIndices(rewriter, loc, input, optionalIndicesList[i], i));
       indicesMap.push_back(i);
-
-      auto indexTy = cast<ValueTensorType>(indicesList.back().getType());
-      numBatchDims = std::max(static_cast<int64_t>(indexTy.getSizes().size()),
-                              numBatchDims);
     }
+    int64_t numBatchDims = indexShape.size();
 
     // Value broadcasting semantics require batch dimensions to be up front if
     // the indices are not sequential, otherwise they are sequentially at their
