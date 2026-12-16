@@ -215,6 +215,36 @@ func.func @index_put_negative_index(%arg0: !torch.vtensor<[5,4],f32>, %arg1: !to
 
 // -----
 
+// With sizes known only at runtime, the first index gives the broadcast size,
+// and the second one replaces it where it is 1, also by 0:
+// rows + (cols - rows) * (rows == 1). Both sizes must be that size or 1. The
+// values and the indices broadcast to that size.
+// CHECK-LABEL: @index_put_dynamic_index_sizes
+// CHECK:         %[[ONE:.+]] = torch.constant.int 1{{$}}
+// CHECK:         %[[ROWS:.+]] = torch.aten.size.int %arg1, %{{.+}} : !torch.vtensor<[?],si64>, !torch.int -> !torch.int
+// CHECK:         %[[COLS:.+]] = torch.aten.size.int %arg2, %{{.+}} : !torch.vtensor<[?],si64>, !torch.int -> !torch.int
+// CHECK-NEXT:    %[[IS_ONE:.+]] = torch.aten.eq.int %[[ROWS]], %[[ONE]] :
+// CHECK-NEXT:    %[[DIFFERENCE:.+]] = torch.aten.sub.int %[[COLS]], %[[ROWS]] :
+// CHECK-NEXT:    %[[IS_ONE_INT:.+]] = torch.aten.Int.bool %[[IS_ONE]] :
+// CHECK-NEXT:    %[[STEP:.+]] = torch.aten.mul.int %[[DIFFERENCE]], %[[IS_ONE_INT]] :
+// CHECK-NEXT:    %[[SIZE:.+]] = torch.aten.add.int %[[ROWS]], %[[STEP]] :
+// CHECK-NEXT:    torch.aten.eq.int %[[ROWS]], %[[SIZE]] :
+// CHECK:         torch.aten.eq.int %[[COLS]], %[[SIZE]] :
+// CHECK:         torch.runtime.assert %{{.+}}, "tensors are not broadcast compatible"
+// CHECK:         %[[SIZES:.+]] = torch.prim.ListConstruct %[[SIZE]] :
+// CHECK-NEXT:    torch.aten.broadcast_to %arg3, %[[SIZES]] :
+// CHECK-NOT:     "tensors are not broadcast compatible"
+// CHECK:         %[[INDEX_SIZES:.+]] = torch.prim.ListConstruct %[[SIZE]] :
+// CHECK-NEXT:    torch.aten.broadcast_to %{{.+}}, %[[INDEX_SIZES]] :
+func.func @index_put_dynamic_index_sizes(%input: !torch.vtensor<[4,5],f32>, %rows: !torch.vtensor<[?],si64>, %cols: !torch.vtensor<[?],si64>, %values: !torch.vtensor<[?],f32>) -> !torch.vtensor<[4,5],f32> {
+  %false = torch.constant.bool false
+  %indices = torch.prim.ListConstruct %rows, %cols : (!torch.vtensor<[?],si64>, !torch.vtensor<[?],si64>) -> !torch.list<vtensor>
+  %0 = torch.aten.index_put.hacked_twin %input, %indices, %values, %false : !torch.vtensor<[4,5],f32>, !torch.list<vtensor>, !torch.vtensor<[?],f32>, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
 // CHECK-LABEL: @sort_ui8
 // CHECK:         tm_tensor.sort dimension(0) outs(%{{.*}}, %{{.*}} : tensor<?xi8>, tensor<?xi64>) {
 // CHECK:         ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %{{.*}}: i64, %{{.*}}: i64):
@@ -290,4 +320,16 @@ func.func @scatter_reduce_mean_ui8(%arg0: !torch.vtensor<[10],ui8>, %arg1: !torc
   %true = torch.constant.bool true
   %0 = torch.aten.scatter_reduce.two %arg0, %int0, %arg1, %arg2, %str, %true : !torch.vtensor<[10],ui8>, !torch.int, !torch.vtensor<[4],si64>, !torch.vtensor<[4],ui8>, !torch.str, !torch.bool -> !torch.vtensor<[10],ui8>
   return %0 : !torch.vtensor<[10],ui8>
+}
+
+// -----
+
+// A uint8 index is a mask, which the decomposition of aten.index_put does not
+// expand, so it is rejected instead of read as integer indices.
+func.func @index_put_uint8_index(%arg0: !torch.vtensor<[5,4],f32>, %arg1: !torch.vtensor<[5],ui8>, %arg2: !torch.vtensor<[],f32>) -> !torch.vtensor<[5,4],f32> {
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[5],ui8>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index_put.hacked_twin'}}
+  %1 = torch.aten.index_put.hacked_twin %arg0, %0, %arg2, %false : !torch.vtensor<[5,4],f32>, !torch.list<vtensor>, !torch.vtensor<[],f32>, !torch.bool -> !torch.vtensor<[5,4],f32>
+  return %1 : !torch.vtensor<[5,4],f32>
 }

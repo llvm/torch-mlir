@@ -28,6 +28,17 @@ inline bool isValidDim(int64_t dim, int64_t inputRank) {
   return dim >= 0 && dim < inputRank;
 }
 
+/// Returns whether `type` is a mask index of the aten.index and
+/// aten.index_put op families. As in ATen, a bool or uint8 index tensor is a
+/// mask that selects the coordinates of its nonzero elements.
+inline bool isMaskIndexType(Type type) {
+  auto tensorType = dyn_cast<BaseTensorType>(type);
+  if (!tensorType || !tensorType.hasDtype())
+    return false;
+  Type dtype = tensorType.getDtype();
+  return dtype.isInteger(1) || dtype.isUnsignedInteger(8);
+}
+
 Value toIntListConstruct(PatternRewriter &rewriter, Location loc,
                          ArrayRef<int64_t> cstInput);
 
