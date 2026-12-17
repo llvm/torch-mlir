@@ -68,6 +68,8 @@ if torch_version_for_comparison() < version.parse("2.5.0.dev"):
     }
 
 LINALG_CRASHING_SET = {
+    # The JIT importer crashes while reporting unsupported nondefault strides.
+    "EmptyStridedNonDefaultModule_basic",
     # Runtime op verification: subview is out-of-bounds of the base memref
     "Conv_Transpose1dModule_basic",
     "Conv_Transpose1dStaticModule_basic",
@@ -85,6 +87,8 @@ LINALG_CRASHING_SET = {
 }
 
 TORCHDYNAMO_XFAIL_SET = {
+    # Nondefault empty_strided strides cannot satisfy the backend contract.
+    "EmptyStridedNonDefaultModule_basic",
     #### General TorchDynamo/PyTorch errors
     # torch._dynamo.exc.Unsupported: Tensor.item
     "CumsumModule_basic",
@@ -402,6 +406,8 @@ TORCHDYNAMO_CRASHING_SET = {
 }
 
 FX_IMPORTER_XFAIL_SET = {
+    # Nondefault empty_strided allocation is not lowered on this route.
+    "EmptyStridedNonDefaultModule_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # Torch-to-Linalg nearest2d rounds explicit scales up to integers and
@@ -526,7 +532,10 @@ FX_IMPORTER_XFAIL_SET = {
     "GridSamplerNearestNearTie_basic",
 }
 
-FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
+# The JIT diagnostic crash does not affect FX import.
+FX_IMPORTER_CRASHING_SET = (
+    LINALG_CRASHING_SET - {"EmptyStridedNonDefaultModule_basic"}
+) | {
     # Runtime op verification: out-of-bounds access
     "_SoftmaxModule_basic",
     "UpSampleNearest2dDynamicFactor_basic",
@@ -539,6 +548,8 @@ FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
 }
 
 FX_IMPORTER_STABLEHLO_XFAIL_SET = {
+    # Nondefault empty_strided allocation is not lowered on this route.
+    "EmptyStridedNonDefaultModule_basic",
     # The compare lowering promotes a 0-d integer tensor instead of casting it
     # to the uint8 dtype of the other operand.
     "ElementwiseGtUInt8ZeroRankTensorModule_basic",
@@ -1776,6 +1787,8 @@ STABLEHLO_PASS_SET = {
 }
 
 STABLEHLO_CRASHING_SET = {
+    # The JIT importer crashes while reporting unsupported nondefault strides.
+    "EmptyStridedNonDefaultModule_basic",
     "IndexPutWithNoneAndBroadcastModule_basic",
     "ReduceMaxAlongDimUnsignedInt_basic",
     "ReduceMinAlongDimUnsignedInt_basic",
@@ -1996,6 +2009,7 @@ TOSA_PASS_SET = {
     "EmptyModule_int",
     "EmptyModule_uint8",
     "EmptyStridedModule_basic",
+    "EmptyStridedNonDefaultModule_basic",
     "NewEmptyModuleDefaultDtype_basic",
     "NewEmptyModuleFalsePinMemory_basic",
     "NewEmptyModuleFloat2D_basic",
@@ -3439,7 +3453,8 @@ if torch_version_for_comparison() > version.parse("2.4.0.dev"):
     }
 
 
-ONNX_CRASHING_SET = LINALG_CRASHING_SET | {
+# The ONNX route passes this JIT-only diagnostic crash case.
+ONNX_CRASHING_SET = (LINALG_CRASHING_SET - {"EmptyStridedNonDefaultModule_basic"}) | {
     # ONNX-imported diagonal/as_strided hits SIGABRT before report_results runs.
     "AtenAsStridedAfterDiagonalModule_basic",
     # ONNX empty-slice/as_strided gathers from a 0-length tensor and aborts.

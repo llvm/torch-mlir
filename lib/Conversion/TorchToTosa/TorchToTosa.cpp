@@ -10750,6 +10750,43 @@ public:
           op, "Shape must be a list of Scalar constants");
     }
 
+    if constexpr (std::is_same_v<AtenOpT, AtenEmptyStridedOp>) {
+      auto rankedOutType = dyn_cast<RankedTensorType>(outType);
+      if (!rankedOutType || !rankedOutType.hasStaticShape() ||
+          !llvm::equal(shape, rankedOutType.getShape()))
+        return rewriter.notifyMatchFailure(
+            op, "empty_strided size must match a static ranked result");
+
+      SmallVector<int64_t> strides;
+      if (!matchPattern(op.getStride(), m_TorchListOfConstantInts(strides)) ||
+          strides.size() != shape.size())
+        return rewriter.notifyMatchFailure(
+            op, "empty_strided requires one constant stride per dimension");
+
+      int64_t numElements = 1;
+      int64_t storageSpan = 1;
+      for (auto [dim, stride] : llvm::zip(shape, strides)) {
+        if (dim < 0 || stride < 0 ||
+            (dim != 0 &&
+             numElements > std::numeric_limits<int64_t>::max() / dim))
+          return rewriter.notifyMatchFailure(
+              op, "empty_strided requires representable nonnegative sizes and "
+                  "strides");
+        numElements *= dim;
+        if (dim > 0 && stride != 0) {
+          if (dim - 1 >
+              (std::numeric_limits<int64_t>::max() - storageSpan) / stride)
+            return rewriter.notifyMatchFailure(
+                op, "empty_strided storage span is not representable");
+          storageSpan += (dim - 1) * stride;
+        }
+      }
+
+      // TOSA represents logical values, not storage strides. Any initial
+      // values are valid, as for empty.memory_format. Physical layout and
+      // allocation identity must be preserved by the caller's ABI.
+    }
+
     int64_t size = 1;
     for (auto s : shape)
       size *= s;
@@ -14343,6 +14380,7 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   INSERT_CONSTANT_FILL_PATTERN(AtenOnesOp, 1);
   INSERT_CONSTANT_FILL_PATTERN(AtenZerosOp, 0);
   INSERT_CONSTANT_FILL_PATTERN(AtenEmptyMemoryFormatOp, 0);
+  INSERT_CONSTANT_FILL_PATTERN(AtenEmptyStridedOp, 0);
 #undef INSERT_CONSTANT_FILL_PATTERN
 
 #define INSERT_FILL_PATTERN(AtenOp)                                            \

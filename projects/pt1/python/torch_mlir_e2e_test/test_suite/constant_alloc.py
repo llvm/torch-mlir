@@ -1965,6 +1965,29 @@ def EmptyStridedModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class EmptyStridedNonDefaultModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([5], torch.float32, True), ([], torch.float32, True)])
+    def forward(self, a, b):
+        x = torch.empty_strided([5], [4], dtype=torch.float32)
+        scalar = torch.empty_strided([], [], dtype=torch.float32)
+        # Initialize every element before comparing allocation results or views.
+        x.copy_(a)
+        scalar.copy_(b)
+        return x, scalar, x[1:4] + scalar
+
+
+@register_test_case(module_factory=lambda: EmptyStridedNonDefaultModule())
+def EmptyStridedNonDefaultModule_basic(module, tu: TestUtils):
+    module.forward(torch.arange(5, dtype=torch.float32), torch.tensor(2.5))
+
+
+# ==============================================================================
+
+
 class EmptyStridedSizeIntStrideModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
