@@ -57,6 +57,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     "OnnxMatMulInteger_ui8i8_broadcastBatch",
     # TOSA cannot lower aten.item on runtime qparams.
     "OnnxMatMulIntegerToFloat_runtimeQParams",
+    # TOSA cannot lower dynamic size.int / per-channel DQ here.
     "OnnxMatMulIntegerToFloat_dynamicColumns",
     # TOSA has no first-class PT2E per-channel-group DQ lowering.
     "OnnxMatMulNBits_4bit",
