@@ -41,7 +41,7 @@ import torch.export
 import torch.fx as torch_fx
 from torch.fx.passes.shape_prop import TensorMetadata
 
-from .fx_as_strided import rewrite_as_strided
+from .fx_as_strided import _indices, rewrite_as_strided
 
 from torch import (
     dtype as TorchDtype,
@@ -2096,6 +2096,408 @@ class GraphNodeImporter:
         # Record value mappings for remainder.
         for i, value in enumerate(operation.results):
             self.bind_node_value(node, value, i + bind_none)
+
+    def _import_hop_auto_functionalized_v2(
+        self, loc: Location, node: torch_fx.Node, hop: HigherOrderOperator
+    ):
+        # Imports the auto_functionalized_v2 HOP. Mutated arguments are removed
+        # from kwargs and reconstructed from _all_bases plus per-argument view
+        # metadata. The HOP returns (*actual_returns, *updated_bases).
+        # See: torch/_higher_order_ops/auto_functionalize.py
+        (op_overload,) = node.args
+        if not isinstance(op_overload, TorchOpOverload):
+            raise NotImplementedError(
+                "auto_functionalized_v2 over a HigherOrderOperator is not supported"
+            )
+        schema = op_overload._schema
+        assert isinstance(schema, FunctionSchema)
+        mlir_op_name = _get_mlir_op_name_for_schema(schema)
+
+        node_val = node.meta["val"]
+        is_tuple_result = isinstance(node_val, (tuple, list))
+        if is_tuple_result:
+            node_result_types = [
+                (None if v is None else self._cc.tensor_metadata_to_type(v))
+                for v in node_val
+            ]
+        else:
+            node_result_types = [
+                (
+                    None
+                    if node_val is None
+                    else self._cc.tensor_metadata_to_type(node_val)
+                )
+            ]
+        if len(schema.returns) == 0:
+            assert node_result_types[0] is None
+            ir_result_types = node_result_types[1:]
+            bind_none = 1
+        else:
+            ir_result_types = node_result_types
+            bind_none = 0
+
+        operands = []
+        for parameter in schema.arguments:
+            name = parameter.name
+            if name in node.kwargs:
+                operand = self._import_argument(loc, node.kwargs[name], parameter.type)
+            elif f"_{name}_base_index" in node.kwargs or (
+                f"_{name}_length" in node.kwargs
+            ):
+                operand = self._import_auto_functionalized_v2_mutable_arg(
+                    loc, name, parameter.type, node.kwargs
+                )
+            elif f"_{name}_size" in node.kwargs:
+                operand = self._import_auto_functionalized_v2_out_arg(
+                    loc, name, node.kwargs
+                )
+            elif parameter.has_default_value():
+                operand = self._import_default_value(
+                    loc, parameter.default_value, parameter.type
+                )
+            else:
+                raise NotImplementedError(
+                    f"auto_functionalized_v2 missing metadata for argument '{name}'"
+                )
+            operands.append(operand)
+
+        operation = _emit_operation(
+            mlir_op_name,
+            result_types=ir_result_types,
+            operands=operands,
+            loc=loc,
+        )
+
+        if is_tuple_result:
+            self._multi_result_nodes.add(node)
+        if bind_none:
+            self.bind_node_value(node, None, 0)
+        for i, value in enumerate(operation.results):
+            self.bind_node_value(node, value, i + bind_none)
+
+    def _import_auto_functionalized_v2_out_arg(
+        self, loc: Location, name: str, kwargs: Dict[str, Any]
+    ) -> Value:
+        prefix = f"_{name}"
+        for key in ("size", "stride", "dtype", "device"):
+            if f"{prefix}_{key}" not in kwargs:
+                raise NotImplementedError(
+                    f"auto_functionalized_v2 out= argument '{name}' is missing "
+                    f"metadata '{prefix}_{key}'"
+                )
+        size = kwargs[f"{prefix}_size"]
+        stride = kwargs[f"{prefix}_stride"]
+        dtype = kwargs[f"{prefix}_dtype"]
+        device = kwargs[f"{prefix}_device"]
+        if not isinstance(dtype, torch.dtype):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires static dtype for out= argument "
+                f"'{name}'"
+            )
+        if not isinstance(device, torch.device):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires static device for out= argument "
+                f"'{name}'"
+            )
+        shape = [
+            self._auto_functionalized_v2_out_int(value, f"{prefix}_size")
+            for value in size
+        ]
+        with loc:
+            size_value = self._import_auto_functionalized_v2_out_ints(
+                loc, size, f"{prefix}_size"
+            )
+            stride_value = self._import_auto_functionalized_v2_out_ints(
+                loc, stride, f"{prefix}_stride"
+            )
+            dtype_value = self._import_literal(dtype)
+            layout_value = self._import_literal(None)
+            device_value = self._import_literal(device)
+            pin_memory_value = self._import_literal(False)
+        result_type = self._cc.get_vtensor_type(torch.Size(shape), dtype)
+        return Operation.create(
+            "torch.aten.empty_strided",
+            results=[result_type],
+            operands=[
+                size_value,
+                stride_value,
+                dtype_value,
+                layout_value,
+                device_value,
+                pin_memory_value,
+            ],
+            loc=loc,
+        ).result
+
+    def _auto_functionalized_v2_out_int(self, value, what: str):
+        if isinstance(value, torch_fx.Node):
+            value = value.meta.get("val")
+        if type(value) is int or isinstance(value, torch.SymInt):
+            return value
+        raise NotImplementedError(
+            f"auto_functionalized_v2 requires static or symbolic {what} for out= "
+            "arguments"
+        )
+
+    def _import_auto_functionalized_v2_out_ints(
+        self, loc: Location, values, what: str
+    ) -> Value:
+        operands = []
+        for value in values:
+            self._auto_functionalized_v2_out_int(value, what)
+            if isinstance(value, torch_fx.Node):
+                operands.append(self._import_argument(loc, value, None))
+            elif isinstance(value, torch.SymInt):
+                operands.append(self._import_argument(loc, value.node, None))
+            else:
+                with loc:
+                    operands.append(self._import_literal(value))
+        result_type = IrType.parse(PY_TYPE_TO_TORCH_LIST_TYPE[int], context=self._c)
+        return Operation.create(
+            "torch.prim.ListConstruct",
+            results=[result_type],
+            operands=operands,
+            loc=loc,
+        ).result
+
+    def _import_auto_functionalized_v2_mutable_arg(
+        self, loc: Location, name: str, arg_type, kwargs: Dict[str, Any]
+    ) -> Value:
+        if isinstance(arg_type, torch.OptionalType):
+            arg_type = arg_type.getElementType()
+        if isinstance(arg_type, torch.ListType):
+            return self._import_auto_functionalized_v2_mutable_tensor_list(
+                loc, name, arg_type, kwargs
+            )
+        if isinstance(arg_type, torch.TensorType):
+            return self._import_auto_functionalized_v2_tensor(loc, f"_{name}", kwargs)
+        raise NotImplementedError(
+            f"Unsupported mutable argument type for auto_functionalized_v2: {arg_type}"
+        )
+
+    def _import_auto_functionalized_v2_mutable_tensor_list(
+        self, loc: Location, name: str, list_type, kwargs: Dict[str, Any]
+    ) -> Value:
+        prefix = f"_{name}"
+        length = kwargs[f"{prefix}_length"]
+        if length is None:
+            with loc:
+                return self._import_literal(None)
+        element_type = list_type.getElementType()
+        optional_elements = isinstance(element_type, torch.OptionalType)
+        if optional_elements:
+            element_type = element_type.getElementType()
+        if not isinstance(element_type, torch.TensorType):
+            raise NotImplementedError(
+                "Unsupported mutable list argument type for "
+                f"auto_functionalized_v2: {list_type}"
+            )
+        elements = [
+            self._import_auto_functionalized_v2_tensor(loc, f"{prefix}_{i}", kwargs)
+            for i in range(length)
+        ]
+        torch_list_type = (
+            PY_TYPE_TO_TORCH_OPTIONAL_LIST_TYPE["vtensor"]
+            if optional_elements
+            else PY_TYPE_TO_TORCH_LIST_TYPE["vtensor"]
+        )
+        result_type = IrType.parse(torch_list_type, context=self._c)
+        return Operation.create(
+            "torch.prim.ListConstruct",
+            results=[result_type],
+            operands=elements,
+            loc=loc,
+        ).result
+
+    def _import_auto_functionalized_v2_tensor(
+        self, loc: Location, prefix: str, kwargs: Dict[str, Any]
+    ) -> Value:
+        base_index = kwargs[f"{prefix}_base_index"]
+        if base_index is None:
+            with loc:
+                return self._import_literal(None)
+        base_node = kwargs["_all_bases"][base_index]
+        base = self._import_argument(loc, base_node, None)
+        if f"{prefix}_alias" in kwargs:
+            # An alias view has the same value as its base tensor.
+            return base
+        if f"{prefix}_slice_dim" in kwargs:
+            return self._import_auto_functionalized_v2_slice(
+                loc, base, base_node, prefix, kwargs
+            )
+        if f"{prefix}_storage_offset" in kwargs:
+            return self._import_auto_functionalized_v2_as_strided(
+                loc, base, base_node, prefix, kwargs
+            )
+        return base
+
+    def _auto_functionalized_v2_base_value(
+        self, base_node, prefix: str
+    ) -> torch.Tensor:
+        base_value = (
+            base_node.meta.get("val")
+            if isinstance(base_node, torch_fx.Node)
+            else base_node
+        )
+        if not isinstance(base_value, torch.Tensor):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires tensor metadata to reconstruct "
+                f"view '{prefix}'"
+            )
+        return base_value
+
+    def _import_auto_functionalized_v2_slice(
+        self,
+        loc: Location,
+        base: Value,
+        base_node,
+        prefix: str,
+        kwargs: Dict[str, Any],
+    ) -> Value:
+        dim = kwargs[f"{prefix}_slice_dim"]
+        start = kwargs[f"{prefix}_slice_start"]
+        end = kwargs[f"{prefix}_slice_end"]
+        base_value = self._auto_functionalized_v2_base_value(base_node, prefix)
+        view_shape = self._auto_functionalized_v2_slice_shape(
+            base_value, dim, start, end, prefix
+        )
+        with loc:
+            dim_value = self._import_argument(loc, dim, None)
+            start_value = self._import_argument(loc, start, None)
+            end_value = self._import_argument(loc, end, None)
+            step_value = self._import_literal(1)
+        result_type = self._cc.get_vtensor_type(
+            torch.Size(view_shape), base_value.dtype
+        )
+        return Operation.create(
+            "torch.aten.slice.Tensor",
+            results=[result_type],
+            operands=[base, dim_value, start_value, end_value, step_value],
+            loc=loc,
+        ).result
+
+    def _auto_functionalized_v2_slice_shape(
+        self, base_value: torch.Tensor, dim, start, end, prefix: str
+    ) -> List[Any]:
+        if type(dim) is not int:
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires a static slice dim for '{prefix}'"
+            )
+        base_shape = list(base_value.size())
+        if not (-len(base_shape) <= dim < len(base_shape)):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 slice dim is out of range for '{prefix}'"
+            )
+        if dim < 0:
+            dim += len(base_shape)
+        start = self._auto_functionalized_v2_slice_bound(start, prefix)
+        end = self._auto_functionalized_v2_slice_bound(end, prefix)
+        if type(start) is int and type(end) is int:
+            length = base_shape[dim]
+            if type(length) is int:
+                start = self._normalize_slice_bound(start, length)
+                end = self._normalize_slice_bound(end, length)
+            view_dim = max(0, end - start)
+        else:
+            view_dim = end - start
+        if type(view_dim) is not int and not isinstance(view_dim, torch.SymInt):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires static or symbolic slice bounds "
+                f"for '{prefix}'"
+            )
+        return [view_dim if i == dim else size for i, size in enumerate(base_shape)]
+
+    def _auto_functionalized_v2_slice_bound(self, value, prefix: str):
+        if isinstance(value, torch_fx.Node):
+            value = value.meta.get("val")
+        if type(value) is int or isinstance(value, torch.SymInt):
+            return value
+        raise NotImplementedError(
+            f"auto_functionalized_v2 requires static or symbolic slice bounds "
+            f"for '{prefix}'"
+        )
+
+    def _normalize_slice_bound(self, bound: int, length: int) -> int:
+        if bound < 0:
+            bound += length
+        return max(0, min(bound, length))
+
+    def _import_auto_functionalized_v2_as_strided(
+        self,
+        loc: Location,
+        base: Value,
+        base_node,
+        prefix: str,
+        kwargs: Dict[str, Any],
+    ) -> Value:
+        base_value = self._auto_functionalized_v2_base_value(base_node, prefix)
+        size = self._auto_functionalized_v2_static_ints(
+            kwargs[f"{prefix}_size"], f"{prefix}_size"
+        )
+        stride = self._auto_functionalized_v2_static_ints(
+            kwargs[f"{prefix}_stride"], f"{prefix}_stride"
+        )
+        offset = self._auto_functionalized_v2_static_int(
+            kwargs[f"{prefix}_storage_offset"], f"{prefix}_storage_offset"
+        )
+        base_shape = self._auto_functionalized_v2_static_ints(
+            base_value.size(), f"{prefix} base shape"
+        )
+        base_stride = self._auto_functionalized_v2_static_ints(
+            base_value.stride(), f"{prefix} base stride"
+        )
+        base_offset = self._auto_functionalized_v2_static_int(
+            base_value.storage_offset(), f"{prefix} base storage_offset"
+        )
+        try:
+            with unset_fake_temporarily():
+                indices = _indices(
+                    base_shape,
+                    base_stride,
+                    base_offset,
+                    size,
+                    stride,
+                    offset,
+                )
+        except ValueError as e:
+            raise ValueError(
+                f"auto_functionalized_v2 cannot reconstruct view '{prefix}': {e}"
+            ) from e
+        with loc:
+            index_values = [self._import_literal(index) for index in indices]
+        index_list_type = IrType.parse(
+            PY_TYPE_TO_TORCH_OPTIONAL_LIST_TYPE["vtensor"], context=self._c
+        )
+        index_list = Operation.create(
+            "torch.prim.ListConstruct",
+            results=[index_list_type],
+            operands=index_values,
+            loc=loc,
+        ).result
+        result_type = self._cc.get_vtensor_type(torch.Size(size), base_value.dtype)
+        return Operation.create(
+            "torch.aten.index.Tensor",
+            results=[result_type],
+            operands=[base, index_list],
+            loc=loc,
+        ).result
+
+    def _auto_functionalized_v2_static_ints(self, values, what: str):
+        result = []
+        for value in values:
+            if type(value) is not int:
+                raise NotImplementedError(
+                    f"auto_functionalized_v2 requires static {what} to reconstruct views"
+                )
+            result.append(value)
+        return tuple(result)
+
+    def _auto_functionalized_v2_static_int(self, value, what: str) -> int:
+        if type(value) is not int:
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires static {what} to reconstruct views"
+            )
+        return value
 
     def _import_hop_flex_attention(
         self, loc: Location, node: torch_fx.Node, hop: HigherOrderOperator
