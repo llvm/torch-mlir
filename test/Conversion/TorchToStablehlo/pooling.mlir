@@ -344,3 +344,41 @@ func.func @torch.aten.avg_pool2d$count_include_pad(%arg0: !torch.vtensor<[?,?,?,
   %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %false, %true, %none : !torch.vtensor<[?,?,?,?],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,?,?,?],f32>
   return %3 : !torch.vtensor<[?,?,?,?],f32>
 }
+
+// -----
+
+// ceil_mode adds no partial window here (8 - 4 is divisible by 2), so the
+// floor-mode reduce_window is exact.
+// CHECK-LABEL:   func.func @torch.aten.avg_pool1d$ceil_no_partial_window(
+// CHECK-NOT:       torch.aten.avg_pool1d
+// CHECK:           stablehlo.reduce_window
+func.func @torch.aten.avg_pool1d$ceil_no_partial_window(%arg0: !torch.vtensor<[1,1,8],f32>) -> !torch.vtensor<[1,1,3],f32> {
+  %int4 = torch.constant.int 4
+  %int2 = torch.constant.int 2
+  %int0 = torch.constant.int 0
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int4 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %true, %false : !torch.vtensor<[1,1,8],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,3],f32>
+  return %3 : !torch.vtensor<[1,1,3],f32>
+}
+
+// -----
+
+// ceil_mode adds a partial window at [6, 10), which the floor-mode
+// reduce_window cannot produce, so the op is not lowered.
+func.func @torch.aten.avg_pool1d$ceil_partial_window(%arg0: !torch.vtensor<[1,1,8],f32>) -> !torch.vtensor<[1,1,3],f32> {
+  %int4 = torch.constant.int 4
+  %int3 = torch.constant.int 3
+  %int0 = torch.constant.int 0
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int4 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.avg_pool1d'}}
+  %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %true, %false : !torch.vtensor<[1,1,8],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,3],f32>
+  return %3 : !torch.vtensor<[1,1,3],f32>
+}

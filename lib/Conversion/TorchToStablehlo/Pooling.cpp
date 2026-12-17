@@ -592,6 +592,26 @@ public:
 };
 } // namespace
 
+// Returns true when the floor-mode windows that stablehlo.reduce_window
+// computes produce the static result shape, i.e. ceil_mode adds no partial
+// window. `kernel`, `stride` and `padding` are the full-rank reduce_window
+// attributes; `padding` holds a [low, high] pair per dim.
+static bool
+floorWindowsMatchResult(RankedTensorType inputTy, ArrayRef<int64_t> outShape,
+                        ArrayRef<int64_t> kernel, ArrayRef<int64_t> stride,
+                        ArrayRef<int64_t> padding, int64_t spatialRank) {
+  int64_t rank = inputTy.getRank();
+  for (int64_t i = rank - spatialRank; i < rank; ++i) {
+    int64_t inDim = inputTy.getDimSize(i);
+    if (ShapedType::isDynamic(inDim) || ShapedType::isDynamic(outShape[i]))
+      return false;
+    int64_t padded = inDim + padding[2 * i] + padding[2 * i + 1];
+    if ((padded - kernel[i]) / stride[i] + 1 != outShape[i])
+      return false;
+  }
+  return true;
+}
+
 namespace {
 template <typename AtenOpT, int Dim>
 class ConvertAtenAvgPoolOp : public ConvertAtenOp<AtenOpT> {
@@ -679,6 +699,14 @@ public:
     } else {
       assert(false && "Unsupported pooling dimension");
     }
+
+    // The lowering below always computes floor-mode windows. With ceil_mode,
+    // that is only correct when ceil adds no extra window, so reject the rest.
+    if (ceilMode &&
+        !floorWindowsMatchResult(inputTy, outShape, stablehloKernelSize,
+                                 stablehloStride, stablehloPadding, Dim))
+      return rewriter.notifyMatchFailure(
+          op, "ceil_mode is only supported when it adds no partial window!");
 
     const auto &options = ConvertAtenOp<AtenOpT>::getOptions();
     Value initVal = createInitialValueForAtenPoolingOp(
