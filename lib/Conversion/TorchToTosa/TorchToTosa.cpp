@@ -10750,6 +10750,46 @@ public:
           op, "Shape must be a list of Scalar constants");
     }
 
+    if constexpr (std::is_same_v<AtenOpT, AtenEmptyPermutedOp>) {
+      auto rankedOutType = dyn_cast<RankedTensorType>(outType);
+      if (!rankedOutType || !rankedOutType.hasStaticShape())
+        return rewriter.notifyMatchFailure(
+            op, "empty_permuted requires a static ranked result");
+      if (!llvm::equal(shape, rankedOutType.getShape()))
+        return rewriter.notifyMatchFailure(
+            op, "empty_permuted size must match the result shape");
+
+      SmallVector<int64_t> physicalLayout;
+      if (!matchPattern(op.getPhysicalLayout(),
+                        m_TorchListOfConstantInts(physicalLayout)))
+        return rewriter.notifyMatchFailure(
+            op, "empty_permuted requires a constant physical_layout");
+      if (physicalLayout.size() != shape.size())
+        return rewriter.notifyMatchFailure(
+            op, "empty_permuted physical_layout must be a rank permutation");
+      SmallVector<bool> seen(shape.size(), false);
+      for (int64_t dim : physicalLayout) {
+        if (dim < 0 || dim >= static_cast<int64_t>(shape.size()) || seen[dim])
+          return rewriter.notifyMatchFailure(
+              op, "empty_permuted physical_layout must be a rank permutation");
+        seen[dim] = true;
+      }
+
+      int64_t numElements = 1;
+      for (int64_t dim : shape) {
+        if (dim < 0 ||
+            (dim != 0 &&
+             numElements > std::numeric_limits<int64_t>::max() / dim))
+          return rewriter.notifyMatchFailure(
+              op, "empty_permuted requires a representable nonnegative shape");
+        numElements *= dim;
+      }
+
+      // TOSA represents logical tensor values, not PyTorch storage strides.
+      // As for empty.memory_format, any initial values are valid. Physical
+      // layout and allocation identity must be preserved by the caller's ABI.
+    }
+
     int64_t size = 1;
     for (auto s : shape)
       size *= s;
@@ -14343,6 +14383,7 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   INSERT_CONSTANT_FILL_PATTERN(AtenOnesOp, 1);
   INSERT_CONSTANT_FILL_PATTERN(AtenZerosOp, 0);
   INSERT_CONSTANT_FILL_PATTERN(AtenEmptyMemoryFormatOp, 0);
+  INSERT_CONSTANT_FILL_PATTERN(AtenEmptyPermutedOp, 0);
 #undef INSERT_CONSTANT_FILL_PATTERN
 
 #define INSERT_FILL_PATTERN(AtenOp)                                            \
