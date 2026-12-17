@@ -3720,6 +3720,110 @@ func.func @torch.aten.empty.memory_format$basic() -> !torch.vtensor<[3,4],si64> 
 
 // -----
 
+// CHECK-LABEL: func.func @torch.aten.empty_permuted$basic()
+// CHECK: %[[ZERO:.*]] = tosa.const values(dense<0> : tensor<5x3x1xi32>) : () -> tensor<5x3x1xi32>
+// CHECK: %[[CAST:.*]] = tosa.cast %[[ZERO]] input_unsigned(false) : (tensor<5x3x1xi32>) -> tensor<5x3x1xf32>
+// CHECK: %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[CAST]] : tensor<5x3x1xf32> -> !torch.vtensor<[5,3,1],f32>
+// CHECK: return %[[RESULT]] : !torch.vtensor<[5,3,1],f32>
+func.func @torch.aten.empty_permuted$basic() -> !torch.vtensor<[5,3,1],f32> {
+  %c0 = torch.constant.int 0
+  %c1 = torch.constant.int 1
+  %c2 = torch.constant.int 2
+  %c3 = torch.constant.int 3
+  %c5 = torch.constant.int 5
+  %c6 = torch.constant.int 6
+  %size = torch.prim.ListConstruct %c5, %c3, %c1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %physical_layout = torch.prim.ListConstruct %c0, %c2, %c1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %cpu = torch.constant.device "cpu"
+  %false = torch.constant.bool false
+  %out = torch.aten.empty_permuted %size, %physical_layout, %c6, %c0, %cpu, %false : !torch.list<int>, !torch.list<int>, !torch.int, !torch.int, !torch.Device, !torch.bool -> !torch.vtensor<[5,3,1],f32>
+  return %out : !torch.vtensor<[5,3,1],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.empty_permuted$scalar()
+// CHECK: %[[ZERO:.*]] = tosa.const values(dense<0> : tensor<i32>) : () -> tensor<i32>
+// CHECK: %[[CAST:.*]] = tosa.cast %[[ZERO]] input_unsigned(false) : (tensor<i32>) -> tensor<f32>
+// CHECK: %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[CAST]] : tensor<f32> -> !torch.vtensor<[],f32>
+// CHECK: return %[[RESULT]] : !torch.vtensor<[],f32>
+func.func @torch.aten.empty_permuted$scalar() -> !torch.vtensor<[],f32> {
+  %empty = torch.prim.ListConstruct : () -> !torch.list<int>
+  %none = torch.constant.none
+  %out = torch.aten.empty_permuted %empty, %empty, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[],f32>
+  return %out : !torch.vtensor<[],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_permuted$duplicate_dimension() -> !torch.vtensor<[2,3],f32> {
+  %c0 = torch.constant.int 0
+  %c2 = torch.constant.int 2
+  %c3 = torch.constant.int 3
+  %size = torch.prim.ListConstruct %c2, %c3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %physical_layout = torch.prim.ListConstruct %c0, %c0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_permuted' that was explicitly marked illegal}}
+  %out = torch.aten.empty_permuted %size, %physical_layout, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[2,3],f32>
+  return %out : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_permuted$out_of_range_dimension() -> !torch.vtensor<[2,3],f32> {
+  %c0 = torch.constant.int 0
+  %c2 = torch.constant.int 2
+  %c3 = torch.constant.int 3
+  %size = torch.prim.ListConstruct %c2, %c3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %physical_layout = torch.prim.ListConstruct %c0, %c2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_permuted' that was explicitly marked illegal}}
+  %out = torch.aten.empty_permuted %size, %physical_layout, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[2,3],f32>
+  return %out : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_permuted$rank_mismatch() -> !torch.vtensor<[2,3],f32> {
+  %c0 = torch.constant.int 0
+  %c2 = torch.constant.int 2
+  %c3 = torch.constant.int 3
+  %size = torch.prim.ListConstruct %c2, %c3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %physical_layout = torch.prim.ListConstruct %c0 : (!torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_permuted' that was explicitly marked illegal}}
+  %out = torch.aten.empty_permuted %size, %physical_layout, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[2,3],f32>
+  return %out : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_permuted$nonconstant_layout(%physical_layout: !torch.list<int>) -> !torch.vtensor<[2,3],f32> {
+  %c2 = torch.constant.int 2
+  %c3 = torch.constant.int 3
+  %size = torch.prim.ListConstruct %c2, %c3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_permuted' that was explicitly marked illegal}}
+  %out = torch.aten.empty_permuted %size, %physical_layout, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[2,3],f32>
+  return %out : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_permuted$zero_volume() -> !torch.vtensor<[0,3],f32> {
+  %c0 = torch.constant.int 0
+  %c1 = torch.constant.int 1
+  %c3 = torch.constant.int 3
+  %size = torch.prim.ListConstruct %c0, %c3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %physical_layout = torch.prim.ListConstruct %c1, %c0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_permuted' that was explicitly marked illegal}}
+  %out = torch.aten.empty_permuted %size, %physical_layout, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[0,3],f32>
+  return %out : !torch.vtensor<[0,3],f32>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @torch.aten.scatter.src$basic(
 // CHECK-SAME:                                            %[[VAL_0:.*]]: !torch.vtensor<[10,8,6],f32>,
 // CHECK-SAME:                                            %[[VAL_1:.*]]: !torch.vtensor<[2,4,3],si64>,
