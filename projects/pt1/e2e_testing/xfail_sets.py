@@ -76,7 +76,8 @@ LINALG_CRASHING_SET = {
     "ConvolutionModule2DTransposeStrided_basic",
     # Crashes due to copy to a smaller destination buffer than the source buffer.
     "SliceCopyStartGreaterThanDimSize_Module_basic",
-    # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
+    # TorchToLinalg rejects the int8 matmul cleanly (torch-mlir-opt reports the
+    # legalization failure), but the linalg e2e config still segfaults on these.
     "AtenMmInt8Types_basic",
     "AtenMmInt8ZeroK_basic",
     # Hanging tests:
@@ -402,6 +403,9 @@ TORCHDYNAMO_CRASHING_SET = {
 }
 
 FX_IMPORTER_XFAIL_SET = {
+    # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # Torch-to-Linalg nearest2d rounds explicit scales up to integers and
@@ -536,6 +540,12 @@ FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
     "Aten_TrilinearModuleSumdims_basic",
     "SliceOutOfLowerBoundEndIndexModule_basic",
     "RollModule_basic",
+}
+
+# Inherited from LINALG_CRASHING_SET, but fail cleanly through the fx_importer path.
+FX_IMPORTER_CRASHING_SET -= {
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
 }
 
 FX_IMPORTER_STABLEHLO_XFAIL_SET = {
@@ -2834,6 +2844,9 @@ LTC_XFAIL_SET = {
 }
 
 ONNX_XFAIL_SET = {
+    # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
     # The onnx.Cast lowering does not support int16 targets.
     "ElementwiseGtUInt8Int8Module_basic",
     # The ONNX importer does not legalize Cast from ui8 to si16 or a ui8
@@ -3485,6 +3498,12 @@ ONNX_CRASHING_SET -= {
     "Conv_Transpose1dModule_basic",
     "Conv_Transpose1dStaticModule_basic",
     "Conv_Transpose2dModule_basic",
+}
+
+# Inherited from LINALG_CRASHING_SET, but fail cleanly through the ONNX path.
+ONNX_CRASHING_SET -= {
+    "AtenMmInt8Types_basic",
+    "AtenMmInt8ZeroK_basic",
 }
 
 FX_IMPORTER_TOSA_XFAIL_SET = {
