@@ -1573,6 +1573,23 @@ func.func @torch.aten.to.dtype$fromBool(%arg0: !torch.vtensor<[1,128],i1>) -> !t
 }
 
 // -----
+// TOSA has no cast between f16 and bf16, so the cast goes through f32.
+// CHECK-LABEL:   func.func @torch.aten.to.dtype$f16ToBf16(
+// CHECK-SAME:                                   %[[VAL_0:.*]]: !torch.vtensor<[3,4],f16>) -> !torch.vtensor<[3,4],bf16> {
+// CHECK:           %[[VAL_1:.*]] = torch_c.to_builtin_tensor %[[VAL_0]] : !torch.vtensor<[3,4],f16> -> tensor<3x4xf16>
+// CHECK:           %[[VAL_2:.*]] = tosa.cast %[[VAL_1]] input_unsigned(false) : (tensor<3x4xf16>) -> tensor<3x4xf32>
+// CHECK:           %[[VAL_3:.*]] = tosa.cast %[[VAL_2]] input_unsigned(false) : (tensor<3x4xf32>) -> tensor<3x4xbf16>
+// CHECK:           %[[VAL_4:.*]] = torch_c.from_builtin_tensor %[[VAL_3]] : tensor<3x4xbf16> -> !torch.vtensor<[3,4],bf16>
+// CHECK:           return %[[VAL_4]] : !torch.vtensor<[3,4],bf16>
+func.func @torch.aten.to.dtype$f16ToBf16(%arg0: !torch.vtensor<[3,4],f16>) -> !torch.vtensor<[3,4],bf16> {
+  %int15 = torch.constant.int 15
+  %none = torch.constant.none
+  %false = torch.constant.bool false
+  %0 = torch.aten.to.dtype %arg0, %int15, %false, %false, %none : !torch.vtensor<[3,4],f16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[3,4],bf16>
+  return %0 : !torch.vtensor<[3,4],bf16>
+}
+
+// -----
 // CHECK-LABEL:   func.func @torch.aten.to.dtype$floatToInt(
 // CHECK-SAME:                                              %[[VAL_0:.*]]: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,5],si64> {
 // CHECK:           %[[VAL_1:.*]] = torch_c.to_builtin_tensor %[[VAL_0]] : !torch.vtensor<[3,5],f32> -> tensor<3x5xf32>

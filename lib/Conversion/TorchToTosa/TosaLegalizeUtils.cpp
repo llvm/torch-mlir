@@ -338,7 +338,6 @@ std::optional<Value> getSplatConstTensor<float>(PatternRewriter &rewriter,
       (src.isF16() && dest.isInteger(32)) ||
       (src.isF16() && dest.isInteger(16)) ||
       (src.isF16() && dest.isInteger(8)) ||
-      (src.isF16() && dest.isBF16()) ||
       (src.isF16() && dest.isF32()) ||
       (src.isF16() && isa<Float8E4M3Type>(dest)) ||
       (src.isF16() && isa<Float8E5M2Type>(dest)) ||
@@ -410,6 +409,17 @@ std::optional<Value> tosaCastTensorToType(PatternRewriter &rewriter, Value src,
 
   if (srcElemTy == destElemTy)
     return src;
+
+  // TOSA has no cast between f16 and bf16. Widening to f32 is exact, so the
+  // value is still rounded only once.
+  if ((srcElemTy.isF16() && destElemTy.isBF16()) ||
+      (srcElemTy.isBF16() && destElemTy.isF16())) {
+    std::optional<Value> wide = tosaCastTensorToType(
+        rewriter, src, srcType.clone(rewriter.getF32Type()));
+    if (!wide)
+      return std::nullopt;
+    return tosaCastTensorToType(rewriter, *wide, destType);
+  }
 
   // tosa.cast from float saturates to the signed range of the integer type,
   // whereas PyTorch keeps the low bits (e.g. 200.0 -> int8 gives -56). For a
