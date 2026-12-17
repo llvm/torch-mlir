@@ -25,7 +25,6 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/TorchUpstream.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
-#include "llvm/ADT/APInt.h"
 
 #include <limits>
 #include <numeric>
@@ -804,241 +803,206 @@ public:
 };
 } // namespace
 
+/// Calculates the size of a dynamic dimension if all other dimensions are
+/// statically known, and rewrites that dynamic dimension with the static size.
+///
+/// Note: this function assumes that all the dimensions in `inputShape` map to
+/// all the dimensions in `outputShape`.
+static void calculateSingleDynamicSize(MutableArrayRef<int64_t> inputShape,
+                                       MutableArrayRef<int64_t> outputShape) {
+  int64_t inputDynamicDimCount = llvm::count(inputShape, kUnknownSize);
+  int64_t outputDynamicDimCount = llvm::count(outputShape, kUnknownSize);
+  if (inputDynamicDimCount + outputDynamicDimCount != 1)
+    return;
+
+  int64_t inputProduct = productReduce(inputShape);
+  int64_t outputProduct = productReduce(outputShape);
+  // A static size 0 leaves the dynamic size undetermined.
+  if (inputProduct == 0 || outputProduct == 0)
+    return;
+
+  if (inputDynamicDimCount == 1) {
+    inputProduct /= kUnknownSize;
+    *llvm::find(inputShape, kUnknownSize) = outputProduct / inputProduct;
+  } else {
+    outputProduct /= kUnknownSize;
+    *llvm::find(outputShape, kUnknownSize) = inputProduct / outputProduct;
+  }
+}
+
+/// Gets the shapes of the input and output tensors, making a best-effort
+/// attempt to extract static shape information given the inputs to
+/// `aten.view`, and for each output dim the input dim whose size it has, or
+/// `kUnknownSize`.
+static std::tuple<SmallVector<int64_t>, SmallVector<int64_t>,
+                  SmallVector<int64_t>>
+getInputAndOutputShape(Value inputTorchTensor,
+                       ArrayRef<Value> outputSizeTorchInt) {
+  SmallVector<int64_t> inputShape(
+      cast<BaseTensorType>(inputTorchTensor.getType()).getSizes());
+  int64_t inputRank = inputShape.size();
+  SmallVector<int64_t> outputShape(outputSizeTorchInt.size(), kUnknownSize);
+  SmallVector<int64_t> outputSizeSources(outputSizeTorchInt.size(),
+                                         kUnknownSize);
+  for (auto [outputDim, outputDimSize] : llvm::enumerate(outputSizeTorchInt)) {
+    int64_t inputDim;
+    int64_t outputDimSizeInt;
+    // Match torch.aten.size.int(inputTensor, inputDim) with constant inputDim
+    if (matchPattern(outputDimSize,
+                     m_TorchTensorSizeInt(inputTorchTensor, &inputDim))) {
+      inputDim = toPositiveDim(inputDim, inputRank);
+      if (isValidDim(inputDim, inputRank)) {
+        outputShape[outputDim] = inputShape[inputDim];
+        outputSizeSources[outputDim] = inputDim;
+      }
+    } else if (matchPattern(outputDimSize,
+                            m_TorchConstantInt(&outputDimSizeInt))) {
+      if (outputDimSizeInt >= 0)
+        outputShape[outputDim] = outputDimSizeInt;
+    }
+  }
+
+  calculateSingleDynamicSize(inputShape, outputShape);
+  return std::make_tuple(inputShape, outputShape, outputSizeSources);
+}
+
+/// Groups the dims of a view of `inputShape` to `outputShape` into the
+/// reassociations of a collapse_shape followed by an expand_shape. The dynamic
+/// output dim `j` has the size of the input dim `outputSizeSources[j]`, or an
+/// unknown size if that is `kUnknownSize`.
+///
+/// Dims only form a group where both sides provably hold the same number of
+/// elements, taking the smallest groups from the front and then from the back.
+/// The dims left in between form one group, as a view keeps the number of
+/// elements. Fails if this does not group all dims, or if a group has more
+/// than one dynamic output dim, whose sizes the expand_shape cannot infer.
+/// `hasInferredSize` is true if the view infers an output size from -1.
+static LogicalResult getViewReassociation(
+    ArrayRef<int64_t> inputShape, ArrayRef<int64_t> outputShape,
+    ArrayRef<int64_t> outputSizeSources, bool hasInferredSize,
+    SmallVectorImpl<ReassociationIndices> &inputAssociations,
+    SmallVectorImpl<ReassociationIndices> &outputAssociations) {
+  // A view without elements does not relate the dynamic sizes.
+  if ((llvm::is_contained(inputShape, 0) ||
+       llvm::is_contained(outputShape, 0)) &&
+      (llvm::is_contained(inputShape, kUnknownSize) ||
+       llvm::is_contained(outputShape, kUnknownSize)))
+    return failure();
+
+  // A boundary between two groups, as an input dim and an output dim.
+  using Bound = std::pair<int64_t, int64_t>;
+
+  // Returns true if the dims between `begin` and `end` hold the same number of
+  // elements on both sides for any dynamic sizes: the static sizes have the
+  // same product and the dynamic output dims have the sizes of the dynamic
+  // input dims, in the same order.
+  auto haveSameNumElements = [&](Bound begin, Bound end) {
+    int64_t inputStaticSize = 1;
+    int64_t outputStaticSize = 1;
+    SmallVector<int64_t> inputDynamicDims;
+    SmallVector<int64_t> outputDynamicDims;
+    for (int64_t dim = begin.first; dim < end.first; ++dim) {
+      if (inputShape[dim] == kUnknownSize)
+        inputDynamicDims.push_back(dim);
+      else
+        inputStaticSize *= inputShape[dim];
+    }
+    for (int64_t dim = begin.second; dim < end.second; ++dim) {
+      // An unknown size never matches, as `kUnknownSize` is no input dim.
+      if (outputShape[dim] == kUnknownSize)
+        outputDynamicDims.push_back(outputSizeSources[dim]);
+      else
+        outputStaticSize *= outputShape[dim];
+    }
+    return inputStaticSize == outputStaticSize &&
+           inputDynamicDims == outputDynamicDims;
+  };
+
+  int64_t inputRank = inputShape.size();
+  int64_t outputRank = outputShape.size();
+  SmallVector<Bound> frontBounds = {{0, 0}};
+  auto findNextFrontBound = [&]() -> std::optional<Bound> {
+    auto [inputBegin, outputBegin] = frontBounds.back();
+    for (int64_t inputEnd = inputBegin + 1; inputEnd <= inputRank; ++inputEnd) {
+      for (int64_t outputEnd = outputBegin + 1; outputEnd <= outputRank;
+           ++outputEnd)
+        if (haveSameNumElements(frontBounds.back(), {inputEnd, outputEnd}))
+          return Bound(inputEnd, outputEnd);
+    }
+    return std::nullopt;
+  };
+  while (std::optional<Bound> bound = findNextFrontBound())
+    frontBounds.push_back(*bound);
+
+  SmallVector<Bound> backBounds = {{inputRank, outputRank}};
+  auto findNextBackBound = [&]() -> std::optional<Bound> {
+    auto [inputLimit, outputLimit] = frontBounds.back();
+    auto [inputEnd, outputEnd] = backBounds.back();
+    for (int64_t inputBegin = inputEnd - 1; inputBegin >= inputLimit;
+         --inputBegin) {
+      for (int64_t outputBegin = outputEnd - 1; outputBegin >= outputLimit;
+           --outputBegin)
+        if (haveSameNumElements({inputBegin, outputBegin}, backBounds.back()))
+          return Bound(inputBegin, outputBegin);
+    }
+    return std::nullopt;
+  };
+  while (std::optional<Bound> bound = findNextBackBound())
+    backBounds.push_back(*bound);
+
+  auto [inputBegin, outputBegin] = frontBounds.back();
+  auto [inputEnd, outputEnd] = backBounds.back();
+  ArrayRef<int64_t> inputMiddle =
+      inputShape.slice(inputBegin, inputEnd - inputBegin);
+  ArrayRef<int64_t> outputMiddle =
+      outputShape.slice(outputBegin, outputEnd - outputBegin);
+  if (!inputMiddle.empty() && !outputMiddle.empty()) {
+    // The dims in between hold as many elements on both sides only if the
+    // groups around them hold any, which a dynamic dim there may not. With -1
+    // they do, as eager rejects -1 if the other sizes multiply to 0. Static
+    // dims on both sides would be grouped already if they held as many
+    // elements.
+    if ((!hasInferredSize &&
+         (llvm::is_contained(inputShape.take_front(inputBegin), kUnknownSize) ||
+          llvm::is_contained(inputShape.drop_front(inputEnd), kUnknownSize))) ||
+        (!llvm::is_contained(inputMiddle, kUnknownSize) &&
+         !llvm::is_contained(outputMiddle, kUnknownSize)))
+      return failure();
+  } else if (!inputMiddle.empty() || !outputMiddle.empty()) {
+    // Dims on one side only, such as size-1 dims, join the group in front of
+    // them if it still holds as many elements on both sides.
+    if (frontBounds.size() == 1 ||
+        !haveSameNumElements(frontBounds[frontBounds.size() - 2],
+                             backBounds.back()))
+      return failure();
+    frontBounds.pop_back();
+  }
+
+  if (frontBounds.back() == backBounds.back())
+    backBounds.pop_back();
+  SmallVector<Bound> bounds(frontBounds);
+  bounds.append(backBounds.rbegin(), backBounds.rend());
+  for (auto [begin, end] :
+       llvm::zip(ArrayRef(bounds).drop_back(), ArrayRef(bounds).drop_front())) {
+    if (llvm::count(outputShape.slice(begin.second, end.second - begin.second),
+                    kUnknownSize) > 1)
+      return failure();
+    llvm::append_range(inputAssociations.emplace_back(),
+                       llvm::seq(begin.first, end.first));
+    llvm::append_range(outputAssociations.emplace_back(),
+                       llvm::seq(begin.second, end.second));
+  }
+  return success();
+}
+
 namespace {
 /// The `ConvertAtenViewOp` conversion pattern converts `aten.View` op to
 /// one `linalg.TensorExpandShape` op for all expanded dimensions and one
-/// `linalg.TensorCollapseShape` op for all collapsed dimensions. Cases where
-/// there is neither an expand or collapse of dimensions (e.g. [2, 3] -> [3, 2])
-/// is not handled. Additionally, certain dynamic dimension cases rely on naive
-/// assumptions or aren't supported.
-/// TODO: Handle all the other cases of `aten.View` op.
+/// `linalg.TensorCollapseShape` op for all collapsed dimensions. It fails if
+/// the dimensions cannot be grouped.
 class ConvertAtenViewOp : public OpConversionPattern<AtenViewOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
-  // If one of the two dims arrays has size 1, a mapping is created from the one
-  // dimension of the size-1 array to all the dimensions of the other array. For
-  // example for inputs: xDims = [6], yDims = [2, 3] the result in the indices
-  // arrays will be: xIndices = [0], yIndices = [0, 1].
-  //
-  // An error is returned if the dimension size of the size-1 array is not equal
-  // to the product of all the dimension sizes in the other array, or if neither
-  // of the arrays is size-1.
-  static LogicalResult mapAllDimsToSingleDim(ArrayRef<int64_t> xDims,
-                                             ArrayRef<int64_t> yDims,
-                                             SmallVector<int64_t> &xIndices,
-                                             SmallVector<int64_t> &yIndices) {
-    if (xDims.empty() || yDims.empty())
-      return failure();
-
-    auto isValidReduction = [](int64_t expectedReductionProduct,
-                               ArrayRef<int64_t> arrayToReduce) -> bool {
-      if (llvm::count(arrayToReduce, kUnknownSize) > 0 ||
-          expectedReductionProduct == kUnknownSize)
-        return true;
-      return productReduce(arrayToReduce) == expectedReductionProduct;
-    };
-
-    if (xDims.size() == 1) {
-      if (!isValidReduction(xDims[0], yDims))
-        return failure();
-      xIndices.assign({0});
-      yIndices.assign(llvm::to_vector(llvm::seq<int64_t>(0, yDims.size())));
-      return success();
-    } else if (yDims.size() == 1) {
-      if (!isValidReduction(yDims[0], xDims))
-        return failure();
-      yIndices.assign({0});
-      xIndices.assign(llvm::to_vector(llvm::seq<int64_t>(0, xDims.size())));
-      return success();
-    }
-    return failure();
-  }
-
-  // Starting from the beginning of the dims arrays, this helper finds the
-  // smallest set of consecutive dims in each array such that the product of the
-  // dim sizes in the two subsets is equal. The indices arrays are populated
-  // with the indices of the dims arrays that correspond to the subsets found.
-  //
-  // An error is returned if two subsets of dims with total number of elements
-  // equal to each other is not found.
-  static LogicalResult mapStaticallyKnownDims(ArrayRef<int64_t> xDims,
-                                              ArrayRef<int64_t> yDims,
-                                              SmallVector<int64_t> &xIndices,
-                                              SmallVector<int64_t> &yIndices) {
-    if (xDims.empty() || yDims.empty())
-      return failure();
-    int64_t xTotalSize = xDims[0];
-    int64_t yTotalSize = yDims[0];
-    if (xTotalSize == kUnknownSize || yTotalSize == kUnknownSize)
-      return failure();
-    SmallVector<int64_t> xIndicesResult({0});
-    SmallVector<int64_t> yIndicesResult({0});
-    size_t nextXIndex = 1;
-    size_t nextYIndex = 1;
-    while (xTotalSize != yTotalSize) {
-      if (xTotalSize < yTotalSize) {
-        if (nextXIndex == xDims.size() || xDims[nextXIndex] == kUnknownSize)
-          return failure();
-        xTotalSize *= xDims[nextXIndex];
-        xIndicesResult.push_back(nextXIndex++);
-      } else {
-        if (nextYIndex == yDims.size() || yDims[nextYIndex] == kUnknownSize)
-          return failure();
-        yTotalSize *= yDims[nextYIndex];
-        yIndicesResult.push_back(nextYIndex++);
-      }
-    }
-
-    xIndices.assign(std::move(xIndicesResult));
-    yIndices.assign(std::move(yIndicesResult));
-    return success();
-  }
-
-  // Starting from the beginning of the dims arrays, this helper finds the
-  // smallest set of consecutive dims in each array that satisfies one of
-  // the following conditions.
-  // 1. The product of the static dim sizes in the two subsets is equal.
-  // 2. The product of the dim size multiplied by the multiplier for the unknown
-  // one in both subsets is equal.
-  // The indices arrays are populated with the indices of the dims arrays that
-  // correspond to the subsets found.
-  //
-  // An error is returned if two subsets of dims with total number of elements
-  // equal to each other is not found.
-  static LogicalResult mapParallelUnknownDims(ArrayRef<int64_t> xDims,
-                                              ArrayRef<int64_t> yDims,
-                                              SmallVector<int64_t> &xIndices,
-                                              SmallVector<int64_t> &yIndices,
-                                              int64_t xMultiplier,
-                                              int64_t yMultiplier) {
-    if (xDims.empty() || yDims.empty())
-      return failure();
-    if (llvm::count(xDims, kUnknownSize) > 1 ||
-        llvm::count(yDims, kUnknownSize) > 1)
-      return failure();
-
-    int64_t xTotalSize = xDims[0];
-    int64_t yTotalSize = yDims[0];
-    SmallVector<int64_t> xIndicesResult({0});
-    SmallVector<int64_t> yIndicesResult({0});
-    size_t nextXIndex = 1;
-    size_t nextYIndex = 1;
-    bool xHasUnknownSize = false;
-    bool yHasUnknownSize = false;
-    if (xTotalSize == kUnknownSize) {
-      xHasUnknownSize = true;
-      xTotalSize = xMultiplier;
-    }
-    if (yTotalSize == kUnknownSize) {
-      yHasUnknownSize = true;
-      yTotalSize = yMultiplier;
-    }
-
-    while (xTotalSize != yTotalSize || xHasUnknownSize != yHasUnknownSize) {
-      if ((!xHasUnknownSize && yHasUnknownSize) || xTotalSize < yTotalSize) {
-        if (nextXIndex == xDims.size())
-          return failure();
-        if (xDims[nextXIndex] == kUnknownSize) {
-          // No support for more than one unknown dim.
-          if (xHasUnknownSize)
-            return failure();
-          xTotalSize *= xMultiplier;
-          xHasUnknownSize = true;
-        } else {
-          xTotalSize *= xDims[nextXIndex];
-        }
-        xIndicesResult.push_back(nextXIndex++);
-      } else {
-        if (nextYIndex == yDims.size())
-          return failure();
-        if (yDims[nextYIndex] == kUnknownSize) {
-          // No support for more than one unknown dim.
-          if (yHasUnknownSize)
-            return failure();
-          yTotalSize *= yMultiplier;
-          yHasUnknownSize = true;
-        } else {
-          yTotalSize *= yDims[nextYIndex];
-        }
-        yIndicesResult.push_back(nextYIndex++);
-      }
-    }
-
-    xIndices.assign(std::move(xIndicesResult));
-    yIndices.assign(std::move(yIndicesResult));
-    return success();
-  }
-
-  // Calculates the size of a dynamic dimension if all other dimensions are
-  // statically known, and rewrites that dynamic dimension with the static size.
-  //
-  // Note: this function assumes that all the dimensions in `inputShape` map to
-  // all the dimensions in `outputShape`.
-  static void calculateSingleDynamicSize(MutableArrayRef<int64_t> inputShape,
-                                         MutableArrayRef<int64_t> outputShape) {
-    if (inputShape.empty() || outputShape.empty())
-      return;
-    int64_t inputDynamicDimCount = llvm::count(inputShape, kUnknownSize);
-    int64_t outputDynamicDimCount = llvm::count(outputShape, kUnknownSize);
-    if (inputDynamicDimCount + outputDynamicDimCount != 1)
-      return;
-
-    int64_t inputProduct = productReduce(inputShape);
-    int64_t outputProduct = productReduce(outputShape);
-
-    if (inputDynamicDimCount == 1) {
-      inputProduct /= kUnknownSize;
-      *llvm::find(inputShape, kUnknownSize) = outputProduct / inputProduct;
-    } else {
-      outputProduct /= kUnknownSize;
-      *llvm::find(outputShape, kUnknownSize) = inputProduct / outputProduct;
-    }
-  }
-
-  // Gets the shapes of the input and output tensors, making a best-effort
-  // attempt to extract static shape information given the inputs to
-  // `aten.view`.
-  static std::pair<SmallVector<int64_t>, SmallVector<int64_t>>
-  getInputAndOutputShape(Value inputTorchTensor,
-                         SmallVector<Value> outputSizeTorchInt) {
-    SmallVector<int64_t> inputShape(
-        cast<BaseTensorType>(inputTorchTensor.getType()).getSizes());
-    SmallVector<int64_t> outputShape(outputSizeTorchInt.size(), kUnknownSize);
-    for (auto [outputDim, outputDimSize] :
-         llvm::enumerate(outputSizeTorchInt)) {
-      int64_t inputDim;
-      int64_t outputDimSizeInt;
-      // Match torch.aten.size.int(inputTensor, inputDim) with constant inputDim
-      if (matchPattern(outputDimSize,
-                       m_TorchTensorSizeInt(inputTorchTensor, &inputDim))) {
-        outputShape[outputDim] = inputShape[inputDim];
-      } else if (matchPattern(outputDimSize,
-                              m_TorchConstantInt(&outputDimSizeInt))) {
-        if (outputDimSizeInt != -1) {
-          outputShape[outputDim] = outputDimSizeInt;
-        }
-      }
-    }
-
-    calculateSingleDynamicSize(inputShape, outputShape);
-    return std::make_pair(inputShape, outputShape);
-  }
-
-  // Gets the ratio between the unknown dimensions in the input shape and the
-  // output shape. This ratio is used to match parallel unknown dimensions.
-  static std::pair<int64_t, int64_t>
-  getMultiplier(SmallVector<int64_t> inputShape,
-                SmallVector<int64_t> outputShape) {
-    int64_t totalInputElements = std::abs(productReduce(inputShape));
-    int64_t totalOutputElements = std::abs(productReduce(outputShape));
-    APInt GCD = llvm::APIntOps::GreatestCommonDivisor(
-        APInt(64, totalInputElements), APInt(64, totalOutputElements));
-    int64_t gcd = *(GCD.getRawData());
-    int64_t inputMultiplier = totalOutputElements / gcd;
-    int64_t outputMultiplier = totalInputElements / gcd;
-    return std::make_pair(inputMultiplier, outputMultiplier);
-  }
-
   LogicalResult
   matchAndRewrite(AtenViewOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -1082,68 +1046,24 @@ public:
                                          "unimplemented: the target size is "
                                          "not constructed from ListConstruct");
     }
-    if (llvm::count_if(outputSizeTorchInt, [](Value size) -> bool {
+    if (resultRank != (int64_t)outputSizeTorchInt.size()) {
+      return rewriter.notifyMatchFailure(
+          op, "desired size list length mismatches with the result type rank");
+    }
+    int64_t inferredSizeCount =
+        llvm::count_if(outputSizeTorchInt, [](Value size) -> bool {
           int64_t sizeInt;
           if (matchPattern(size, m_TorchConstantInt(&sizeInt)))
             return sizeInt == -1;
           return false;
-        }) > 1) {
+        });
+    if (inferredSizeCount > 1) {
       return rewriter.notifyMatchFailure(
           op, "at most one element in size list is allowed to be -1");
     }
 
-    auto [inputShape, outputShape] =
+    auto [inputShape, outputShape, outputSizeSources] =
         getInputAndOutputShape(op.getSelf(), outputSizeTorchInt);
-
-    // Currently, we only handle the cases where each dimension is either
-    // being expanded or collapsed. We do not handle cases where it's neither
-    // collapsing nor expanding like view of [2,3] for 3x2 tensor.
-    // TODO: For neither collapsing nor expanding, we could find a intermediate
-    // shape to collapse and then expanded to the target shape. Like [2,3] =>
-    // [6] => [3, 2].
-
-    // Iterate through the view op size list to do the following:
-    //   Mark dims in unchangedDims for size list items where the output dim
-    // size comes from a `torch.aten.size.int(inputTensor, inputDim)`. We
-    // naively assume this means the corresponding dimension is not expanded or
-    // collapsed. Note this may technically not always be true.
-    // TODO: think of a way better way to at least detect when this assumption
-    // is violated for the cases of dynamic dimensions.
-    int64_t inputDynDim = llvm::count(inputShape, kUnknownSize);
-    int64_t outputDynDim = llvm::count(outputShape, kUnknownSize);
-    if (outputDynDim > 1)
-      return rewriter.notifyMatchFailure(
-          op, "Cannot support more than one output dynamic dimension");
-
-    bool inputHasOneDynDim = inputDynDim == 1;
-    bool outputHasOneDynDim = outputDynDim == 1;
-    bool singleDynDimsAreEqual =
-        inputHasOneDynDim && outputHasOneDynDim &&
-        productReduce(inputShape) == productReduce(outputShape);
-    SmallVector<std::pair<int64_t, int64_t>> unchangedDims;
-
-    auto [inputMultiplier, outputMultiplier] =
-        getMultiplier(inputShape, outputShape);
-
-    for (auto [outputDim, outputDimSize] :
-         llvm::enumerate(outputSizeTorchInt)) {
-      int64_t inputDim;
-      // Match torch.aten.size.int(inputTensor, inputDim) with constant inputDim
-      if (matchPattern(outputDimSize,
-                       m_TorchTensorSizeInt(op.getSelf(), &inputDim))) {
-        unchangedDims.push_back(std::make_pair(inputDim, outputDim));
-      } else if (singleDynDimsAreEqual &&
-                 outputShape[outputDim] == kUnknownSize) {
-        // If the input and output have a single dynamic dimension and the
-        // product of the other dimensions is the same, then we know that the
-        // dynamic dimension is unchanged.
-        inputDim = std::distance(inputShape.begin(),
-                                 llvm::find(inputShape, kUnknownSize));
-        unchangedDims.push_back(std::make_pair(inputDim, outputDim));
-      }
-    }
-    // Mark the end of the input/output shapes
-    unchangedDims.push_back(std::make_pair(inputRank, resultRank));
 
     // Association indices for expand/collapse ops. These two vectors
     // are populated such that two entries at the same index corresponds
@@ -1158,154 +1078,19 @@ public:
     // of the output.
     SmallVector<ReassociationIndices> inputAssociations;
     SmallVector<ReassociationIndices> outputAssociations;
-
-    // The for loop does the following:
-    // 1. Attempt to match the indices from inputDim and outputDim to the next
-    // boundary found from `torch.aten.size.int(inputTensor, inputDim)`, or
-    // until (inputRank, resultRank) if there is no such op. Look at the first
-    // dimension of the input and output and collapse the larger one by finding
-    // a minimal set of opposing indices with the same number of elements. If
-    // the number of dims to the next boundary is 1, then we assume all
-    // remaining opposing dims must collapse into it.
-    // 2. For handling of dynamic dimensions, we first assume they are only
-    // split if we can easily compute the correct size.
-    //      e.g. [2, -1] -> [2, 3, 4]
-    // This mainly happens at the edges of boundaries. Otherwise we try to match
-    // the dynamic dimension with the one across from it and give up if we can't
-    // reason about how the dimensions are associated.
-    //      e.g. [-1, -1] -> [2, 3, 4]
-    // For more information, see description of helper functions used in the
-    // `if-else` cases inside the while loop.
-    int64_t inputDim = 0, outputDim = 0;
-    SmallVector<std::pair<int64_t, int64_t>> checkDimPairs;
-    for (auto [nextUnchangedInput, nextUnchangedOutput] : unchangedDims) {
-      // Used for ensuring that we don't have an ambiguous expansion
-      bool assumedDynamicDimNotSplit = false;
-      while (inputDim < nextUnchangedInput && outputDim < nextUnchangedOutput) {
-        auto inputShapeSlice =
-            MutableArrayRef<int64_t>(inputShape)
-                .slice(inputDim, nextUnchangedInput - inputDim);
-        auto outputShapeSlice =
-            MutableArrayRef<int64_t>(outputShape)
-                .slice(outputDim, nextUnchangedOutput - outputDim);
-        SmallVector<int64_t> inputSliceIndices;
-        SmallVector<int64_t> outputSliceIndices;
-
-        // TODO: this can be removed by replacing it with a checkDimEqualHelper
-        // that takes into account the product of all the dimensions being
-        // reduced
-        if (assumedDynamicDimNotSplit && inputShapeSlice.size() == 1 &&
-            outputShapeSlice.size() != 1 &&
-            inputShapeSlice[0] == kUnknownSize) {
-          return rewriter.notifyMatchFailure(
-              op, "found ambiguous expand of dynamic input sizes "
-                  "(e.g. [-1, -1] -> [-1, -1, -1])");
-        }
-
-        if (succeeded(mapAllDimsToSingleDim(inputShapeSlice, outputShapeSlice,
-                                            inputSliceIndices,
-                                            outputSliceIndices))) {
-          calculateSingleDynamicSize(inputShapeSlice, outputShapeSlice);
-          // Update shape to pass the tensor.expand_shape and
-          // tensor.collapse_shape verifiers. If one of the dimensions of the
-          // tensor being flattened is dynamic, the size of the flattened tensor
-          // must also be dynamic.
-          if (inputShapeSlice.size() == 1 &&
-              llvm::count(outputShapeSlice, kUnknownSize) > 0) {
-            inputShapeSlice[0] = kUnknownSize;
-          } else if (outputShapeSlice.size() == 1 &&
-                     llvm::count(inputShapeSlice, kUnknownSize) > 0) {
-            outputShapeSlice[0] = kUnknownSize;
-          }
-        } else if (succeeded(mapStaticallyKnownDims(
-                       inputShapeSlice, outputShapeSlice, inputSliceIndices,
-                       outputSliceIndices))) {
-          /// `mapStaticallyKnownDims` maps the smallest number of
-          /// input and output dimensions in the slice statically
-          /// known to have the same number of elements.
-        } else if (succeeded(mapParallelUnknownDims(
-                       inputShapeSlice, outputShapeSlice, inputSliceIndices,
-                       outputSliceIndices, inputMultiplier,
-                       outputMultiplier))) {
-          /// `mapParallelUnknownDims` maps the smallest number of
-          /// input and output dimensions in the slice statically known
-          /// or parallel unknown to have the same number of elements.
-          assumedDynamicDimNotSplit = true;
-        } else if (inputShapeSlice[0] == kUnknownSize) {
-          // Defer the dynamic shape check to avoid DialectConversion assertion:
-          if (outputShapeSlice[0] != kUnknownSize) {
-            checkDimPairs.push_back(
-                std::pair<int64_t, int64_t>(inputDim, outputDim));
-          }
-
-          inputShape[inputDim] = outputShape[outputDim];
-          inputSliceIndices.push_back(0);
-          outputSliceIndices.push_back(0);
-          assumedDynamicDimNotSplit = true;
-        } else {
-          return rewriter.notifyMatchFailure(
-              op, "unimplemented: found unhandled case of expansion/collapse "
-                  "in `aten.view`");
-        }
-
-        inputAssociations.emplace_back();
-        outputAssociations.emplace_back();
-        for (int64_t inputSliceIndex : inputSliceIndices)
-          inputAssociations.back().push_back(inputSliceIndex + inputDim);
-        for (int64_t outputSliceIndex : outputSliceIndices)
-          outputAssociations.back().push_back(outputSliceIndex + outputDim);
-        inputDim = inputAssociations.back().back() + 1;
-        outputDim = outputAssociations.back().back() + 1;
-      }
-
-      // Handle any leading or trailing size-1 dimensions and append the
-      // associations for the dims matching `aten.size.int`.
-      if (nextUnchangedInput != inputRank) {
-        assert(nextUnchangedOutput != resultRank &&
-               "`nextUnchangedInput` and `nextUnchangedOutput` should equal "
-               "the respective input and output rank at the same time");
-        inputAssociations.emplace_back();
-        outputAssociations.emplace_back();
-      }
-      while (inputDim <= nextUnchangedInput && inputDim < inputRank) {
-        if (inputDim != nextUnchangedInput && inputShape[inputDim] != 1) {
-          return rewriter.notifyMatchFailure(
-              op, "unimplemented: only collapsing of static size-1 into "
-                  "unchanged dim supported");
-        }
-        inputAssociations.back().push_back(inputDim++);
-      }
-      while (outputDim <= nextUnchangedOutput && outputDim < resultRank) {
-        if (outputDim != nextUnchangedOutput && outputShape[outputDim] != 1) {
-          return rewriter.notifyMatchFailure(
-              op, "unimplemented: only expanding of static size-1 out of "
-                  "unchanged dim supported");
-        }
-        outputAssociations.back().push_back(outputDim++);
-      }
-    }
-
-    SmallVector<Value> inputSize = getTensorSizes(rewriter, loc, input);
-
-    SmallVector<Value> outputSizeInt = getTypeConvertedValues(
-        rewriter, loc, typeConverter, outputSizeTorchInt);
-    if (resultRank != (int64_t)outputSizeInt.size()) {
+    if (failed(getViewReassociation(inputShape, outputShape, outputSizeSources,
+                                    inferredSizeCount == 1, inputAssociations,
+                                    outputAssociations)))
       return rewriter.notifyMatchFailure(
-          op, "desired size list length mismatches with the result type rank");
-    }
-
-    for (auto [inputDim, outputDim] : checkDimPairs) {
-      checkDimEqualHelper(rewriter, loc, inputSize[inputDim],
-                          outputSizeInt[outputDim]);
-    }
+          op, "unimplemented: cannot group the dims of `aten.view` into a "
+              "collapse and an expand");
 
     auto cast = [&](Location loc, Type t, Value v) -> Value {
       return rewriter.createOrFold<tensor::CastOp>(loc, t, v);
     };
 
-    // Check if the shapes already match up to dynamic sizes. If so, we can just
-    // cast as the result type because the previous loop sets up the necessary
-    // dim checks in case of dynamic sizes.
+    // If no dims are collapsed or expanded, the shapes match up to dynamic
+    // sizes, so the input can be cast to the result type.
     if (llvm::all_of(
             inputAssociations,
             [](ReassociationIndices indices) { return indices.size() == 1; }) &&
@@ -1320,58 +1105,34 @@ public:
     }
 
     // TODO: audit possibility of sparsity on these tensors
-    Type adjustedResultType = RankedTensorType::get(
+    auto adjustedResultType = RankedTensorType::get(
         makeShapeLLVMCompatible(outputShape), resultType.getElementType());
     Type adjustedInputType = RankedTensorType::get(
         makeShapeLLVMCompatible(inputShape), resultType.getElementType());
-    Value castedInput = cast(loc, adjustedInputType, input);
-    std::optional<Value> expandedInput;
-    std::optional<Value> collapsedInput;
+    Value result = cast(loc, adjustedInputType, input);
 
     if (llvm::any_of(inputAssociations, [](ReassociationIndices indices) {
           return indices.size() > 1;
         })) {
-
-      SmallVector<int64_t> intermediateShape;
-      for (auto i : llvm::seq(0, (int)outputAssociations.size())) {
-        int sum = 1;
-
-        for (auto j : llvm::seq(0, (int)outputAssociations[i].size())) {
-          if (outputShape[outputAssociations[i][j]] < 0) {
-            sum = kUnknownSize;
-            break;
-          }
-          sum *= outputShape[outputAssociations[i][j]];
-        }
-
-        intermediateShape.push_back(sum);
-      }
-
-      // TODO: audit possibility of sparsity on these tensor
-      Type intermediateResultType =
-          RankedTensorType::get(makeShapeLLVMCompatible(intermediateShape),
-                                resultType.getElementType());
-
-      expandedInput =
-          tensor::CollapseShapeOp::create(rewriter, loc, intermediateResultType,
-                                          castedInput, inputAssociations)
-              .getResult();
+      result = tensor::CollapseShapeOp::create(rewriter, loc, result,
+                                               inputAssociations)
+                   .getResult();
     }
 
     if (llvm::any_of(outputAssociations, [](ReassociationIndices indices) {
           return indices.size() > 1;
         })) {
-
-      collapsedInput =
+      // The expand_shape needs a static size for each group of static output
+      // dims, which the collapse leaves dynamic if the input dims are dynamic.
+      RankedTensorType intermediateResultType =
+          tensor::CollapseShapeOp::inferCollapsedType(adjustedResultType,
+                                                      outputAssociations);
+      result =
           tensor::ExpandShapeOp::create(
               rewriter, loc, adjustedResultType,
-              expandedInput.has_value() ? expandedInput.value() : castedInput,
-              outputAssociations)
+              cast(loc, intermediateResultType, result), outputAssociations)
               .getResult();
     }
-
-    Value result = collapsedInput.has_value() ? collapsedInput.value()
-                                              : expandedInput.value();
 
     auto castResult = cast(loc, resultType, result);
     rewriter.replaceOp(op, castResult);
