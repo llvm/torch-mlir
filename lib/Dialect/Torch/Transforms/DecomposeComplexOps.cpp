@@ -2243,6 +2243,10 @@ public:
           createSumAlongDimension(rewriter, loc, op, result, dimValue, false);
     }
 
+    // The broadcast sizes can be more static than the declared type.
+    if (result.getType() != op.getType())
+      result =
+          TensorStaticInfoCastOp::create(rewriter, loc, op.getType(), result);
     rewriter.replaceOp(op, result);
     return success();
   }
@@ -14087,16 +14091,22 @@ public:
         Torch::ListType::get(Torch::IntType::get(op.getContext())),
         broadcastShapeValue);
 
+    auto listType = cast<Torch::ListType>(op.getType());
+    Type declaredType = listType.getContainedType();
     SmallVector<Value> broadcastedValues;
     for (int64_t i = 0; i < numTensors; i++) {
       auto inputTensor = tensors[i];
-      auto broadcastedVal = AtenBroadcastToOp::create(
+      Value broadcastedVal = AtenBroadcastToOp::create(
           rewriter, loc, broadcastType, inputTensor, broadcastShapeTorchList);
+      // The broadcast sizes can be more static than the declared type.
+      if (broadcastedVal.getType() != declaredType)
+        broadcastedVal = TensorStaticInfoCastOp::create(
+            rewriter, loc, declaredType, broadcastedVal);
       broadcastedValues.push_back(broadcastedVal);
     }
 
     auto broadcastedValuesList = Torch::PrimListConstructOp::create(
-        rewriter, loc, Torch::ListType::get(broadcastType), broadcastedValues);
+        rewriter, loc, listType, broadcastedValues);
 
     rewriter.replaceOp(op, broadcastedValuesList);
     return success();
