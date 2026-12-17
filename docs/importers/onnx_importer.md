@@ -106,9 +106,10 @@ This conversion only applies to the default (empty) domain.
 
 ### Quantization information
 
-Quantization parameters are carried out of line in the ONNX protobuf
-and will be repatriated upon import to torch. The exact mechanism is
-not yet implemented.
+ONNX operators such as `QLinearConv` take quantization parameters as tensor
+inputs. For example, the first three inputs to `QLinearConv` are the input
+tensor, its scale, and its zero point. The importer preserves these as the
+first three operands of the `onnx.QLinearConv` operator.
 
 ### Version and metadata
 
