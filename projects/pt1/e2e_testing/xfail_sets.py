@@ -68,6 +68,8 @@ if torch_version_for_comparison() < version.parse("2.5.0.dev"):
     }
 
 LINALG_CRASHING_SET = {
+    # JIT import leaves aten.index_add_ unsupported; diagnostic reporting crashes.
+    "IndexAddInplaceStaticModule_basic",
     # Runtime op verification: subview is out-of-bounds of the base memref
     "Conv_Transpose1dModule_basic",
     "Conv_Transpose1dStaticModule_basic",
@@ -85,6 +87,8 @@ LINALG_CRASHING_SET = {
 }
 
 TORCHDYNAMO_XFAIL_SET = {
+    # The legacy Dynamo importer does not register torch.aten.index_add.
+    "IndexAddInplaceStaticModule_basic",
     #### General TorchDynamo/PyTorch errors
     # torch._dynamo.exc.Unsupported: Tensor.item
     "CumsumModule_basic",
@@ -538,7 +542,12 @@ FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
     "RollModule_basic",
 }
 
+# The index_add_ JIT-import crash does not affect the FX importer.
+FX_IMPORTER_CRASHING_SET -= {"IndexAddInplaceStaticModule_basic"}
+
 FX_IMPORTER_STABLEHLO_XFAIL_SET = {
+    # Imported index_add scatter fails reference-backend bufferization.
+    "IndexAddInplaceStaticModule_basic",
     # The compare lowering promotes a 0-d integer tensor instead of casting it
     # to the uint8 dtype of the other operand.
     "ElementwiseGtUInt8ZeroRankTensorModule_basic",
@@ -1755,6 +1764,8 @@ STABLEHLO_PASS_SET = {
 }
 
 STABLEHLO_CRASHING_SET = {
+    # JIT import leaves aten.index_add_ unsupported; diagnostic reporting crashes.
+    "IndexAddInplaceStaticModule_basic",
     "IndexPutWithNoneAndBroadcastModule_basic",
     "ReduceMaxAlongDimUnsignedInt_basic",
     "ReduceMinAlongDimUnsignedInt_basic",
@@ -1764,6 +1775,8 @@ STABLEHLO_CRASHING_SET = {
 }
 
 TOSA_CRASHING_SET = {
+    # JIT import leaves aten.index_add_ unsupported; diagnostic reporting crashes.
+    "IndexAddInplaceStaticModule_basic",
     "ArangeStartOutDtypeModule_basic",
     "ArangeStartOutModule_basic",
     "ScatterSrcStaticModule_basic",
@@ -3487,6 +3500,9 @@ ONNX_CRASHING_SET -= {
     "Conv_Transpose2dModule_basic",
 }
 
+# The index_add_ JIT-import crash does not affect the ONNX importer.
+ONNX_CRASHING_SET -= {"IndexAddInplaceStaticModule_basic"}
+
 FX_IMPORTER_TOSA_XFAIL_SET = {
     "ArgsortTensorInteger_basic",
     "AtenSymConstrainRangeForSize_basic",
@@ -3693,11 +3709,8 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "GeIntModule_basic",
     "GtFloatIntModule_basic",
     "GtIntModule_basic",
-    "IndexPut1DFloatAccumulateModule_basic",
     "IndexPut1DIntAccumulateModule_basic",
-    "IndexPut2DFloatAccumulateModule_basic",
     "IndexPut2DIntAccumulateModule_basic",
-    "IndexPut3DFloatAccumulateModule_basic",
     "IndexPut3DIntAccumulateModule_basic",
     "IndexPutBoolMask2DModule_multiple_true",
     "IndexPutBoolMask4DModule_basic",
@@ -3705,18 +3718,12 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "IndexPutBoolMaskDynamicModule_basic",
     "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
-    "IndexPutHackedTwin1DFloatAccumulateModule_basic",
     "IndexPutHackedTwin1DIntAccumulateModule_basic",
-    "IndexPutHackedTwin2DFloatAccumulateModule_basic",
     "IndexPutHackedTwin2DIntAccumulateModule_basic",
-    "IndexPutHackedTwin3DFloatAccumulateModule_basic",
     "IndexPutHackedTwin3DIntAccumulateModule_basic",
-    "IndexPutImpl1DFloatAccumulateModule_basic",
     "IndexPutImpl1DIntAccumulateModule_basic",
-    "IndexPutImpl2DFloatAccumulateModule_basic",
     "IndexPutImpl2DIndexModule_basic",
     "IndexPutImpl2DNoneIndexStaticModule_basic",
-    "IndexPutImpl3DFloatAccumulateModule_basic",
     "IndexPutImplIndexWithNoneModule_basic",
     "IntFloatModule_basic",
     "IntImplicitModule_basic",
@@ -3980,6 +3987,8 @@ ONNX_TOSA_CRASHING_SET = {
 }
 
 ONNX_TOSA_XFAIL_SET = {
+    # ONNX exports index_add as scatter_reduce.two, unsupported by TOSA lowering.
+    "IndexAddInplaceStaticModule_basic",
     # ONNX conversion produces six stride values for avg_pool3d.
     "AvgPool3dSignedZero_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.

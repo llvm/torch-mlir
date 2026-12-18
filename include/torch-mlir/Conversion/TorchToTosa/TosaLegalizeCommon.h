@@ -68,7 +68,8 @@ std::optional<Value> convertGatherNdOp(PatternRewriter &rewriter, Operation *op,
 std::optional<Value> convertScatterNdOp(PatternRewriter &rewriter,
                                         Operation *op, Type outType,
                                         Value paramsValue, Value indicesValue,
-                                        Value fillValues);
+                                        Value fillValues,
+                                        bool accumulate = false);
 
 // Lowers ReduceAll to a sequence of TOSA ops.
 std::optional<Value>
