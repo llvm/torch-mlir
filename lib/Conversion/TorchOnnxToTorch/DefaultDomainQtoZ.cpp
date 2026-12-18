@@ -3327,7 +3327,37 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           modeStrValue = Torch::ConstantStrOp::create(rewriter, loc, modeStr);
         }
 
-        auto numberOfOperands = operands.size();
+        // Trailing optional inputs may be omitted or represented by None.
+        // Opset 11 also uses an empty scales tensor when sizes is provided.
+        Value scales, sizes;
+        auto bindResizeInput = [&](unsigned index,
+                                   Value &value) -> LogicalResult {
+          if (index >= operands.size() ||
+              isa<Torch::NoneType>(operands[index].getType()))
+            return success();
+          auto type =
+              dyn_cast<Torch::BaseTensorType>(operands[index].getType());
+          if (!type || !type.hasSizes() || !type.hasDtype() ||
+              type.getSizes().size() != 1)
+            return failure();
+          int64_t length = type.getSizes()[0];
+          if (index == 2 && length == 0)
+            return success();
+          // createScalarSublist needs a known number of elements. An unknown
+          // length must not be interpreted as an absent input.
+          if (length != static_cast<int64_t>(rankOfInputTensor))
+            return failure();
+          value = operands[index];
+          return success();
+        };
+        if (operands.size() > 4 || failed(bindResizeInput(2, scales)) ||
+            failed(bindResizeInput(3, sizes)))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected scales/sizes to be 1-D tensors with one "
+                         "element per input dimension");
+        if (static_cast<bool>(scales) == static_cast<bool>(sizes))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected exactly one of scales and sizes");
 
         Type boolType = rewriter.getType<Torch::BoolType>();
 
@@ -3338,8 +3368,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
 
         Value noneVal = Torch::ConstantNoneOp::create(rewriter, loc);
 
-        if (numberOfOperands == 3) {
-          Value proposedScaleFactors = operands[2];
+        if (scales) {
+          Value proposedScaleFactors = scales;
 
           Value scaleIdentity = Torch::ConstantFloatOp::create(
               rewriter, loc, rewriter.getF64FloatAttr(1.0));
@@ -3365,8 +3395,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           supportedScaleFactors = createScalarSublist(
               loc, proposedScaleFactors, assumedForemostSpatialDim, rewriter);
           supportedSizes = noneVal;
-        } else if (numberOfOperands == 4) {
-          Value proposedSizes = operands[3];
+        } else {
+          Value proposedSizes = sizes;
 
           // run-time target size check for dynamic sizes
           for (auto &eachDimAsInt : nonResizableDims) {
@@ -3395,8 +3425,7 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           supportedScaleFactors = noneVal;
           supportedSizes = createScalarSublist(
               loc, proposedSizes, assumedForemostSpatialDim, rewriter);
-        } else
-          return rewriter.notifyMatchFailure(binder.op, "unknown scaling mode");
+        }
 
         rewriter
             .replaceOpWithNewOp<Torch::Aten__InterpolateSizeListScaleListOp>(
