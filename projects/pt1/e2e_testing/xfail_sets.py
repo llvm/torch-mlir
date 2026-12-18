@@ -16,6 +16,8 @@ from torch_mlir_e2e_test.test_suite import COMMON_TORCH_MLIR_LOWERING_XFAILS
 print(f"TORCH_VERSION_FOR_COMPARISON =", torch_version_for_comparison())
 
 LINALG_XFAIL_SET = COMMON_TORCH_MLIR_LOWERING_XFAILS | {
+    # Low-precision cumprod rounds the running product before the next step.
+    "CumprodStaticLowPrecisionModule_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # TorchScript importer fails: required keyword attribute 'unused' is undefined
@@ -85,6 +87,8 @@ LINALG_CRASHING_SET = {
 }
 
 TORCHDYNAMO_XFAIL_SET = {
+    # Low-precision cumprod rounds the running product before the next step.
+    "CumprodStaticLowPrecisionModule_basic",
     #### General TorchDynamo/PyTorch errors
     # torch._dynamo.exc.Unsupported: Tensor.item
     "CumsumModule_basic",
@@ -402,6 +406,8 @@ TORCHDYNAMO_CRASHING_SET = {
 }
 
 FX_IMPORTER_XFAIL_SET = {
+    # Low-precision cumprod rounds the running product before the next step.
+    "CumprodStaticLowPrecisionModule_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # Torch-to-Linalg nearest2d rounds explicit scales up to integers and
@@ -539,6 +545,8 @@ FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
 }
 
 FX_IMPORTER_STABLEHLO_XFAIL_SET = {
+    # Low-precision cumprod does not legalize to the StableHLO backend contract.
+    "CumprodStaticLowPrecisionModule_basic",
     # The compare lowering promotes a 0-d integer tensor instead of casting it
     # to the uint8 dtype of the other operand.
     "ElementwiseGtUInt8ZeroRankTensorModule_basic",
@@ -1755,6 +1763,8 @@ STABLEHLO_PASS_SET = {
 }
 
 STABLEHLO_CRASHING_SET = {
+    # Unsupported cumprod lowering crashes during JIT error reporting.
+    "CumprodStaticLowPrecisionModule_basic",
     "IndexPutWithNoneAndBroadcastModule_basic",
     "ReduceMaxAlongDimUnsignedInt_basic",
     "ReduceMinAlongDimUnsignedInt_basic",
@@ -1803,6 +1813,7 @@ FX_IMPORTER_TOSA_CRASHING_SET = {
 # Write the TOSA set as a "passing" set as it is very early in development
 # and very few tests work yet.
 TOSA_PASS_SET = {
+    "CumprodStaticLowPrecisionModule_basic",
     "AddbmmBetaZeroNonFiniteInputModule_basic",
     "AddbmmWithAlphaBetaModule_basic",
     "AtenAsStridedAfterAliasDetachModule_basic",
@@ -2834,6 +2845,8 @@ LTC_XFAIL_SET = {
 }
 
 ONNX_XFAIL_SET = {
+    # ONNX export has no translation for the decomposed prims.prod.
+    "CumprodStaticLowPrecisionModule_basic",
     # The onnx.Cast lowering does not support int16 targets.
     "ElementwiseGtUInt8Int8Module_basic",
     # The ONNX importer does not legalize Cast from ui8 to si16 or a ui8
@@ -3980,6 +3993,8 @@ ONNX_TOSA_CRASHING_SET = {
 }
 
 ONNX_TOSA_XFAIL_SET = {
+    # ONNX export has no translation for the decomposed prims.prod.
+    "CumprodStaticLowPrecisionModule_basic",
     # ONNX conversion produces six stride values for avg_pool3d.
     "AvgPool3dSignedZero_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.
