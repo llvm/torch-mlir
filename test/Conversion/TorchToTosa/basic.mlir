@@ -3754,6 +3754,94 @@ func.func @torch.aten.index_put.hacked_twin$c_gt_1_update(%arg0: !torch.vtensor<
 
 // -----
 
+// Each update must read the result of the previous scatter, including when
+// runtime indices repeat. Keep the addition in the original element type.
+// CHECK-LABEL: func.func @index_put_accumulate_ordered_f16(
+// CHECK: %[[INITIAL:.*]] = tosa.reshape {{.*}} : (tensor<4xf16>, !tosa.shape<3>) -> tensor<1x4x1xf16>
+// CHECK: %[[INDEX0:.*]] = tosa.slice {{.*}} -> tensor<1x1xi64>
+// CHECK: %[[UPDATE0:.*]] = tosa.slice {{.*}} -> tensor<1x1x1xf16>
+// CHECK: %[[OLD0:.*]] = tosa.gather %[[INITIAL]], %[[INDEX0]] : (tensor<1x4x1xf16>, tensor<1x1xi64>) -> tensor<1x1x1xf16>
+// CHECK-NEXT: %[[SUM0:.*]] = tosa.add %[[OLD0]], %[[UPDATE0]] : (tensor<1x1x1xf16>, tensor<1x1x1xf16>) -> tensor<1x1x1xf16>
+// CHECK-NEXT: %[[STATE1:.*]] = tosa.scatter %[[INITIAL]], %[[INDEX0]], %[[SUM0]]
+// CHECK: %[[INDEX1:.*]] = tosa.slice {{.*}} -> tensor<1x1xi64>
+// CHECK: %[[UPDATE1:.*]] = tosa.slice {{.*}} -> tensor<1x1x1xf16>
+// CHECK: %[[OLD1:.*]] = tosa.gather %[[STATE1]], %[[INDEX1]]
+// CHECK-NEXT: %[[SUM1:.*]] = tosa.add %[[OLD1]], %[[UPDATE1]] : (tensor<1x1x1xf16>, tensor<1x1x1xf16>) -> tensor<1x1x1xf16>
+// CHECK-NEXT: %[[STATE2:.*]] = tosa.scatter %[[STATE1]], %[[INDEX1]], %[[SUM1]]
+// CHECK-NOT: tosa.scatter
+// CHECK: %[[OUTPUT:.*]] = tosa.reshape %[[STATE2]]{{.*}} -> tensor<4xf16>
+// CHECK: torch_c.from_builtin_tensor %[[OUTPUT]]
+func.func @index_put_accumulate_ordered_f16(%input: !torch.vtensor<[4],f16>, %index: !torch.vtensor<[2],si64>, %updates: !torch.vtensor<[2],f16>) -> !torch.vtensor<[4],f16> {
+  %true = torch.constant.bool true
+  %indices = torch.prim.ListConstruct %index : (!torch.vtensor<[2],si64>) -> !torch.list<vtensor>
+  %result = torch.aten.index_put.hacked_twin %input, %indices, %updates, %true : !torch.vtensor<[4],f16>, !torch.list<vtensor>, !torch.vtensor<[2],f16>, !torch.bool -> !torch.vtensor<[4],f16>
+  return %result : !torch.vtensor<[4],f16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @index_put_accumulate_broadcast_f32(
+// CHECK: %[[ROWS:.*]] = tosa.tile {{.*}} : (tensor<2x1xi64>, !tosa.shape<2>) -> tensor<2x2xi64>
+// CHECK: %[[ROW_COORD:.*]] = tosa.reshape {{.*}} -> tensor<2x2x1xi64>
+// CHECK: %[[COLS:.*]] = tosa.tile {{.*}} : (tensor<1x2xi64>, !tosa.shape<2>) -> tensor<2x2xi64>
+// CHECK: %[[COL_COORD:.*]] = tosa.reshape {{.*}} -> tensor<2x2x1xi64>
+// CHECK: tosa.concat %[[ROW_COORD]], %[[COL_COORD]] axis(2) : (tensor<2x2x1xi64>, tensor<2x2x1xi64>) -> tensor<2x2x2xi64>
+// CHECK-COUNT-4: tosa.scatter {{.*}} : (tensor<1x6x1xf32>, tensor<1x1xi64>, tensor<1x1x1xf32>) -> tensor<1x6x1xf32>
+// CHECK-NOT: tosa.scatter
+// CHECK: tosa.reshape {{.*}} -> tensor<2x3xf32>
+func.func @index_put_accumulate_broadcast_f32(%input: !torch.vtensor<[2,3],f32>, %rows: !torch.vtensor<[2,1],si64>, %cols: !torch.vtensor<[2],si64>, %updates: !torch.vtensor<[2,2],f32>) -> !torch.vtensor<[2,3],f32> {
+  %true = torch.constant.bool true
+  %indices = torch.prim.ListConstruct %rows, %cols : (!torch.vtensor<[2,1],si64>, !torch.vtensor<[2],si64>) -> !torch.list<vtensor>
+  %result = torch.aten.index_put.hacked_twin %input, %indices, %updates, %true : !torch.vtensor<[2,3],f32>, !torch.list<vtensor>, !torch.vtensor<[2,2],f32>, !torch.bool -> !torch.vtensor<[2,3],f32>
+  return %result : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @index_put_accumulate_scalar_bf16(
+// CHECK-SAME: %[[INPUT:[a-zA-Z0-9_]+]]: !torch.vtensor<[2,2],bf16>
+// CHECK: %[[BUILTIN:.*]] = torch_c.to_builtin_tensor %[[INPUT]]
+// CHECK: tosa.tile {{.*}} -> tensor<4xbf16>
+// CHECK: %[[INITIAL:.*]] = tosa.reshape %[[BUILTIN]]{{.*}} -> tensor<1x2x2xbf16>
+// CHECK: %[[OLD0:.*]] = tosa.gather %[[INITIAL]], %[[INDEX0:[a-zA-Z0-9_]+]]{{.*}} -> tensor<1x1x2xbf16>
+// CHECK-NEXT: %[[SUM0:.*]] = tosa.add %[[OLD0]], {{.*}} -> tensor<1x1x2xbf16>
+// CHECK-NEXT: %[[STATE1:.*]] = tosa.scatter %[[INITIAL]], %[[INDEX0]], %[[SUM0]]
+// CHECK: %[[OLD1:.*]] = tosa.gather %[[STATE1]], %[[INDEX1:[a-zA-Z0-9_]+]]{{.*}} -> tensor<1x1x2xbf16>
+// CHECK-NEXT: %[[SUM1:.*]] = tosa.add %[[OLD1]], {{.*}} -> tensor<1x1x2xbf16>
+// CHECK-NEXT: %[[STATE2:.*]] = tosa.scatter %[[STATE1]], %[[INDEX1]], %[[SUM1]]
+// CHECK: tosa.reshape %[[STATE2]]{{.*}} -> tensor<2x2xbf16>
+func.func @index_put_accumulate_scalar_bf16(%input: !torch.vtensor<[2,2],bf16>, %index: !torch.vtensor<[2],si32>, %value: !torch.vtensor<[],bf16>) -> !torch.vtensor<[2,2],bf16> {
+  %true = torch.constant.bool true
+  %indices = torch.prim.ListConstruct %index : (!torch.vtensor<[2],si32>) -> !torch.list<vtensor>
+  %result = torch.aten.index_put.hacked_twin %input, %indices, %value, %true : !torch.vtensor<[2,2],bf16>, !torch.list<vtensor>, !torch.vtensor<[],bf16>, !torch.bool -> !torch.vtensor<[2,2],bf16>
+  return %result : !torch.vtensor<[2,2],bf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @index_put_accumulate_empty(
+// CHECK-NOT: tosa.gather
+// CHECK-NOT: tosa.scatter
+// CHECK: return
+func.func @index_put_accumulate_empty(%input: !torch.vtensor<[3],f32>, %index: !torch.vtensor<[0],si64>, %updates: !torch.vtensor<[0],f32>) -> !torch.vtensor<[3],f32> {
+  %true = torch.constant.bool true
+  %indices = torch.prim.ListConstruct %index : (!torch.vtensor<[0],si64>) -> !torch.list<vtensor>
+  %result = torch.aten.index_put.hacked_twin %input, %indices, %updates, %true : !torch.vtensor<[3],f32>, !torch.list<vtensor>, !torch.vtensor<[0],f32>, !torch.bool -> !torch.vtensor<[3],f32>
+  return %result : !torch.vtensor<[3],f32>
+}
+
+// -----
+
+func.func @index_put_accumulate_incompatible_indices(%input: !torch.vtensor<[3,3],f32>, %rows: !torch.vtensor<[2],si64>, %cols: !torch.vtensor<[3],si64>, %updates: !torch.vtensor<[2],f32>) -> !torch.vtensor<[3,3],f32> {
+  %true = torch.constant.bool true
+  %indices = torch.prim.ListConstruct %rows, %cols : (!torch.vtensor<[2],si64>, !torch.vtensor<[3],si64>) -> !torch.list<vtensor>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.index_put.hacked_twin'}}
+  %result = torch.aten.index_put.hacked_twin %input, %indices, %updates, %true : !torch.vtensor<[3,3],f32>, !torch.list<vtensor>, !torch.vtensor<[2],f32>, !torch.bool -> !torch.vtensor<[3,3],f32>
+  return %result : !torch.vtensor<[3,3],f32>
+}
+
+// -----
+
 func.func @torch.aten.index_put.hacked_twin$dynamic_input(%arg0: !torch.vtensor<[?,4],f32>, %arg1: !torch.vtensor<[2],si64>, %arg2: !torch.vtensor<[2,4],f32>) -> !torch.vtensor<[?,4],f32> {
   %false = torch.constant.bool false
   %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[2],si64>) -> !torch.list<vtensor>

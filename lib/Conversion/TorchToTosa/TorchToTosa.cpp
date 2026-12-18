@@ -1996,13 +1996,24 @@ public:
   using TorchToTosaOpConversionPattern<AtenOpT>::TorchToTosaOpConversionPattern;
   using OpAdaptor = typename AtenOpT::Adaptor;
 
-  bool canHandleZeroDimInputs(AtenOpT, OpAdaptor adaptor,
+  bool canHandleZeroDimInputs(AtenOpT op, OpAdaptor adaptor,
                               const TypeConverter *) const override {
     if constexpr (std::is_same_v<AtenOpT, AtenScatterAddOp>) {
       // An empty index is unused: the lowering returns self directly.
       auto indexType = dyn_cast<RankedTensorType>(adaptor.getIndex().getType());
       return indexType && indexType.hasStaticShape() &&
              indexType.getNumElements() == 0;
+    }
+    if constexpr (std::is_same_v<AtenOpT, AtenIndexPutHackedTwinOp>) {
+      // Empty accumulating updates return self after the lowering's shape
+      // checks.
+      bool accumulate;
+      auto valuesType =
+          dyn_cast<RankedTensorType>(adaptor.getValues().getType());
+      return matchPattern(op.getAccumulate(),
+                          m_TorchConstantBool(&accumulate)) &&
+             accumulate && valuesType && valuesType.hasStaticShape() &&
+             valuesType.getNumElements() == 0;
     }
     return false;
   }
@@ -7209,10 +7220,80 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
     return rewriter.notifyMatchFailure(
         op, "Accumulate is not a constant bool value");
 
-  // No support for accumulate mode yet
-  if (accumulate)
-    return rewriter.notifyMatchFailure(
-        op, "Accumulate mode is not currently supported");
+  SmallVector<int64_t> accumulationShape;
+  if (accumulate) {
+    auto rankedSelf = dyn_cast<RankedTensorType>(selfType);
+    auto rankedValues = dyn_cast<RankedTensorType>(valuesType);
+    if (!rankedSelf || !rankedValues || !rankedValues.hasStaticShape() ||
+        indexTensors.empty())
+      return rewriter.notifyMatchFailure(
+          op,
+          "accumulation requires static ranked tensors and integer indices");
+    Type elementType = rankedSelf.getElementType();
+    if (!(elementType.isF32() || elementType.isF16() || elementType.isBF16()) ||
+        rankedValues.getElementType() != elementType)
+      return rewriter.notifyMatchFailure(
+          op, "accumulation requires matching f32, f16 or bf16 values");
+
+    int64_t rank = 0;
+    for (Value index : indexTensors) {
+      auto type = cast<RankedTensorType>(index.getType());
+      if (!type.hasStaticShape() || !(type.getElementType().isInteger(32) ||
+                                      type.getElementType().isInteger(64)))
+        return rewriter.notifyMatchFailure(
+            op, "accumulation requires static i32 or i64 indices");
+      rank = std::max(rank, type.getRank());
+    }
+    accumulationShape.assign(rank, 1);
+    for (Value index : indexTensors) {
+      auto shape = cast<RankedTensorType>(index.getType()).getShape();
+      for (size_t i = 0; i < shape.size(); ++i) {
+        int64_t &dim = accumulationShape[rank - shape.size() + i];
+        if (dim == 1)
+          dim = shape[i];
+        else if (shape[i] != 1 && shape[i] != dim)
+          return rewriter.notifyMatchFailure(
+              op, "accumulation indices must have broadcastable shapes");
+      }
+    }
+
+    auto inputShape = rankedSelf.getShape();
+    auto channelShape = inputShape.drop_front(indexTensors.size());
+    SmallVector<int64_t> selectionShape(accumulationShape);
+    llvm::append_range(selectionShape, channelShape);
+    if (rankedValues.getRank() != 0 &&
+        rankedValues.getShape() != ArrayRef<int64_t>(selectionShape))
+      return rewriter.notifyMatchFailure(
+          op, "accumulation requires scalar or selection-shaped values");
+
+    // The scatter helper flattens coordinates and trailing channels.
+    auto product = [](ArrayRef<int64_t> shape) -> std::optional<int64_t> {
+      int64_t result = 1;
+      for (int64_t dim : shape)
+        if (llvm::MulOverflow(result, dim, result))
+          return std::nullopt;
+      return result;
+    };
+    auto updates = product(accumulationShape);
+    auto positions = product(inputShape.take_front(indexTensors.size()));
+    auto channels = product(channelShape);
+    int64_t size;
+    if (!updates || !positions || !channels ||
+        llvm::MulOverflow(*updates, *channels, size) ||
+        llvm::MulOverflow(*positions, *channels, size) ||
+        llvm::MulOverflow(*updates, int64_t(indexTensors.size()), size))
+      return rewriter.notifyMatchFailure(op,
+                                         "scatter shape product overflows i64");
+    if (*updates != 0 && *positions == 0)
+      return rewriter.notifyMatchFailure(op, "cannot index an empty dimension");
+    if (*updates == 0 || *channels == 0) {
+      rewriter.replaceOp(op, input);
+      return success();
+    }
+    if (indexElementType.isInteger(32) && !llvm::isInt<32>(*positions))
+      return rewriter.notifyMatchFailure(op,
+                                         "flattened index range exceeds i32");
+  }
 
   SmallVector<Value> indicesTfConcatTensors;
   SmallVector<int64_t> indexesRank;
@@ -7223,6 +7304,30 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
     auto index = indexTensors[i];
 
     auto indexType = dyn_cast<RankedTensorType>(index.getType());
+    if (accumulate &&
+        indexType.getShape() != ArrayRef<int64_t>(accumulationShape)) {
+      // index_add along a later dimension supplies, for example, [H, 1] and
+      // [W] indices. Broadcast them before forming the coordinate tuples.
+      SmallVector<int64_t> alignedShape(
+          accumulationShape.size() - indexType.getRank(), 1);
+      llvm::append_range(alignedShape, indexType.getShape());
+      if (indexType.getRank() != static_cast<int64_t>(alignedShape.size())) {
+        auto alignedType =
+            RankedTensorType::get(alignedShape, indexType.getElementType());
+        index = tosa::ReshapeOp::create(
+            rewriter, op.getLoc(), alignedType, index,
+            tosa::getTosaConstShape(rewriter, op.getLoc(), alignedShape));
+      }
+      SmallVector<int64_t> multiples;
+      for (size_t dim = 0; dim < accumulationShape.size(); ++dim)
+        multiples.push_back(alignedShape[dim] == 1 ? accumulationShape[dim]
+                                                   : 1);
+      indexType =
+          RankedTensorType::get(accumulationShape, indexType.getElementType());
+      index = tosa::TileOp::create(
+          rewriter, op.getLoc(), indexType, index,
+          tosa::getTosaConstShape(rewriter, op.getLoc(), multiples));
+    }
     auto indexShape = indexType.getShape();
     indexesShape.push_back(makeShapeTorchCompatible(indexShape));
     indexesRank.push_back(indexType.getRank());
@@ -7275,8 +7380,9 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
     return rewriter.notifyMatchFailure(
         op, "Convert PyTorch index to TensorFlow indices failed");
 
-  auto result = tosa::convertScatterNdOp(rewriter, op, outType, input,
-                                         indicesTf.getResult(), fillValues);
+  auto result =
+      tosa::convertScatterNdOp(rewriter, op, outType, input,
+                               indicesTf.getResult(), fillValues, accumulate);
 
   if (!result)
     return rewriter.notifyMatchFailure(op, "Convert ScatterNdOp failed");
