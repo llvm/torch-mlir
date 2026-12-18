@@ -2576,6 +2576,22 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
                          "and therefore it is not supported for LpPool.");
         }
 
+        // The 1-D path below computes the window sum as avg_pool1d * k, which
+        // needs every window divided by k. With ceil_mode, avg_pool leaves the
+        // last window's overhang out of the divisor. The overhang is at most
+        // stride - 1, so add that much trailing pad and use floor mode. That
+        // gives every ceil_mode window, plus possibly extra ones that are
+        // sliced off below. Putting the overhang on the trailing edge matches
+        // onnxruntime.
+        bool sliceCeilWindows = rank == 3 && ceilMode;
+        if (sliceCeilWindows) {
+          if (!resultType.hasSizes())
+            return rewriter.notifyMatchFailure(
+                binder.op, "1-D LpPool with ceil_mode needs a sized result");
+          padding[1] += strides[0] - 1;
+          ceilMode = 0;
+        }
+
         SmallVector<Value> cstKernel, cstPadding, cstStrides;
         Value cstOne = Torch::ConstantIntOp::create(
             rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
@@ -2596,8 +2612,8 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
         Value cstCeilMode =
             Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), ceilMode);
         // onnx lp pool doesn't have countIncludePad attribute but set it to
-        // true so that in 1D case numElements is correctly undoes divison. For
-        // 2D/3D case, division is avoided by divison_override.
+        // true so that in the 1D case numElements undoes the division. For the
+        // 2D/3D case, division is avoided by divisor_override.
         Value cstCountIncludePad =
             Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), true);
         Value pv = Torch::ConstantIntOp::create(
@@ -2610,11 +2626,48 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             rewriter, binder.getLoc(), inputTensorType, abs, pv);
         Value avgPool;
         if (rank == 3) {
+          Torch::ValueTensorType poolType = resultType;
+          if (sliceCeilWindows) {
+            SmallVector<int64_t> poolSizes(resultType.getSizes());
+            int64_t inSize = inputTensorType.getSizes()[2];
+            poolSizes[2] =
+                inSize == Torch::kUnknownSize
+                    ? Torch::kUnknownSize
+                    : (inSize + padding[0] + padding[1] - kernel[0]) /
+                              strides[0] +
+                          1;
+            poolType =
+                cast<Torch::ValueTensorType>(resultType.getWithSizesAndDtype(
+                    poolSizes, resultType.getOptionalDtype()));
+            // With static sizes that already agree there is nothing to slice.
+            sliceCeilWindows =
+                poolSizes[2] == Torch::kUnknownSize || poolType != resultType;
+          }
           avgPool = Torch::AtenAvgPool1dOp::create(
-              rewriter, binder.getLoc(), resultType, pow, kernelSizeList,
+              rewriter, binder.getLoc(), poolType, pow, kernelSizeList,
               stridesList, paddingList, cstCeilMode, cstCountIncludePad);
           avgPool = Torch::AtenMulScalarOp::create(
-              rewriter, binder.getLoc(), resultType, avgPool, numElements);
+              rewriter, binder.getLoc(), poolType, avgPool, numElements);
+          if (sliceCeilWindows) {
+            // ceil_mode keeps only the windows that start before the trailing
+            // pad, ceil((in + pad_begin) / stride) of them. The slice clamps
+            // its end to the pooled size.
+            Location loc = binder.getLoc();
+            auto cstInt = [&](int64_t v) -> Value {
+              return Torch::ConstantIntOp::create(
+                  rewriter, loc, rewriter.getI64IntegerAttr(v));
+            };
+            Value dim = cstInt(2);
+            Value end = Torch::AtenAddIntOp::create(
+                rewriter, loc,
+                Torch::AtenSizeIntOp::create(rewriter, loc, operand, dim),
+                cstInt(padding[0] + strides[0] - 1));
+            end = Torch::AtenFloordivIntOp::create(rewriter, loc, end,
+                                                   cstInt(strides[0]));
+            avgPool = Torch::AtenSliceTensorOp::create(rewriter, loc,
+                                                       resultType, avgPool, dim,
+                                                       cstInt(0), end, cstOne);
+          }
         } else if (rank == 4) {
           avgPool = Torch::AtenAvgPool2dOp::create(
               rewriter, binder.getLoc(), resultType, pow, kernelSizeList,
