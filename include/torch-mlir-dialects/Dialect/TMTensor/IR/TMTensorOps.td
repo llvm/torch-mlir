@@ -15,6 +15,7 @@ include "torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorInterfaces.td"
 include "torch-mlir-dialects/Dialect/TMTensor/IR/ScalarLoopOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Interfaces/ControlFlowInterfaces.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 
 //===----------------------------------------------------------------------===//
 // Base class.
@@ -252,7 +253,8 @@ def TMTensor_AttentionOp : TMTensor_Op<"attention",
     [DeclareOpInterfaceMethods<TMTensorInterface,
         ["payloadUsesValueFromOperand"]>,
     DeclareOpInterfaceMethods<ScalarLoopOpInterface,
-        ["generateScalarImplementation"]>]> {
+        ["generateScalarImplementation"]>,
+    SameOperandsAndResultRank]> {
   let summary = "Attention operator";
   let description = [{
     This operator takes in 3 to 4 tensors: query(Q), key(K), value(V), and an
