@@ -7777,6 +7777,210 @@ func.func @torch.aten.cumsum.si32(%arg0: !torch.vtensor<[3,2],si32>) -> !torch.v
 }
 
 // -----
+// Keep each running product in f32; rounding a prefix to f16 must not feed back
+// into the next multiplication.
+// CHECK-LABEL: func.func @cumprod_f16(
+// CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor
+// CHECK: %[[WIDE:.*]] = tosa.cast %[[INPUT]] input_unsigned(false) : (tensor<3xf16>) -> tensor<3xf32>
+// CHECK: %[[SIZE:.*]] = tosa.const_shape values(dense<1> : tensor<1xindex>)
+// CHECK: %[[START0:.*]] = tosa.const_shape values(dense<0> : tensor<1xindex>)
+// CHECK: %[[FIRST:.*]] = tosa.slice %[[WIDE]], %[[START0]], %[[SIZE]]
+// CHECK: %[[START1:.*]] = tosa.const_shape values(dense<1> : tensor<1xindex>)
+// CHECK: %[[SECOND:.*]] = tosa.slice %[[WIDE]], %[[START1]], %[[SIZE]]
+// CHECK: %[[PREFIX1:.*]] = tosa.mul %[[FIRST]], %[[SECOND]], %{{.*}} : (tensor<1xf32>, tensor<1xf32>, tensor<1xi8>) -> tensor<1xf32>
+// CHECK: %[[START2:.*]] = tosa.const_shape values(dense<2> : tensor<1xindex>)
+// CHECK: %[[THIRD:.*]] = tosa.slice %[[WIDE]], %[[START2]], %[[SIZE]]
+// CHECK: %[[PREFIX2:.*]] = tosa.mul %[[PREFIX1]], %[[THIRD]], %{{.*}} : (tensor<1xf32>, tensor<1xf32>, tensor<1xi8>) -> tensor<1xf32>
+// CHECK: %[[PREFIXES:.*]] = tosa.concat %[[FIRST]], %[[PREFIX1]], %[[PREFIX2]] axis(0)
+// CHECK: %[[NARROW:.*]] = tosa.cast %[[PREFIXES]] input_unsigned(false) : (tensor<3xf32>) -> tensor<3xf16>
+// CHECK: %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[NARROW]]
+// CHECK: return %[[RESULT]]
+func.func @cumprod_f16(%arg0: !torch.vtensor<[3],f16>) -> !torch.vtensor<[3],f16> {
+  %dim = torch.constant.int 0
+  %none = torch.constant.none
+  %result = torch.aten.cumprod %arg0, %dim, %none : !torch.vtensor<[3],f16>, !torch.int, !torch.none -> !torch.vtensor<[3],f16>
+  return %result : !torch.vtensor<[3],f16>
+}
+
+// -----
+// CHECK-LABEL: func.func @cumprod_bf16_negative_dim(
+// CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor
+// CHECK: %[[WIDE:.*]] = tosa.cast %[[INPUT]] input_unsigned(false) : (tensor<2x2xbf16>) -> tensor<2x2xf32>
+// CHECK: %[[SIZE:.*]] = tosa.const_shape values(dense<[2, 1]> : tensor<2xindex>)
+// CHECK: %[[START0:.*]] = tosa.const_shape values(dense<0> : tensor<2xindex>)
+// CHECK: %[[FIRST:.*]] = tosa.slice %[[WIDE]], %[[START0]], %[[SIZE]]
+// CHECK: %[[START1:.*]] = tosa.const_shape values(dense<[0, 1]> : tensor<2xindex>)
+// CHECK: %[[SECOND:.*]] = tosa.slice %[[WIDE]], %[[START1]], %[[SIZE]]
+// CHECK: %[[PRODUCT:.*]] = tosa.mul %[[FIRST]], %[[SECOND]], %{{.*}} : (tensor<2x1xf32>, tensor<2x1xf32>, tensor<1xi8>) -> tensor<2x1xf32>
+// CHECK: %[[PREFIXES:.*]] = tosa.concat %[[FIRST]], %[[PRODUCT]] axis(1)
+// CHECK: %[[NARROW:.*]] = tosa.cast %[[PREFIXES]] input_unsigned(false) : (tensor<2x2xf32>) -> tensor<2x2xbf16>
+// CHECK: %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[NARROW]]
+// CHECK: return %[[RESULT]]
+func.func @cumprod_bf16_negative_dim(%arg0: !torch.vtensor<[2,2],bf16>) -> !torch.vtensor<[2,2],bf16> {
+  %dim = torch.constant.int -1
+  %none = torch.constant.none
+  %result = torch.aten.cumprod %arg0, %dim, %none : !torch.vtensor<[2,2],bf16>, !torch.int, !torch.none -> !torch.vtensor<[2,2],bf16>
+  return %result : !torch.vtensor<[2,2],bf16>
+}
+
+// -----
+// An explicit dtype rounds the input before widening it for accumulation.
+// CHECK-LABEL: func.func @cumprod_narrow_dtype(
+// CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor
+// CHECK: %[[ROUNDED:.*]] = tosa.cast %[[INPUT]] input_unsigned(false) : (tensor<2xf32>) -> tensor<2xf16>
+// CHECK: %[[WIDE:.*]] = tosa.cast %[[ROUNDED]] input_unsigned(false) : (tensor<2xf16>) -> tensor<2xf32>
+// CHECK: %[[FIRST:.*]] = tosa.slice %[[WIDE]],
+// CHECK: %[[SECOND:.*]] = tosa.slice %[[WIDE]],
+// CHECK: %[[PRODUCT:.*]] = tosa.mul %[[FIRST]], %[[SECOND]],
+// CHECK: %[[PREFIXES:.*]] = tosa.concat %[[FIRST]], %[[PRODUCT]] axis(0)
+// CHECK: %[[NARROW:.*]] = tosa.cast %[[PREFIXES]] input_unsigned(false) : (tensor<2xf32>) -> tensor<2xf16>
+// CHECK: %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[NARROW]]
+// CHECK: return %[[RESULT]]
+func.func @cumprod_narrow_dtype(%arg0: !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f16> {
+  %dim = torch.constant.int 0
+  %dtype = torch.constant.int 5
+  %result = torch.aten.cumprod %arg0, %dim, %dtype : !torch.vtensor<[2],f32>, !torch.int, !torch.int -> !torch.vtensor<[2],f16>
+  return %result : !torch.vtensor<[2],f16>
+}
+
+// -----
+// CHECK-LABEL: func.func @cumprod_cross_half_dtype(
+// CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor
+// CHECK: %[[BRIDGE:.*]] = tosa.cast %[[INPUT]] input_unsigned(false) : (tensor<2xf16>) -> tensor<2xf32>
+// CHECK: %[[ROUNDED:.*]] = tosa.cast %[[BRIDGE]] input_unsigned(false) : (tensor<2xf32>) -> tensor<2xbf16>
+// CHECK: %[[WIDE:.*]] = tosa.cast %[[ROUNDED]] input_unsigned(false) : (tensor<2xbf16>) -> tensor<2xf32>
+// CHECK: %[[FIRST:.*]] = tosa.slice %[[WIDE]],
+// CHECK: %[[SECOND:.*]] = tosa.slice %[[WIDE]],
+// CHECK: %[[PRODUCT:.*]] = tosa.mul %[[FIRST]], %[[SECOND]],
+// CHECK: %[[PREFIXES:.*]] = tosa.concat %[[FIRST]], %[[PRODUCT]] axis(0)
+// CHECK: %[[NARROW:.*]] = tosa.cast %[[PREFIXES]] input_unsigned(false) : (tensor<2xf32>) -> tensor<2xbf16>
+// CHECK: %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[NARROW]]
+// CHECK: return %[[RESULT]]
+func.func @cumprod_cross_half_dtype(%arg0: !torch.vtensor<[2],f16>) -> !torch.vtensor<[2],bf16> {
+  %dim = torch.constant.int 0
+  %dtype = torch.constant.int 15
+  %result = torch.aten.cumprod %arg0, %dim, %dtype : !torch.vtensor<[2],f16>, !torch.int, !torch.int -> !torch.vtensor<[2],bf16>
+  return %result : !torch.vtensor<[2],bf16>
+}
+
+// -----
+// CHECK-LABEL: func.func @cumprod_scalar(
+// CHECK-SAME: %[[ARG:.*]]: !torch.vtensor<[],f16>
+// CHECK-NOT: tosa.mul
+// CHECK: return %[[ARG]], %[[ARG]]
+func.func @cumprod_scalar(%arg0: !torch.vtensor<[],f16>) -> (!torch.vtensor<[],f16>, !torch.vtensor<[],f16>) {
+  %zero = torch.constant.int 0
+  %negative_one = torch.constant.int -1
+  %none = torch.constant.none
+  %positive = torch.aten.cumprod %arg0, %zero, %none : !torch.vtensor<[],f16>, !torch.int, !torch.none -> !torch.vtensor<[],f16>
+  %negative = torch.aten.cumprod %arg0, %negative_one, %none : !torch.vtensor<[],f16>, !torch.int, !torch.none -> !torch.vtensor<[],f16>
+  return %positive, %negative : !torch.vtensor<[],f16>, !torch.vtensor<[],f16>
+}
+
+// -----
+// CHECK-LABEL: func.func @cumprod_singleton_axis(
+// CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor
+// CHECK: %[[BRIDGE:.*]] = tosa.cast %[[INPUT]] input_unsigned(false) : (tensor<2x1x3xf16>) -> tensor<2x1x3xf32>
+// CHECK: %[[ROUNDED:.*]] = tosa.cast %[[BRIDGE]] input_unsigned(false) : (tensor<2x1x3xf32>) -> tensor<2x1x3xbf16>
+// CHECK-NOT: tosa.mul
+// CHECK: %[[RESULT:.*]] = torch_c.from_builtin_tensor %[[ROUNDED]]
+// CHECK: return %[[RESULT]]
+func.func @cumprod_singleton_axis(%arg0: !torch.vtensor<[2,1,3],f16>) -> !torch.vtensor<[2,1,3],bf16> {
+  %dim = torch.constant.int 1
+  %dtype = torch.constant.int 15
+  %result = torch.aten.cumprod %arg0, %dim, %dtype : !torch.vtensor<[2,1,3],f16>, !torch.int, !torch.int -> !torch.vtensor<[2,1,3],bf16>
+  return %result : !torch.vtensor<[2,1,3],bf16>
+}
+
+// -----
+func.func @cumprod_f32_result(%arg0: !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32> {
+  %dim = torch.constant.int 0
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %none : !torch.vtensor<[2],f32>, !torch.int, !torch.none -> !torch.vtensor<[2],f32>
+  return %result : !torch.vtensor<[2],f32>
+}
+
+// -----
+func.func @cumprod_scalar_f32_dtype(%arg0: !torch.vtensor<[],f16>) -> !torch.vtensor<[],f32> {
+  %dim = torch.constant.int 0
+  %dtype = torch.constant.int 6
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %dtype : !torch.vtensor<[],f16>, !torch.int, !torch.int -> !torch.vtensor<[],f32>
+  return %result : !torch.vtensor<[],f32>
+}
+
+// -----
+func.func @cumprod_singleton_f32_dtype(%arg0: !torch.vtensor<[1],bf16>) -> !torch.vtensor<[1],f32> {
+  %dim = torch.constant.int 0
+  %dtype = torch.constant.int 6
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %dtype : !torch.vtensor<[1],bf16>, !torch.int, !torch.int -> !torch.vtensor<[1],f32>
+  return %result : !torch.vtensor<[1],f32>
+}
+
+// -----
+func.func @cumprod_dynamic_shape(%arg0: !torch.vtensor<[?,3],f16>) -> !torch.vtensor<[?,3],f16> {
+  %dim = torch.constant.int 1
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %none : !torch.vtensor<[?,3],f16>, !torch.int, !torch.none -> !torch.vtensor<[?,3],f16>
+  return %result : !torch.vtensor<[?,3],f16>
+}
+
+// -----
+func.func @cumprod_empty(%arg0: !torch.vtensor<[0],bf16>) -> !torch.vtensor<[0],bf16> {
+  %dim = torch.constant.int 0
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %none : !torch.vtensor<[0],bf16>, !torch.int, !torch.none -> !torch.vtensor<[0],bf16>
+  return %result : !torch.vtensor<[0],bf16>
+}
+
+// -----
+func.func @cumprod_nonconstant_dim(%arg0: !torch.vtensor<[2,3],f16>, %dim: !torch.int) -> !torch.vtensor<[2,3],f16> {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %none : !torch.vtensor<[2,3],f16>, !torch.int, !torch.none -> !torch.vtensor<[2,3],f16>
+  return %result : !torch.vtensor<[2,3],f16>
+}
+
+// -----
+func.func @cumprod_invalid_dim(%arg0: !torch.vtensor<[2,3],bf16>) -> !torch.vtensor<[2,3],bf16> {
+  %dim = torch.constant.int 2
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %none : !torch.vtensor<[2,3],bf16>, !torch.int, !torch.none -> !torch.vtensor<[2,3],bf16>
+  return %result : !torch.vtensor<[2,3],bf16>
+}
+
+// -----
+func.func @cumprod_none_dtype_mismatch(%arg0: !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f16> {
+  %dim = torch.constant.int 0
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %none : !torch.vtensor<[2],f32>, !torch.int, !torch.none -> !torch.vtensor<[2],f16>
+  return %result : !torch.vtensor<[2],f16>
+}
+
+// -----
+func.func @cumprod_explicit_dtype_mismatch(%arg0: !torch.vtensor<[2],f16>) -> !torch.vtensor<[2],bf16> {
+  %dim = torch.constant.int 0
+  %dtype = torch.constant.int 5
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %dtype : !torch.vtensor<[2],f16>, !torch.int, !torch.int -> !torch.vtensor<[2],bf16>
+  return %result : !torch.vtensor<[2],bf16>
+}
+
+// -----
+func.func @cumprod_nonconstant_dtype(%arg0: !torch.vtensor<[2],f16>, %dtype: !torch.int) -> !torch.vtensor<[2],f16> {
+  %dim = torch.constant.int 0
+  // expected-error @below {{failed to legalize operation 'torch.aten.cumprod' that was explicitly marked illegal}}
+  %result = torch.aten.cumprod %arg0, %dim, %dtype : !torch.vtensor<[2],f16>, !torch.int, !torch.int -> !torch.vtensor<[2],f16>
+  return %result : !torch.vtensor<[2],f16>
+}
+
+// -----
 func.func @torch.aten.empty.memory_format() -> !torch.vtensor<[1,0,256],f32>{
     %c1 = torch.constant.int 1
     %c0 = torch.constant.int 0
