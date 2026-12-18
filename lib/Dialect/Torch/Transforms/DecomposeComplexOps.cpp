@@ -23,6 +23,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <set>
 using namespace mlir;
@@ -11524,6 +11525,34 @@ public:
 } // namespace
 
 namespace {
+// A dense permutation changes storage order, but not the set of independent
+// element values produced by a fresh, uninitialized value tensor. Size-one
+// dimensions do not contribute to element addresses and may have any
+// nonnegative stride. Keep empty and dynamic layouts on the existing path.
+static bool hasStaticNonOverlappingDenseStrides(Value size, Value stride) {
+  SmallVector<int64_t> sizes, strides;
+  if (!matchPattern(size, m_TorchListOfConstantInts(sizes)) ||
+      !matchPattern(stride, m_TorchListOfConstantInts(strides)) ||
+      sizes.size() != strides.size())
+    return false;
+
+  SmallVector<std::pair<int64_t, int64_t>> dimensions;
+  for (unsigned i = 0; i < sizes.size(); ++i) {
+    if (sizes[i] <= 0 || strides[i] < 0)
+      return false;
+    if (sizes[i] > 1)
+      dimensions.emplace_back(strides[i], sizes[i]);
+  }
+  llvm::sort(dimensions);
+  int64_t expectedStride = 1;
+  for (auto [dimStride, dimSize] : dimensions) {
+    if (dimStride != expectedStride ||
+        llvm::MulOverflow(expectedStride, dimSize, expectedStride))
+      return false;
+  }
+  return true;
+}
+
 class DecomposeAtenNewEmptyStridedOp
     : public OpRewritePattern<AtenNewEmptyStridedOp> {
 public:
@@ -11534,7 +11563,15 @@ public:
     Value opSize = op.getSize();
     Value opStride = op.getStride();
 
-    if (failed(checkDefaultStrideHelper(op, rewriter, opSize, opStride, loc)))
+    // Value tensors have no observable physical strides. Once storage-sensitive
+    // operations have been resolved, a dense allocation can therefore use the
+    // backend's storage order. Do not broaden non-value tensor semantics or
+    // accept overlapping, gapped, or unproven layouts through this fast path.
+    bool canIgnoreStrides =
+        isa<ValueTensorType>(op.getType()) &&
+        hasStaticNonOverlappingDenseStrides(opSize, opStride);
+    if (!canIgnoreStrides &&
+        failed(checkDefaultStrideHelper(op, rewriter, opSize, opStride, loc)))
       return rewriter.notifyMatchFailure(
           op, "Unable to determine if stride is default");
 
