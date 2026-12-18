@@ -10,6 +10,7 @@
 #include "torch-mlir/Conversion/TorchToTensor/TorchToTensor.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Pass/Pass.h"
@@ -41,8 +42,22 @@ public:
     auto operandTy = cast<RankedTensorType>(operand.getType());
     auto torchDTy = cast<ValueTensorType>(op.getOperand().getType()).getDtype();
 
-    if (operandTy.getNumElements() != 1)
+    // The operand holds one element: its static dims are 1, and its dynamic
+    // dims are checked at runtime.
+    if (llvm::any_of(operandTy.getShape(), [](int64_t size) {
+          return !ShapedType::isDynamic(size) && size != 1;
+        }))
       return rewriter.notifyMatchFailure(op, "expected only one item");
+    for (int64_t dim = 0; dim < operandTy.getRank(); ++dim) {
+      if (!operandTy.isDynamicDim(dim))
+        continue;
+      Value size = tensor::DimOp::create(rewriter, op.getLoc(), operand, dim);
+      Value one = arith::ConstantIndexOp::create(rewriter, op.getLoc(), 1);
+      Value isOne = arith::CmpIOp::create(rewriter, op.getLoc(),
+                                          arith::CmpIPredicate::eq, size, one);
+      cf::AssertOp::create(rewriter, op.getLoc(), isOne,
+                           rewriter.getStringAttr("expected only one item"));
+    }
 
     auto zeroIdx = arith::ConstantIndexOp::create(rewriter, op.getLoc(), 0);
     auto rank = operandTy.getRank();
@@ -148,6 +163,7 @@ class ConvertTorchToTensor
     : public impl::ConvertTorchToTensorBase<ConvertTorchToTensor> {
 public:
   void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<cf::ControlFlowDialect>();
     registry.insert<tensor::TensorDialect>();
     TorchConversion::getBackendTypeConversionDependentDialects(registry);
   }
@@ -155,6 +171,7 @@ public:
     MLIRContext *context = &getContext();
     ConversionTarget target(*context);
     target.addLegalDialect<arith::ArithDialect>();
+    target.addLegalDialect<cf::ControlFlowDialect>();
     target.addLegalDialect<tensor::TensorDialect>();
     target.addIllegalOp<Torch::AtenItemOp>();
     target.addIllegalOp<Torch::AtenTensorOp>();
