@@ -20,7 +20,7 @@ from torch_mlir.dialects import torch as torch_dialect
 from torch_mlir.extras.fx_importer import FxImporter
 
 
-def import_literals(tensors, *, fake_mode=False):
+def import_literals(tensors, *, fake_mode=False, allow_non_fake_inputs=False):
     root = torch.nn.Module()
     graph = torch.fx.Graph()
     outputs = []
@@ -36,7 +36,7 @@ def import_literals(tensors, *, fake_mode=False):
         torch_dialect.register_dialect(context)
         importer = FxImporter(context=context)
         if fake_mode:
-            with FakeTensorMode():
+            with FakeTensorMode(allow_non_fake_inputs=allow_non_fake_inputs):
                 importer.import_graph_module(module)
                 assert isinstance(torch.empty(2), FakeTensor)
         else:
@@ -184,20 +184,35 @@ class TensorLiteralTest(unittest.TestCase):
                 self.assertEqual(resource_bytes(module), [])
 
     def test_boolean_import(self):
-        module = import_literals([torch.tensor([True, False, True])])
-        self.assertIn("!torch.vtensor<[3],i1>", str(module))
-        self.assertTrue(module.operation.verify())
+        tensor = torch.tensor([True, False, True])
+        expected = str(import_literals([tensor]))
+        for allow_non_fake_inputs in (False, True):
+            with self.subTest(allow_non_fake_inputs=allow_non_fake_inputs):
+                module = import_literals(
+                    [tensor],
+                    fake_mode=True,
+                    allow_non_fake_inputs=allow_non_fake_inputs,
+                )
+                actual = str(module)
+                self.assertIn("!torch.vtensor<[3],i1>", actual)
+                self.assertEqual(actual, expected)
 
     def test_fake_and_meta_keep_existing_conversion(self):
-        fake = FakeTensorMode().from_tensor(torch.ones(2, 3))
-        meta = torch.empty(2, 3, device="meta")
-        for tensor in (fake, meta):
-            with self.subTest(device=tensor.device):
-                # Do not attempt to read nonexistent storage or fabricate data.
-                with patch.object(
-                    type(tensor), "tolist", side_effect=RuntimeError("legacy path")
-                ), self.assertRaisesRegex(RuntimeError, "legacy path"):
-                    import_literals([tensor])
+        for dtype in (torch.float32, torch.bool):
+            fake = FakeTensorMode().from_tensor(torch.ones(2, 3, dtype=dtype))
+            meta = torch.empty(2, 3, dtype=dtype, device="meta")
+            for tensor in (fake, meta):
+                with self.subTest(dtype=dtype, device=tensor.device):
+                    # Do not attempt to read nonexistent storage or fabricate data.
+                    with patch(
+                        "torch_mlir.extras.fx_importer.unset_fake_temporarily",
+                        side_effect=AssertionError("fake mode must remain active"),
+                    ), patch.object(
+                        type(tensor), "tolist", side_effect=RuntimeError("legacy path")
+                    ), self.assertRaisesRegex(
+                        RuntimeError, "legacy path"
+                    ):
+                        import_literals([tensor])
 
 
 if __name__ == "__main__":
