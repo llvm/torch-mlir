@@ -54,6 +54,8 @@ LINALG_XFAIL_SET = COMMON_TORCH_MLIR_LOWERING_XFAILS | {
     "KlDivLossModule_batchmean_reduction_basic",
     # unimplemented: only 2D convolutions supported:
     "ConvolutionBackwardModule3DStatic_basic",
+    # unsupported: TorchToTMTensor aten.cumprod does not support non-None dtype arg
+    "CumprodWithBoolDtypeModule_basic",
 }
 
 if torch_version_for_comparison() < version.parse("2.5.0.dev"):
@@ -89,6 +91,8 @@ TORCHDYNAMO_XFAIL_SET = {
     # torch._dynamo.exc.Unsupported: Tensor.item
     "CumsumModule_basic",
     "CumprodModule_basic",
+    # unsupported: TorchToTMTensor aten.cumprod does not support non-None dtype arg
+    "CumprodWithBoolDtypeModule_basic",
     # TypeError: new_empty(): argument 'size' (position 1) must be tuple of ints, but found element of type NoneType at pos 0
     # RuntimeError: Failed running call_function aten.convolution_backward(...
     # https://github.com/pytorch/pytorch/issues/89629
@@ -458,6 +462,7 @@ FX_IMPORTER_XFAIL_SET = {
     "ConvolutionBackwardModule2D_basic",
     "CumsumModule_basic",
     "CumprodModule_basic",
+    "CumprodWithBoolDtypeModule_basic",
     "DeformConv2D_basic",
     "DivIntModule_basic",
     "ElementwiseAtanTensorBFloat16SpecialValuesModule_basic",
@@ -711,9 +716,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "ConvolutionBackwardModule2D_basic",
     "CumsumModule_basic",
     "CumprodModule_basic",
-    "CumprodInputDtypeInt32Module_basic",
-    "CumprodStaticModule_basic",
-    "CumprodStaticNegativeDimModule_basic",
     "DeformConv2D_basic",
     "DeterminantBatchedModule_F32",
     "DeterminantDynamicModule_F32",
@@ -1158,6 +1160,7 @@ STABLEHLO_PASS_SET = {
     "CumprodInputDtypeInt32Module_basic",
     "CumprodStaticModule_basic",
     "CumprodStaticNegativeDimModule_basic",
+    "CumprodWithBoolDtypeModule_basic",
     "DetachModule_basic",
     "DivFloatModule_basic",
     "DivIntModule_basic",
@@ -2829,6 +2832,7 @@ LTC_XFAIL_SET = {
     "Conv2dQInt8PerChannelModule_depthwise",
     "Conv2dQInt8PerChannelModule_grouped",
     "ConvTranspose2DQInt8_basic",
+    "CumprodWithBoolDtypeModule_basic"
 }
 
 ONNX_XFAIL_SET = {
@@ -3327,6 +3331,7 @@ ONNX_XFAIL_SET = {
     "CumprodInputDtypeInt32Module_basic",
     "CumprodStaticModule_basic",
     "CumprodStaticNegativeDimModule_basic",
+    "CumprodWithBoolDtypeModule_basic",
     "ElementwiseToDtypeI64ToUI8Module_basic",
     # onnx: xlogy lowering is incorrect for inputs whose result contains NaN
     "ElementwiseXlogyTensorBroadcastModule_basic",
@@ -3642,6 +3647,7 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "CumprodInputDtypeInt32Module_basic",
     "CumprodStaticModule_basic",
     "CumprodStaticNegativeDimModule_basic",
+    "CumprodWithBoolDtypeModule_basic",
     "DeformConv2D_basic",
     "DeterminantBatchedModule_F32",
     "DeterminantDynamicModule_F32",
@@ -4400,6 +4406,7 @@ ONNX_TOSA_XFAIL_SET = {
     "CumprodInputDtypeInt32Module_basic",
     "CumprodStaticModule_basic",
     "CumprodStaticNegativeDimModule_basic",
+    "CumprodWithBoolDtypeModule_basic",
     "DeformConv2D_basic",
     "DeterminantModule_F32",
     "DeterminantBatchedModule_F32",

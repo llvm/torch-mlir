@@ -68,6 +68,21 @@ static Value createInitialValueForAtenPoolingOp(Operation *op, Type elementTy,
                                            constAttr);
     }
   }
+
+  // Cumprod
+  if (isa<AtenCumprodOp>(op)) {
+    if (isa<mlir::FloatType>(elementTy)) {
+      APFloat one(cast<mlir::FloatType>(elementTy).getFloatSemantics(), 1);
+      auto constAttr = DenseElementsAttr::get(constType, one);
+      return stablehlo::ConstantOp::create(rewriter, op->getLoc(), constType,
+                                           constAttr);
+    } else if (isa<mlir::IntegerType>(elementTy)) {
+      APInt one(elementTy.getIntOrFloatBitWidth(), 1);
+      auto constAttr = DenseElementsAttr::get(constType, one);
+      return stablehlo::ConstantOp::create(rewriter, op->getLoc(), constType,
+                                           constAttr);
+    }
+  }
   op->emitError("unimplemented lowering in AtenPoolingOp");
   return nullptr;
 }
@@ -866,6 +881,110 @@ LogicalResult ConvertAtenOp<AtenCumsumOp>::matchAndRewrite(
   return success();
 }
 
+// AtenCumprodOp
+template <>
+LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
+    AtenCumprodOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  Value input = adaptor.getSelf();
+  RankedTensorType inputTy = dyn_cast<RankedTensorType>(input.getType());
+  RankedTensorType outTy =
+      dyn_cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+
+  // check for statically known tensor ranks
+  if (!inputTy || !outTy) {
+    return rewriter.notifyMatchFailure(
+        op, "only ranked tensor types supported in StableHLO");
+  }
+
+  // match input dtype to outTy
+  input = hlo::promoteType(rewriter, op.getLoc(), input, outTy.getElementType());
+  inputTy = cast<RankedTensorType>(input.getType());
+  Type inputElemTy = inputTy.getElementType();
+  int64_t inputRank = inputTy.getRank();
+  ArrayRef<int64_t> inputShape = inputTy.getShape();
+
+  // check for statically known reduction axis and window bounds
+  int64_t dim;
+  if (!matchPattern(op.getDim(), m_TorchConstantInt(&dim))) {
+    return rewriter.notifyMatchFailure(
+        op, "unimplemented: dim must be a constant int");
+  }
+
+  // check for rank>=1
+  if (inputRank == 0) {
+    if (dim != 0 && dim != -1)
+      return rewriter.notifyMatchFailure(op, "dim is out of range");
+    rewriter.replaceOp(op, input);
+    return success();
+  }
+
+  dim = toPositiveDim(dim, inputRank);
+  if (!isValidDim(dim, inputRank)) {
+    return rewriter.notifyMatchFailure(op, "dim is out of range");
+  }
+  if (inputTy.isDynamicDim(dim)) {
+    return rewriter.notifyMatchFailure(
+        op, "unimplemented: cumprod dim must be static");
+  }
+
+  // empty cumprod axis check
+  if (inputShape[dim] == 0) {
+    rewriter.replaceOp(op, input);
+    return success();
+  }
+
+  Value initVal = createInitialValueForAtenPoolingOp(op, inputElemTy, rewriter,
+                                                     options.allowNonFinites);
+  if (!initVal)
+    return rewriter.notifyMatchFailure(op, "unsupported element type");
+
+  // Prefix product calculation along dim
+  SmallVector<int64_t> stablehloKernelSize(inputRank, 1);
+  stablehloKernelSize[dim] = inputShape[dim];
+  SmallVector<int64_t> stablehloStride(inputRank, 1);
+  SmallVector<int64_t> stablehloDilation(inputRank, 1);
+  SmallVector<int64_t> stablehloPadding(inputRank * 2, 0);
+  stablehloPadding[dim * 2] = inputShape[dim] - 1;
+
+  DenseI64ArrayAttr windowDimensions = rewriter.getDenseI64ArrayAttr(stablehloKernelSize);
+  DenseI64ArrayAttr windowStrides = rewriter.getDenseI64ArrayAttr(stablehloStride);
+  DenseI64ArrayAttr baseDilations;
+  DenseI64ArrayAttr windowDilations = rewriter.getDenseI64ArrayAttr(stablehloDilation);
+  DenseIntElementsAttr pad = DenseIntElementsAttr::get(
+      RankedTensorType::get({inputRank, 2}, rewriter.getI64Type()),
+      stablehloPadding);
+
+  auto reduceWindowProd = stablehlo::ReduceWindowOp::create(
+      rewriter, op->getLoc(), outTy, input, initVal, windowDimensions,
+      windowStrides, baseDilations, windowDilations, pad);
+  
+  // define scalar reduction body
+  Block &prodBlock = reduceWindowProd.getBody().emplaceBlock();
+  RankedTensorType blockArgumentType = RankedTensorType::get({}, inputElemTy);
+  prodBlock.addArgument(blockArgumentType, op->getLoc());
+  prodBlock.addArgument(blockArgumentType, op->getLoc());
+  BlockArgument *firstArg = prodBlock.args_begin();
+  BlockArgument *secondArg = std::next(firstArg);
+
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&prodBlock);
+
+    // logical AND for bool input else multiplied
+    Value prodResult =
+        inputElemTy.isInteger(1)
+            ? stablehlo::AndOp::create(rewriter, op->getLoc(), *firstArg, *secondArg)
+                  ->getResult(0)
+            : stablehlo::MulOp::create(rewriter, op->getLoc(), *firstArg, *secondArg)
+                  ->getResult(0);
+    stablehlo::ReturnOp::create(rewriter, op->getLoc(), prodResult);
+  }
+
+  rewriter.replaceOp(op, reduceWindowProd.getResults());
+  return success();
+}
+
 void mlir::torch::torch_to_stablehlo::populatePoolingOpPatternsAndLegality(
     TypeConverter &typeConverter, RewritePatternSet &patterns,
     ConversionTarget &target, const TorchToStablehloOptions &options) {
@@ -876,6 +995,7 @@ void mlir::torch::torch_to_stablehlo::populatePoolingOpPatternsAndLegality(
   INSERT_ATEN_POOLING_PATTERN(AtenMaxPool1dWithIndicesOp);
   INSERT_ATEN_POOLING_PATTERN(AtenMaxPool2dWithIndicesOp);
   INSERT_ATEN_POOLING_PATTERN(AtenCumsumOp);
+  INSERT_ATEN_POOLING_PATTERN(AtenCumprodOp);
 #undef INSERT_ATEN_POOLING_PATTERN
 
 #define INSERT_ATEN_MAXPOOL_PATTERN(AtenOp, Dim)                               \
