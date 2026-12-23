@@ -898,7 +898,8 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
   }
 
   // match input dtype to outTy
-  input = hlo::promoteType(rewriter, op.getLoc(), input, outTy.getElementType());
+  input =
+      hlo::promoteType(rewriter, op.getLoc(), input, outTy.getElementType());
   inputTy = cast<RankedTensorType>(input.getType());
   Type inputElemTy = inputTy.getElementType();
   int64_t inputRank = inputTy.getRank();
@@ -947,10 +948,13 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
   SmallVector<int64_t> stablehloPadding(inputRank * 2, 0);
   stablehloPadding[dim * 2] = inputShape[dim] - 1;
 
-  DenseI64ArrayAttr windowDimensions = rewriter.getDenseI64ArrayAttr(stablehloKernelSize);
-  DenseI64ArrayAttr windowStrides = rewriter.getDenseI64ArrayAttr(stablehloStride);
+  DenseI64ArrayAttr windowDimensions =
+      rewriter.getDenseI64ArrayAttr(stablehloKernelSize);
+  DenseI64ArrayAttr windowStrides =
+      rewriter.getDenseI64ArrayAttr(stablehloStride);
   DenseI64ArrayAttr baseDilations;
-  DenseI64ArrayAttr windowDilations = rewriter.getDenseI64ArrayAttr(stablehloDilation);
+  DenseI64ArrayAttr windowDilations =
+      rewriter.getDenseI64ArrayAttr(stablehloDilation);
   DenseIntElementsAttr pad = DenseIntElementsAttr::get(
       RankedTensorType::get({inputRank, 2}, rewriter.getI64Type()),
       stablehloPadding);
@@ -958,7 +962,7 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
   auto reduceWindowProd = stablehlo::ReduceWindowOp::create(
       rewriter, op->getLoc(), outTy, input, initVal, windowDimensions,
       windowStrides, baseDilations, windowDilations, pad);
-  
+
   // define scalar reduction body
   Block &prodBlock = reduceWindowProd.getBody().emplaceBlock();
   RankedTensorType blockArgumentType = RankedTensorType::get({}, inputElemTy);
@@ -972,12 +976,13 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
     rewriter.setInsertionPointToStart(&prodBlock);
 
     // logical AND for bool input else multiplied
-    Value prodResult =
-        inputElemTy.isInteger(1)
-            ? stablehlo::AndOp::create(rewriter, op->getLoc(), *firstArg, *secondArg)
-                  ->getResult(0)
-            : stablehlo::MulOp::create(rewriter, op->getLoc(), *firstArg, *secondArg)
-                  ->getResult(0);
+    Value prodResult = inputElemTy.isInteger(1)
+                           ? stablehlo::AndOp::create(rewriter, op->getLoc(),
+                                                      *firstArg, *secondArg)
+                                 ->getResult(0)
+                           : stablehlo::MulOp::create(rewriter, op->getLoc(),
+                                                      *firstArg, *secondArg)
+                                 ->getResult(0);
     stablehlo::ReturnOp::create(rewriter, op->getLoc(), prodResult);
   }
 

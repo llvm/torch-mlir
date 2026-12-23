@@ -2832,7 +2832,7 @@ LTC_XFAIL_SET = {
     "Conv2dQInt8PerChannelModule_depthwise",
     "Conv2dQInt8PerChannelModule_grouped",
     "ConvTranspose2DQInt8_basic",
-    "CumprodWithBoolDtypeModule_basic"
+    "CumprodWithBoolDtypeModule_basic",
 }
 
 ONNX_XFAIL_SET = {
