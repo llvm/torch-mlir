@@ -16,6 +16,7 @@ import operator
 import re
 import sympy
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import BuiltinMethodType, BuiltinFunctionType
 from typing import (
@@ -2465,7 +2466,12 @@ class GraphNodeImporter:
         orig_value = None
         if isinstance(py_value, torch.Tensor) and py_value.dtype == torch.bool:
             orig_value = py_value
-            py_value = py_value.to(torch.uint8)
+            # Keep a real Boolean constant concrete under ambient fake mode.
+            is_concrete = (
+                not isinstance(py_value, TorchFakeTensor) and not py_value.is_meta
+            )
+            with unset_fake_temporarily() if is_concrete else nullcontext():
+                py_value = py_value.to(torch.uint8)
         # Apply the conversion callback.
         user_value = self.fx_importer._hooks.resolve_literal(self, py_value, info)
         if user_value is not None:
