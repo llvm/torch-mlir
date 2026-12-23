@@ -62,3 +62,34 @@ func.func @unknown_scales_length(%x: !torch.vtensor<[1,1,2,3],f32>, %scales: !to
 }
 
 // -----
+
+func.func @resize_rank0(%x: !torch.vtensor<[],f32>, %scales: !torch.vtensor<[0],f32>)
+    -> !torch.vtensor<[],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %result = torch.operator "onnx.Resize"(%x, %none, %scales)
+      : (!torch.vtensor<[],f32>, !torch.none, !torch.vtensor<[0],f32>) -> !torch.vtensor<[],f32>
+  return %result : !torch.vtensor<[],f32>
+}
+
+// -----
+
+func.func @resize_rank1(%x: !torch.vtensor<[2],f32>, %scales: !torch.vtensor<[1],f32>)
+    -> !torch.vtensor<[2],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %result = torch.operator "onnx.Resize"(%x, %none, %scales)
+      : (!torch.vtensor<[2],f32>, !torch.none, !torch.vtensor<[1],f32>) -> !torch.vtensor<[2],f32>
+  return %result : !torch.vtensor<[2],f32>
+}
+
+// -----
+
+func.func @resize_rank2(%x: !torch.vtensor<[2,3],f32>, %scales: !torch.vtensor<[2],f32>)
+    -> !torch.vtensor<[2,3],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
+  %result = torch.operator "onnx.Resize"(%x, %none, %scales)
+      : (!torch.vtensor<[2,3],f32>, !torch.none, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2,3],f32>
+  return %result : !torch.vtensor<[2,3],f32>
+}

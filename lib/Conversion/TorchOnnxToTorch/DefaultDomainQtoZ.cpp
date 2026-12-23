@@ -3193,11 +3193,22 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             channelDim,
         };
 
-        Value inputTensor = operands[0];
+        if (operands.size() < 3 || operands.size() > 4)
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "expected 3 or 4 Resize inputs");
+        Value inputTensor;
+        if (binder.tensorOperandAtIndex(inputTensor, 0))
+          return failure();
         auto inputTensorType =
             cast<Torch::BaseTensorType>(inputTensor.getType());
         auto sizesOfInputTensor = inputTensorType.getSizes();
         auto sizesOfOutputTensor = outputTensorType.getSizes();
+        auto rankOfInputTensor = sizesOfInputTensor.size();
+        if (rankOfInputTensor < 3 ||
+            sizesOfOutputTensor.size() != rankOfInputTensor)
+          return rewriter.notifyMatchFailure(
+              binder.op,
+              "expected matching Resize input and output ranks of at least 3");
 
         auto unknownSize = Torch::kUnknownSize;
 
@@ -3258,6 +3269,38 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
                          "attribute for resize");
         }
 
+        // A trailing sizes input can be omitted or represented by None.
+        bool hasSizes = operands.size() == 4 &&
+                        !isa<Torch::NoneType>(operands[3].getType());
+        bool hasScales = !isa<Torch::NoneType>(operands[2].getType());
+        if (!hasSizes && !hasScales)
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "expected scales or sizes");
+
+        // Opset 11 uses an empty scales tensor with sizes. Its length may
+        // be unknown at compile time, so only reject a known non-empty vector.
+        if (hasSizes && hasScales) {
+          auto type = dyn_cast<Torch::BaseTensorType>(operands[2].getType());
+          if (!type || (type.hasSizes() && type.getSizes().size() != 1))
+            return rewriter.notifyMatchFailure(binder.op,
+                                               "expected a scales vector");
+          if (type.hasSizes() && type.getSizes()[0] > 0)
+            return rewriter.notifyMatchFailure(
+                binder.op, "expected only one of scales and sizes");
+        }
+
+        // createScalarSublist reads one element per spatial dimension, so the
+        // selected vector's length must be known and equal to the input rank.
+        Value resizeInput = hasSizes ? operands[3] : operands[2];
+        auto vectorType =
+            dyn_cast<Torch::BaseTensorType>(resizeInput.getType());
+        if (!vectorType || !vectorType.hasSizes() || !vectorType.hasDtype() ||
+            vectorType.getSizes().size() != 1 ||
+            vectorType.getSizes()[0] != static_cast<int64_t>(rankOfInputTensor))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected scales/sizes to be 1-D tensors with one "
+                         "element per input dimension");
+
         auto loc = binder.getLoc();
 
         Value cstFalse = Torch::ConstantBoolOp::create(rewriter, loc, false);
@@ -3272,8 +3315,6 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             modeStr = modeStr + "_" + coordTfMode;
           modeStrValue = Torch::ConstantStrOp::create(rewriter, loc, modeStr);
         }
-
-        auto rankOfInputTensor = sizesOfInputTensor.size();
 
         // supported modes:
         // bilinear (half_pixel), bilinear with align_corners,
@@ -3312,38 +3353,6 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           modeStrValue = Torch::ConstantStrOp::create(rewriter, loc, modeStr);
         }
 
-        // Trailing optional inputs may be omitted or represented by None.
-        // Opset 11 also uses an empty scales tensor when sizes is provided.
-        Value scales, sizes;
-        auto bindResizeInput = [&](unsigned index,
-                                   Value &value) -> LogicalResult {
-          if (index >= operands.size() ||
-              isa<Torch::NoneType>(operands[index].getType()))
-            return success();
-          auto type =
-              dyn_cast<Torch::BaseTensorType>(operands[index].getType());
-          if (!type || !type.hasSizes() || !type.hasDtype() ||
-              type.getSizes().size() != 1)
-            return failure();
-          int64_t length = type.getSizes()[0];
-          if (index == 2 && length == 0)
-            return success();
-          // createScalarSublist needs a known number of elements. An unknown
-          // length must not be interpreted as an absent input.
-          if (length != static_cast<int64_t>(rankOfInputTensor))
-            return failure();
-          value = operands[index];
-          return success();
-        };
-        if (operands.size() > 4 || failed(bindResizeInput(2, scales)) ||
-            failed(bindResizeInput(3, sizes)))
-          return rewriter.notifyMatchFailure(
-              binder.op, "expected scales/sizes to be 1-D tensors with one "
-                         "element per input dimension");
-        if (static_cast<bool>(scales) == static_cast<bool>(sizes))
-          return rewriter.notifyMatchFailure(
-              binder.op, "expected exactly one of scales and sizes");
-
         Type boolType = rewriter.getType<Torch::BoolType>();
 
         int64_t assumedForemostSpatialDim = 1 + nonResizableDims.back();
@@ -3353,8 +3362,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
 
         Value noneVal = Torch::ConstantNoneOp::create(rewriter, loc);
 
-        if (scales) {
-          Value proposedScaleFactors = scales;
+        if (!hasSizes) {
+          Value proposedScaleFactors = resizeInput;
 
           Value scaleIdentity = Torch::ConstantFloatOp::create(
               rewriter, loc, rewriter.getF64FloatAttr(1.0));
@@ -3381,7 +3390,7 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
               loc, proposedScaleFactors, assumedForemostSpatialDim, rewriter);
           supportedSizes = noneVal;
         } else {
-          Value proposedSizes = sizes;
+          Value proposedSizes = resizeInput;
 
           // run-time target size check for dynamic sizes
           for (auto &eachDimAsInt : nonResizableDims) {
