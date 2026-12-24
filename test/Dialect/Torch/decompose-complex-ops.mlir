@@ -3131,3 +3131,34 @@ func.func @_embedding_bag_non_const_padding(%weight: !torch.vtensor<[10,4],f32>,
   %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %padding_idx : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
   return %0#0 : !torch.vtensor<[3,4],f32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @to_dtype_layout_runtime_device
+// CHECK-DAG: %[[DTYPE:.*]] = torch.constant.int 6
+// CHECK-DAG: %[[TRUE:.*]] = torch.constant.bool true
+// CHECK-DAG: %[[NONE:.*]] = torch.constant.none
+// CHECK: %[[CAST:.*]] = torch.aten.to.dtype %arg0, %[[DTYPE]], %[[TRUE]], %[[TRUE]], %[[NONE]]
+// CHECK: return %[[CAST]] : !torch.vtensor<[2],f32>
+func.func @to_dtype_layout_runtime_device(%arg0: !torch.vtensor<[2],si64>) -> !torch.vtensor<[2],f32> {
+  %dtype = torch.constant.int 6
+  %none = torch.constant.none
+  %device = torch.prim.device %arg0 : !torch.vtensor<[2],si64> -> !torch.Device
+  %true = torch.constant.bool true
+  %0 = torch.aten.to.dtype_layout %arg0, %dtype, %none, %device, %none, %true, %true, %none : !torch.vtensor<[2],si64>, !torch.int, !torch.none, !torch.Device, !torch.none, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[2],f32>
+  return %0 : !torch.vtensor<[2],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @scalar_tensor_non_cpu
+// CHECK: %[[SCALAR:.*]] = torch.vtensor.literal(dense<0.000000e+00> : tensor<f32>) : !torch.vtensor<[],f32>
+// CHECK: return %[[SCALAR]] : !torch.vtensor<[],f32>
+func.func @scalar_tensor_non_cpu() -> !torch.vtensor<[],f32> {
+  %zero = torch.constant.int 0
+  %dtype = torch.constant.int 6
+  %none = torch.constant.none
+  %device = torch.constant.device "cuda:0"
+  %0 = torch.aten.scalar_tensor %zero, %dtype, %none, %device, %none : !torch.int, !torch.int, !torch.none, !torch.Device, !torch.none -> !torch.vtensor<[],f32>
+  return %0 : !torch.vtensor<[],f32>
+}

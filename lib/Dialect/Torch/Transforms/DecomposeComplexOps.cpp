@@ -9783,17 +9783,6 @@ public:
             op, "unimplemented: pinMemory is expected to be false");
     }
 
-    // TODO: Add support for device arg other than cpu.
-    if (!isa<Torch::NoneType>(op.getDevice().getType())) {
-      std::string device;
-      if (!matchPattern(op.getDevice(), m_TorchConstantDevice(device)))
-        return rewriter.notifyMatchFailure(
-            op, "unimplemented: device must be a constant str");
-      else if (device != "cpu")
-        return rewriter.notifyMatchFailure(
-            op, "unimplemented: device is expected to be cpu");
-    }
-
     // TODO: Add support for non-strided layout.
     // torch.layout is by default strided i.e. 0.
     if (!isa<Torch::NoneType>(op.getLayout().getType())) {
@@ -9806,6 +9795,7 @@ public:
             op, "unimplemented: layout is expected to be strided");
     }
 
+    // Drop the device operand because the backend handles tensor placement.
     rewriter.replaceOpWithNewOp<AtenToDtypeOp>(
         op, op.getType(), op.getSelf(), op.getDtype(), op.getNonBlocking(),
         op.getCopy(), op.getMemoryFormat());
