@@ -3289,8 +3289,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
                 binder.op, "expected only one of scales and sizes");
         }
 
-        // createScalarSublist reads one element per spatial dimension, so the
-        // selected vector's length must be known and equal to the input rank.
+        // The selected vector has one element per input dimension, so its
+        // length must be known and equal to the input rank.
         Value resizeInput = hasSizes ? operands[3] : operands[2];
         auto vectorType =
             dyn_cast<Torch::BaseTensorType>(resizeInput.getType());
