@@ -6318,7 +6318,7 @@ class CumprodWithBoolDtypeModule(torch.nn.Module):
         ]
     )
     def forward(self, val):
-        return torch.ops.aten.cumprod(val, dim=1, dtype=11)
+        return torch.ops.aten.cumprod(val, dim=1, dtype=6)
 
 
 @register_test_case(module_factory=lambda: CumprodWithBoolDtypeModule())
