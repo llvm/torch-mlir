@@ -4363,13 +4363,13 @@ func.func @test_scan_sum(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[
   // CHECK:           %[[VAL_2:.*]] = torch.constant.none
   // CHECK:           %[[VAL_3:.*]] = torch.constant.int 0
   // CHECK:           %[[VAL_4:.*]] = torch.constant.int 1
+  // CHECK:           %[[VAL_11:.*]] = torch.aten.size.int %[[VAL_1]], %[[VAL_3]] : !torch.vtensor<[3,2],f32>, !torch.int -> !torch.int
   // CHECK:           %[[VAL_5:.*]] = torch.constant.int 3
   // CHECK:           %[[VAL_6:.*]] = torch.constant.int 2
   // CHECK:           %[[VAL_7:.*]] = torch.prim.ListConstruct %[[VAL_5]], %[[VAL_6]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK:           %[[VAL_8:.*]] = torch.constant.none
   // CHECK:           %[[VAL_9:.*]] = torch.constant.int 6
   // CHECK:           %[[VAL_10:.*]] = torch.aten.full %[[VAL_7]], %[[VAL_3]], %[[VAL_9]], %[[VAL_8]], %[[VAL_8]], %[[VAL_8]] : !torch.list<int>, !torch.int, !torch.int, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[3,2],f32>
-  // CHECK:           %[[VAL_11:.*]] = torch.aten.size.int %[[VAL_1]], %[[VAL_3]] : !torch.vtensor<[3,2],f32>, !torch.int -> !torch.int
   // CHECK:           %[[VAL_12:.*]] = torch.constant.bool true
   // CHECK:           %[[VAL_13:.*]]:2 = torch.prim.Loop %[[VAL_11]], %[[VAL_12]], init(%[[VAL_0]], %[[VAL_10]]) {
   // CHECK:           ^bb0(%[[VAL_14:.*]]: !torch.int, %[[VAL_15:.*]]: !torch.vtensor<[2],f32>, %[[VAL_16:.*]]: !torch.vtensor<[3,2],f32>):
@@ -4379,7 +4379,8 @@ func.func @test_scan_sum(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[
   // CHECK:             %[[VAL_20:.*]] = torch.constant.none
   // CHECK:             %[[VAL_21:.*]] = torch.aten.clone %[[VAL_19]], %[[VAL_20]] : !torch.vtensor<[2],f32>, !torch.none -> !torch.vtensor<[2],f32>
   // CHECK:             %[[VAL_22:.*]] = torch.aten.unsqueeze %[[VAL_21]], %[[VAL_3]] : !torch.vtensor<[2],f32>, !torch.int -> !torch.vtensor<[1,2],f32>
-  // CHECK:             %[[VAL_23:.*]] = torch.aten.slice_scatter %[[VAL_16]], %[[VAL_22]], %[[VAL_3]], %[[VAL_14]], %[[VAL_14]], %[[VAL_4]] : !torch.vtensor<[3,2],f32>, !torch.vtensor<[1,2],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,2],f32>
+  // CHECK:             %[[END:.*]] = torch.aten.add.int %[[VAL_14]], %[[VAL_4]] : !torch.int, !torch.int -> !torch.int
+  // CHECK:             %[[VAL_23:.*]] = torch.aten.slice_scatter %[[VAL_16]], %[[VAL_22]], %[[VAL_3]], %[[VAL_14]], %[[END]], %[[VAL_4]] : !torch.vtensor<[3,2],f32>, !torch.vtensor<[1,2],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,2],f32>
   // CHECK:             torch.prim.Loop.condition %[[VAL_12]], iter(%[[VAL_19]], %[[VAL_23]] : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>)
   // CHECK:           } : (!torch.int, !torch.bool, !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>)
   // CHECK:           return %[[VAL_24:.*]]#0, %[[VAL_24]]#1 : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>
@@ -4392,6 +4393,222 @@ func.func @test_scan_sum(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[
     torch.operator_terminator %1, %2 : !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>
   }
   return %0#0, %0#1 : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>
+}
+
+// -----
+
+// Default axes need no rank, so an unranked scan input still converts.
+// CHECK-LABEL: func.func @test_scan_unranked_input
+func.func @test_scan_unranked_input(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<*,f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK: torch.prim.Loop
+  // CHECK: torch.aten.select.int %arg1, %{{.*}}, %{{.*}} : !torch.vtensor<*,f32>, !torch.int, !torch.int -> !torch.vtensor<[2],f32>
+  // CHECK-NOT: torch.operator "onnx.Scan"
+  %0:2 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64} : (!torch.vtensor<[2],f32>, !torch.vtensor<*,f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) {
+  ^bb0(%arg2: !torch.vtensor<[2],f32>, %arg3: !torch.vtensor<[2],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1, %1 : !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>
+  }
+  return %0#0, %0#1 : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>
+}
+
+// -----
+
+// Scan over axis 1 of the input: trip count and slices use dim 1.
+// CHECK-LABEL: func.func @test_scan_input_axis1
+func.func @test_scan_input_axis1(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK-DAG: %[[ONE:.*]] = torch.constant.int 1
+  // CHECK: %[[LEN:.*]] = torch.aten.size.int %arg1, %[[ONE]] : !torch.vtensor<[2,3],f32>, !torch.int -> !torch.int
+  // CHECK: torch.prim.Loop %[[LEN]]
+  // CHECK: ^bb0(%[[T:.*]]: !torch.int
+  // CHECK: torch.aten.select.int %arg1, %[[ONE]], %[[T]] : !torch.vtensor<[2,3],f32>, !torch.int, !torch.int -> !torch.vtensor<[2],f32>
+  %0:2 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64, torch.onnx.scan_input_axes = [1 : si64]} : (!torch.vtensor<[2],f32>, !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) {
+  ^bb0(%arg2: !torch.vtensor<[2],f32>, %arg3: !torch.vtensor<[2],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1, %1 : !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>
+  }
+  return %0#0, %0#1 : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>
+}
+
+// -----
+
+// Reversed scan input: slice index is (len - 1) - t.
+// CHECK-LABEL: func.func @test_scan_input_reverse
+func.func @test_scan_input_reverse(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0
+  // CHECK-DAG: %[[ONE:.*]] = torch.constant.int 1
+  // CHECK: %[[LEN:.*]] = torch.aten.size.int %arg1, %[[ZERO]]
+  // CHECK: %[[LAST:.*]] = torch.aten.sub.int %[[LEN]], %[[ONE]] : !torch.int, !torch.int -> !torch.int
+  // CHECK: torch.prim.Loop %[[LEN]]
+  // CHECK: ^bb0(%[[T:.*]]: !torch.int
+  // CHECK: %[[IDX:.*]] = torch.aten.sub.int %[[LAST]], %[[T]] : !torch.int, !torch.int -> !torch.int
+  // CHECK: torch.aten.select.int %arg1, %[[ZERO]], %[[IDX]]
+  %0:2 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64, torch.onnx.scan_input_directions = [1 : si64]} : (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) {
+  ^bb0(%arg2: !torch.vtensor<[2],f32>, %arg3: !torch.vtensor<[2],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1, %1 : !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>
+  }
+  return %0#0, %0#1 : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>
+}
+
+// -----
+
+// A scan-element body argument with a dynamic dim still converts.
+// CHECK-LABEL: func.func @test_scan_dynamic_element_arg
+func.func @test_scan_dynamic_element_arg(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK: torch.prim.Loop
+  // CHECK: torch.aten.select.int %arg1, %{{.*}}, %{{.*}} : !torch.vtensor<[3,2],f32>, !torch.int, !torch.int -> !torch.vtensor<[?],f32>
+  %0:2 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64} : (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) {
+  ^bb0(%arg2: !torch.vtensor<[2],f32>, %arg3: !torch.vtensor<[?],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[2],f32>, !torch.vtensor<[?],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1, %1 : !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>
+  }
+  return %0#0, %0#1 : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>
+}
+
+// -----
+
+// Stacking on output axis 1: unsqueeze and slice_scatter use dim 1.
+// CHECK-LABEL: func.func @test_scan_output_axis1
+func.func @test_scan_output_axis1(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[2,3],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK-DAG: %[[ONE:.*]] = torch.constant.int 1
+  // CHECK: ^bb0(%[[T:.*]]: !torch.int, %{{.*}}: !torch.vtensor<[2],f32>, %[[ACC:.*]]: !torch.vtensor<[2,3],f32>):
+  // CHECK: %[[SRC:.*]] = torch.aten.unsqueeze %{{.*}}, %[[ONE]] : !torch.vtensor<[2],f32>, !torch.int -> !torch.vtensor<[2,1],f32>
+  // CHECK: %[[END:.*]] = torch.aten.add.int %[[T]], %[[ONE]]
+  // CHECK: torch.aten.slice_scatter %[[ACC]], %[[SRC]], %[[ONE]], %[[T]], %[[END]], %[[ONE]] : !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,1],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,3],f32>
+  %0:2 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64, torch.onnx.scan_output_axes = [1 : si64]} : (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[2,3],f32>) {
+  ^bb0(%arg2: !torch.vtensor<[2],f32>, %arg3: !torch.vtensor<[2],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1, %1 : !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>
+  }
+  return %0#0, %0#1 : !torch.vtensor<[2],f32>, !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// Reversed scan output: write at (len - 1) - t, one row wide.
+// CHECK-LABEL: func.func @test_scan_output_reverse
+func.func @test_scan_output_reverse(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0
+  // CHECK-DAG: %[[ONE:.*]] = torch.constant.int 1
+  // CHECK: %[[LEN:.*]] = torch.aten.size.int %arg1, %[[ZERO]]
+  // CHECK: %[[LAST:.*]] = torch.aten.sub.int %[[LEN]], %[[ONE]]
+  // CHECK: ^bb0(%[[T:.*]]: !torch.int
+  // CHECK: torch.aten.select.int %arg1, %[[ZERO]], %[[T]]
+  // CHECK: %[[POS:.*]] = torch.aten.sub.int %[[LAST]], %[[T]]
+  // CHECK: %[[END:.*]] = torch.aten.add.int %[[POS]], %[[ONE]]
+  // CHECK: torch.aten.slice_scatter %{{.*}}, %{{.*}}, %[[ZERO]], %[[POS]], %[[END]], %[[ONE]]
+  %0:2 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64, torch.onnx.scan_output_directions = [1 : si64]} : (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) {
+  ^bb0(%arg2: !torch.vtensor<[2],f32>, %arg3: !torch.vtensor<[2],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1, %1 : !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>
+  }
+  return %0#0, %0#1 : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>
+}
+
+// -----
+
+// Two inputs and two outputs with independent axes and directions:
+// x forward on axis 0, y reversed on axis 1; out0 reversed on axis 0,
+// out1 forward on axis -1 (= 1).
+// CHECK-LABEL: func.func @test_scan_mixed
+func.func @test_scan_mixed(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[3,2],f32>, %arg2: !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>, !torch.vtensor<[2,3],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0
+  // CHECK-DAG: %[[ONE:.*]] = torch.constant.int 1
+  // CHECK: %[[LEN:.*]] = torch.aten.size.int %arg1, %[[ZERO]]
+  // CHECK: %[[LAST:.*]] = torch.aten.sub.int %[[LEN]], %[[ONE]]
+  // CHECK: ^bb0(%[[T:.*]]: !torch.int, %{{.*}}: !torch.vtensor<[2],f32>, %[[ACC0:.*]]: !torch.vtensor<[3,2],f32>, %[[ACC1:.*]]: !torch.vtensor<[2,3],f32>):
+  // CHECK: %[[X:.*]] = torch.aten.select.int %arg1, %[[ZERO]], %[[T]]
+  // CHECK: %[[YIDX:.*]] = torch.aten.sub.int %[[LAST]], %[[T]]
+  // CHECK: %[[Y:.*]] = torch.aten.select.int %arg2, %[[ONE]], %[[YIDX]]
+  // CHECK: %[[SUM:.*]] = torch.aten.add.Tensor %{{.*}}, %[[X]]
+  // CHECK: %[[SRC0:.*]] = torch.aten.unsqueeze %[[SUM]], %[[ZERO]] : {{.*}} -> !torch.vtensor<[1,2],f32>
+  // CHECK: %[[POS0:.*]] = torch.aten.sub.int %[[LAST]], %[[T]]
+  // CHECK: %[[END0:.*]] = torch.aten.add.int %[[POS0]], %[[ONE]]
+  // CHECK: %[[OUT0:.*]] = torch.aten.slice_scatter %[[ACC0]], %[[SRC0]], %[[ZERO]], %[[POS0]], %[[END0]], %[[ONE]]
+  // CHECK: %[[SRC1:.*]] = torch.aten.unsqueeze %[[Y]], %[[ONE]] : {{.*}} -> !torch.vtensor<[2,1],f32>
+  // CHECK: %[[END1:.*]] = torch.aten.add.int %[[T]], %[[ONE]]
+  // CHECK: %[[OUT1:.*]] = torch.aten.slice_scatter %[[ACC1]], %[[SRC1]], %[[ONE]], %[[T]], %[[END1]], %[[ONE]]
+  // CHECK: torch.prim.Loop.condition %{{.*}}, iter(%[[SUM]], %[[OUT0]], %[[OUT1]] :
+  %0:3 = torch.operator "onnx.Scan"(%arg0, %arg1, %arg2) {torch.onnx.num_scan_inputs = 2 : si64, torch.onnx.scan_input_axes = [0 : si64, 1 : si64], torch.onnx.scan_input_directions = [0 : si64, 1 : si64], torch.onnx.scan_output_axes = [0 : si64, -1 : si64], torch.onnx.scan_output_directions = [1 : si64, 0 : si64]} : (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>, !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>, !torch.vtensor<[2,3],f32>) {
+  ^bb0(%arg3: !torch.vtensor<[2],f32>, %arg4: !torch.vtensor<[2],f32>, %arg5: !torch.vtensor<[2],f32>):
+    %1 = torch.operator "onnx.Add"(%arg3, %arg4) : (!torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1, %1, %arg5 : !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>
+  }
+  return %0#0, %0#1, %0#2 : !torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>, !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// No state variables: the loop only carries the scan output.
+// CHECK-LABEL: func.func @test_scan_no_states
+func.func @test_scan_no_states(%arg0: !torch.vtensor<[3,2],f32>) -> !torch.vtensor<[3,2],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK: %[[LOOP:.*]] = torch.prim.Loop {{.*}} init(%{{.*}}) {
+  // CHECK: torch.aten.slice_scatter
+  // CHECK: } : (!torch.int, !torch.bool, !torch.vtensor<[3,2],f32>) -> !torch.vtensor<[3,2],f32>
+  // CHECK: return %[[LOOP]]
+  %0 = torch.operator "onnx.Scan"(%arg0) {torch.onnx.num_scan_inputs = 1 : si64} : (!torch.vtensor<[3,2],f32>) -> !torch.vtensor<[3,2],f32> {
+  ^bb0(%arg1: !torch.vtensor<[2],f32>):
+    %1 = torch.operator "onnx.Neg"(%arg1) : (!torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1 : !torch.vtensor<[2],f32>
+  }
+  return %0 : !torch.vtensor<[3,2],f32>
+}
+
+// -----
+
+// No scan outputs: only the final state is returned.
+// CHECK-LABEL: func.func @test_scan_no_outputs
+func.func @test_scan_no_outputs(%arg0: !torch.vtensor<[2],f32>, %arg1: !torch.vtensor<[3,2],f32>) -> !torch.vtensor<[2],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK: %[[LOOP:.*]] = torch.prim.Loop {{.*}} init(%arg0) {
+  // CHECK-NOT: torch.aten.slice_scatter
+  // CHECK: } : (!torch.int, !torch.bool, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+  // CHECK: return %[[LOOP]]
+  %0 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64} : (!torch.vtensor<[2],f32>, !torch.vtensor<[3,2],f32>) -> !torch.vtensor<[2],f32> {
+  ^bb0(%arg2: !torch.vtensor<[2],f32>, %arg3: !torch.vtensor<[2],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2],f32>
+    torch.operator_terminator %1 : !torch.vtensor<[2],f32>
+  }
+  return %0 : !torch.vtensor<[2],f32>
+}
+
+// -----
+
+// Dynamic scan length: the output buffer is sized by the trip count.
+// CHECK-LABEL: func.func @test_scan_dynamic_length
+func.func @test_scan_dynamic_length(%arg0: !torch.vtensor<[4],f32>, %arg1: !torch.vtensor<[?,4],f32>) -> (!torch.vtensor<[4],f32>, !torch.vtensor<[?,4],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0
+  // CHECK: %[[LEN:.*]] = torch.aten.size.int %arg1, %[[ZERO]] : !torch.vtensor<[?,4],f32>, !torch.int -> !torch.int
+  // CHECK: %[[FOUR:.*]] = torch.constant.int 4
+  // CHECK: %[[SIZES:.*]] = torch.prim.ListConstruct %[[LEN]], %[[FOUR]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[INIT:.*]] = torch.aten.full %[[SIZES]], %[[ZERO]], {{.*}} -> !torch.vtensor<[?,4],f32>
+  // CHECK: torch.prim.Loop %[[LEN]], %{{.*}}, init(%arg0, %[[INIT]])
+  %0:2 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64} : (!torch.vtensor<[4],f32>, !torch.vtensor<[?,4],f32>) -> (!torch.vtensor<[4],f32>, !torch.vtensor<[?,4],f32>) {
+  ^bb0(%arg2: !torch.vtensor<[4],f32>, %arg3: !torch.vtensor<[4],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32>
+    torch.operator_terminator %1, %1 : !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>
+  }
+  return %0#0, %0#1 : !torch.vtensor<[4],f32>, !torch.vtensor<[?,4],f32>
+}
+
+// -----
+
+// Dynamic length on the last axis (-1) of both the input and the output.
+// CHECK-LABEL: func.func @test_scan_dynamic_length_last_axis
+func.func @test_scan_dynamic_length_last_axis(%arg0: !torch.vtensor<[4],f32>, %arg1: !torch.vtensor<[4,?],f32>) -> (!torch.vtensor<[4],f32>, !torch.vtensor<[4,?],f32>) attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  // CHECK-DAG: %[[ONE:.*]] = torch.constant.int 1
+  // CHECK: %[[LEN:.*]] = torch.aten.size.int %arg1, %[[ONE]] : !torch.vtensor<[4,?],f32>, !torch.int -> !torch.int
+  // CHECK: %[[FOUR:.*]] = torch.constant.int 4
+  // CHECK: %[[SIZES:.*]] = torch.prim.ListConstruct %[[FOUR]], %[[LEN]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: torch.aten.full %[[SIZES]], {{.*}} -> !torch.vtensor<[4,?],f32>
+  // CHECK: ^bb0(%[[T:.*]]: !torch.int
+  // CHECK: torch.aten.select.int %arg1, %[[ONE]], %[[T]]
+  // CHECK: torch.aten.unsqueeze %{{.*}}, %[[ONE]] : !torch.vtensor<[4],f32>, !torch.int -> !torch.vtensor<[4,1],f32>
+  %0:2 = torch.operator "onnx.Scan"(%arg0, %arg1) {torch.onnx.num_scan_inputs = 1 : si64, torch.onnx.scan_input_axes = [-1 : si64], torch.onnx.scan_output_axes = [-1 : si64]} : (!torch.vtensor<[4],f32>, !torch.vtensor<[4,?],f32>) -> (!torch.vtensor<[4],f32>, !torch.vtensor<[4,?],f32>) {
+  ^bb0(%arg2: !torch.vtensor<[4],f32>, %arg3: !torch.vtensor<[4],f32>):
+    %1 = torch.operator "onnx.Add"(%arg2, %arg3) : (!torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32>
+    torch.operator_terminator %1, %1 : !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32>
+  }
+  return %0#0, %0#1 : !torch.vtensor<[4],f32>, !torch.vtensor<[4,?],f32>
 }
 
 // -----
