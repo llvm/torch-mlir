@@ -404,6 +404,7 @@ func.func @test_lppool_1d_ceil(%arg0: !torch.vtensor<[1,3,32],f32>) -> !torch.vt
   // CHECK: %[[CEIL:.*]] = torch.constant.bool false
   // CHECK: %[[CIP:.*]] = torch.constant.bool true
   // CHECK: torch.aten.avg_pool1d %{{.*}}, %{{.*}}, %{{.*}}, %[[PAD]], %[[CEIL]], %[[CIP]] : {{.*}} -> !torch.vtensor<[1,3,17],f32>
+  // CHECK-NOT: torch.aten.slice.Tensor
   %0 = torch.operator "onnx.LpPool"(%arg0) {torch.onnx.ceil_mode = 1 : si64, torch.onnx.kernel_shape = [3 : si64], torch.onnx.pads = [1 : si64, 1 : si64], torch.onnx.strides = [2 : si64]} : (!torch.vtensor<[1,3,32],f32>) -> !torch.vtensor<[1,3,17],f32>
   return %0 : !torch.vtensor<[1,3,17],f32>
 }
@@ -418,7 +419,9 @@ func.func @test_lppool_1d_ceil_overhang2(%arg0: !torch.vtensor<[1,1,8],f32>) -> 
   // CHECK-NEXT: %[[E:.*]] = torch.constant.int 2
   // CHECK-NEXT: %[[PAD:.*]] = torch.prim.ListConstruct %[[B]], %[[E]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[CEIL:.*]] = torch.constant.bool false
-  // CHECK: torch.aten.avg_pool1d %{{.*}}, %{{.*}}, %{{.*}}, %[[PAD]], %[[CEIL]], %{{.*}} : {{.*}} -> !torch.vtensor<[1,1,3],f32>
+  // CHECK: %[[CIP:.*]] = torch.constant.bool true
+  // CHECK: torch.aten.avg_pool1d %{{.*}}, %{{.*}}, %{{.*}}, %[[PAD]], %[[CEIL]], %[[CIP]] : {{.*}} -> !torch.vtensor<[1,1,3],f32>
+  // CHECK-NOT: torch.aten.slice.Tensor
   %0 = torch.operator "onnx.LpPool"(%arg0) {torch.onnx.ceil_mode = 1 : si64, torch.onnx.kernel_shape = [4 : si64], torch.onnx.p = 1 : si64, torch.onnx.strides = [3 : si64]} : (!torch.vtensor<[1,1,8],f32>) -> !torch.vtensor<[1,1,3],f32>
   return %0 : !torch.vtensor<[1,1,3],f32>
 }
