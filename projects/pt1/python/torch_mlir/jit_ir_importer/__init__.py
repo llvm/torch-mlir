@@ -17,6 +17,13 @@ from .._mlir_libs._jit_ir_importer import *
 # and other things the jit_ir_importer needs.
 from ..dialects import torch as _unused_torch_dialect
 
+# PyTorch 2.16 removed the public TorchScript entry points, but still has their
+# implementation. Restore the ones that we use to get JIT IR for the importer.
+if not hasattr(torch.jit, "script"):
+    torch.jit.script = torch.jit._script.script
+    torch.jit.trace = torch.jit._trace.trace
+    torch.jit.trace_module = torch.jit._trace.trace_module
+
 __all__ = [
     "debug_trace_to_stderr",
     "ModuleBuilder",
