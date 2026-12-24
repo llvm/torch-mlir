@@ -711,6 +711,30 @@ func.func @elementwise_minimum_ui8_si16(%arg0: !torch.vtensor<[?],ui8>, %arg1: !
 
 // -----
 
+// CHECK-LABEL:   func.func @elementwise_maximum_f32(
+// CHECK:           linalg.generic
+// CHECK:           ^bb0(%[[LHS:.*]]: f32, %[[RHS:.*]]: f32, %{{.*}}: f32):
+// CHECK-NEXT:        %[[RES:.*]] = arith.maximumf %[[LHS]], %[[RHS]] : f32
+// CHECK-NEXT:        linalg.yield %[[RES]] : f32
+func.func @elementwise_maximum_f32(%arg0: !torch.vtensor<[?],f32>, %arg1: !torch.vtensor<[?],f32>) -> !torch.vtensor<[?],f32> {
+  %0 = torch.aten.maximum %arg0, %arg1 : !torch.vtensor<[?],f32>, !torch.vtensor<[?],f32> -> !torch.vtensor<[?],f32>
+  return %0 : !torch.vtensor<[?],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @elementwise_minimum_f32(
+// CHECK:           linalg.generic
+// CHECK:           ^bb0(%[[LHS:.*]]: f32, %[[RHS:.*]]: f32, %{{.*}}: f32):
+// CHECK-NEXT:        %[[RES:.*]] = arith.minimumf %[[LHS]], %[[RHS]] : f32
+// CHECK-NEXT:        linalg.yield %[[RES]] : f32
+func.func @elementwise_minimum_f32(%arg0: !torch.vtensor<[?],f32>, %arg1: !torch.vtensor<[?],f32>) -> !torch.vtensor<[?],f32> {
+  %0 = torch.aten.minimum %arg0, %arg1 : !torch.vtensor<[?],f32>, !torch.vtensor<[?],f32> -> !torch.vtensor<[?],f32>
+  return %0 : !torch.vtensor<[?],f32>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @elementwise_clamp_tensor_ui8(
 // CHECK:           linalg.generic
 // CHECK:           ^bb0(%[[SELF:.*]]: i8, %[[MIN:.*]]: i8, %[[MAX:.*]]: i8, %{{.*}}: i8):

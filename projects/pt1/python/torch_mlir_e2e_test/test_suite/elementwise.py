@@ -1690,6 +1690,33 @@ def ElementwiseMinimumModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class ElementwiseMinimumNanModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.float32, True),
+            ([-1], torch.float32, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ops.aten.minimum(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseMinimumNanModule())
+def ElementwiseMinimumNanModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([torch.nan, 1.0, torch.nan, 1.0, 2.0]),
+        torch.tensor([1.0, torch.nan, torch.nan, 2.0, 1.0]),
+    )
+
+
+# ==============================================================================
+
+
 class ElementwiseMinimumIntModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -1781,6 +1808,33 @@ class ElementwiseMaximumModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: ElementwiseMaximumModule())
 def ElementwiseMaximumModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(3, 5), tu.rand(3, 5))
+
+
+# ==============================================================================
+
+
+class ElementwiseMaximumNanModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.float32, True),
+            ([-1], torch.float32, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ops.aten.maximum(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseMaximumNanModule())
+def ElementwiseMaximumNanModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([torch.nan, 1.0, torch.nan, 1.0, 2.0]),
+        torch.tensor([1.0, torch.nan, torch.nan, 2.0, 1.0]),
+    )
 
 
 # ==============================================================================

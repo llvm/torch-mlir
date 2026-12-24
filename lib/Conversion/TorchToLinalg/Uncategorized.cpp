@@ -1510,6 +1510,9 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
         /*srcOriginalDtype=*/
         cast<BaseTensorType>(minimum.getOther().getType()).getDtype(),
         /*dstOriginalDtype=*/dtype);
+    // A compare and select returns rhs when lhs is NaN.
+    if (isa<mlir::FloatType>(dtype))
+      return arith::MinimumFOp::create(b, loc, lhs, rhs);
     Value pred = createLessThan(b, loc, dtype, lhs, rhs);
     return arith::SelectOp::create(b, loc, pred, lhs, rhs);
   }
@@ -1528,6 +1531,9 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
         /*srcOriginalDtype=*/
         cast<BaseTensorType>(maximum.getOther().getType()).getDtype(),
         /*dstOriginalDtype=*/dtype);
+    // A compare and select returns rhs when lhs is NaN.
+    if (isa<mlir::FloatType>(dtype))
+      return arith::MaximumFOp::create(b, loc, lhs, rhs);
     Value pred = createGreaterThan(b, loc, dtype, lhs, rhs);
     return arith::SelectOp::create(b, loc, pred, lhs, rhs);
   }
