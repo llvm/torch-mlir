@@ -69,6 +69,15 @@ static Value getZeroPoint(Value value) {
   return nullptr;
 }
 
+static Value createClampFloatPredicate(OpBuilder &b, Location loc, Value input,
+                                       Value bound, bool getMax) {
+  auto cmp = getMax ? arith::CmpFPredicate::OGT : arith::CmpFPredicate::OLT;
+  Value outsideBound = arith::CmpFOp::create(b, loc, cmp, input, bound);
+  Value boundIsNaN =
+      arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UNO, bound, bound);
+  return arith::OrIOp::create(b, loc, outsideBound, boundIsNaN);
+}
+
 static Value createGreaterThan(OpBuilder &b, Location loc, Type elementalType,
                                Value lhs, Value rhs) {
   return createComparisonTemplate<arith::CmpFPredicate::OGT,
@@ -1560,9 +1569,7 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
 
       Value pred;
       if (isa<mlir::FloatType>(dtype)) {
-        auto cmp =
-            getMax ? arith::CmpFPredicate::UGT : arith::CmpFPredicate::ULT;
-        pred = arith::CmpFOp::create(b, loc, cmp, input, clamp);
+        pred = createClampFloatPredicate(b, loc, input, clamp, getMax);
       } else if (isa<mlir::IntegerType>(dtype)) {
         auto cmp =
             isUnsigned ? arith::CmpIPredicate::ult : arith::CmpIPredicate::slt;
@@ -1612,8 +1619,8 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
           /*dstOriginalDtype=*/resultDtype);
       Value pred;
       if (isa<mlir::FloatType>(dtype)) {
-        pred = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::ULT, result,
-                                     minPromoted);
+        pred = createClampFloatPredicate(b, loc, result, minPromoted,
+                                         /*getMax=*/false);
       } else if (isa<mlir::IntegerType>(dtype)) {
         pred = arith::CmpIOp::create(b, loc,
                                      isUnsigned ? arith::CmpIPredicate::ult
@@ -1635,8 +1642,8 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
           /*dstOriginalDtype=*/resultDtype);
       Value pred;
       if (isa<mlir::FloatType>(dtype)) {
-        pred = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UGT, result,
-                                     maxPromoted);
+        pred = createClampFloatPredicate(b, loc, result, maxPromoted,
+                                         /*getMax=*/true);
       } else if (isa<mlir::IntegerType>(dtype)) {
         pred = arith::CmpIOp::create(b, loc,
                                      isUnsigned ? arith::CmpIPredicate::ugt
