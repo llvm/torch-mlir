@@ -458,7 +458,7 @@ std::optional<Value> convertGatherNdOp(PatternRewriter &rewriter, Operation *op,
 std::optional<Value> convertScatterNdOp(PatternRewriter &rewriter,
                                         Operation *op, Type outType,
                                         Value paramsValue, Value indicesValue,
-                                        Value fillValues) {
+                                        Value fillValues, bool accumulate) {
   auto resultType = dyn_cast<ShapedType>(outType);
   auto paramsType = dyn_cast<RankedTensorType>(paramsValue.getType());
   auto indicesType = dyn_cast<RankedTensorType>(indicesValue.getType());
@@ -739,11 +739,41 @@ std::optional<Value> convertScatterNdOp(PatternRewriter &rewriter,
   // tensor<1x3x1xi64>) -> tensor<1x4x1xi64> input = [[[1], [2], [3], [4]]],
   // indices = [[1,2,3]], fillValues= [[[0], [0], [0]]] result = [[[1], [0],
   // [0], [0]]]
-  auto tosaScatterOp = tosa::CreateOpAndInfer<tosa::ScatterOp>(
-      rewriter, op->getLoc(),
-      GetTypeFromTensorShape(tosaInputValuesShape, resultType.getElementType()),
-      tosaValuesReshapeOp.getResult(), tosaIndicesReshapeOp.getResult(),
-      tosaFillValuesReshapeOp.getResult());
+  Value scattered;
+  if (accumulate) {
+    // TOSA scatter requires unique indices within an update. Carry the state
+    // through singleton updates so repeated indices include every contribution,
+    // rounding after each addition in the original value dtype.
+    auto loc = op->getLoc();
+    auto indexType =
+        RankedTensorType::get({1, 1}, indicesType.getElementType());
+    auto updateType =
+        RankedTensorType::get({1, 1, C}, resultType.getElementType());
+    auto indexSize = getTosaConstShape(rewriter, loc, {1, 1});
+    auto updateSize = getTosaConstShape(rewriter, loc, {1, 1, C});
+    scattered = tosaValuesReshapeOp.getResult();
+    for (int64_t i = 0; i < W; ++i) {
+      Value index = tosa::SliceOp::create(
+          rewriter, loc, indexType, tosaIndicesReshapeOp,
+          getTosaConstShape(rewriter, loc, {0, i}), indexSize);
+      Value update = tosa::SliceOp::create(
+          rewriter, loc, updateType, tosaFillValuesReshapeOp,
+          getTosaConstShape(rewriter, loc, {0, i, 0}), updateSize);
+      Value current =
+          tosa::GatherOp::create(rewriter, loc, updateType, scattered, index);
+      Value sum =
+          tosa::AddOp::create(rewriter, loc, updateType, current, update);
+      scattered = tosa::ScatterOp::create(rewriter, loc, scattered.getType(),
+                                          scattered, index, sum);
+    }
+  } else {
+    scattered = tosa::CreateOpAndInfer<tosa::ScatterOp>(
+        rewriter, op->getLoc(),
+        GetTypeFromTensorShape(tosaInputValuesShape,
+                               resultType.getElementType()),
+        tosaValuesReshapeOp.getResult(), tosaIndicesReshapeOp.getResult(),
+        tosaFillValuesReshapeOp.getResult());
+  }
 
   // Finally, reshape back to the original output shape of [Indices,
   // ParamChannels].
@@ -751,7 +781,7 @@ std::optional<Value> convertScatterNdOp(PatternRewriter &rewriter,
   // %17 = "tosa.reshape"(%16) {new_shape = array<i64: 1, 4>} :
   // (tensor<1x4x1xi64>) -> tensor<1x4xi64>
   return tosa::CreateOpAndInfer<tosa::ReshapeOp>(
-             rewriter, op->getLoc(), resultType, tosaScatterOp.getResult(),
+             rewriter, op->getLoc(), resultType, scattered,
              tosa::getTosaConstShape(rewriter, op->getLoc(),
                                      resultType.getShape()))
       .getResult();
