@@ -49,31 +49,93 @@ func.func @forward_max_pool2d(%arg0: !torch.vtensor<[?,?,?,?],f32>) -> !torch.vt
 
 // -----
 
-// CHECK: #map = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2 floordiv 2, d3 floordiv 2)>
-// CHECK: #map1 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+// CHECK: #map = affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d5)>
+// CHECK: #map1 = affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2, d3)>
 // CHECK-LABEL: func @forward_max_unpool2d
 func.func @forward_max_unpool2d(%arg0: !torch.vtensor<[2,2,2,4],f32>, %arg1: !torch.vtensor<[2,2,2,4],si64>) -> !torch.vtensor<[2,2,4,8],f32> {
   %int8 = torch.constant.int 8
   %int4 = torch.constant.int 4
   %0 = torch.prim.ListConstruct %int4, %int8 : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
+  // CHECK: %[[EMPTY:.*]] = tensor.empty() : tensor<2x2x4x8xf32>
+  // CHECK: %[[FILL:.*]] = linalg.fill ins(%[[ZERO]] : f32) outs(%[[EMPTY]] : tensor<2x2x4x8xf32>) -> tensor<2x2x4x8xf32>
   // CHECK: = linalg.generic
   // CHECK-SAME: indexing_maps = [#map, #map, #map1]
-  // CHECK-SAME: iterator_types = ["parallel", "parallel", "parallel", "parallel"]
+  // CHECK-SAME: iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction"]
   // CHECK: ins(
-  // CHECK: outs(
-  // CHECK: ^bb0(
-  // CHECK:   %[[CST:.*]] = arith.constant 0.000000e+00 : f32
-  // CHECK:   %[[CAST:.*]] = arith.index_cast %{{.*}} : i64 to index
+  // CHECK: outs(%[[FILL]] : tensor<2x2x4x8xf32>)
+  // CHECK: ^bb0(%[[IN:.*]]: f32, %[[IDX:.*]]: i64, %[[OUT:.*]]: f32):
+  // CHECK:   %[[CAST:.*]] = arith.index_cast %[[IDX]] : i64 to index
   // CHECK:   %[[IDX2:.*]] = linalg.index 2 : index
   // CHECK:   %[[IDX3:.*]] = linalg.index 3 : index
   // CHECK:   %[[C8_2:.*]] = arith.constant 8 : index
   // CHECK:   %[[MUL:.*]] = arith.muli %[[IDX2]], %[[C8_2]] : index
   // CHECK:   %[[ADD:.*]] = arith.addi %[[MUL]], %[[IDX3]] : index
   // CHECK:   %[[CMP:.*]] = arith.cmpi eq, %[[CAST]], %[[ADD]] : index
-  // CHECK:   %[[SEL:.*]] = arith.select %[[CMP]], %{{.*}}, %[[CST]] : f32
+  // CHECK:   %[[SEL:.*]] = arith.select %[[CMP]], %[[IN]], %[[OUT]] : f32
   // CHECK:   linalg.yield %[[SEL]] : f32
   %1 = torch.aten.max_unpool2d %arg0, %arg1, %0 : !torch.vtensor<[2,2,2,4],f32>, !torch.vtensor<[2,2,2,4],si64>, !torch.list<int> -> !torch.vtensor<[2,2,4,8],f32>
   return %1 : !torch.vtensor<[2,2,4,8],f32>
+}
+
+// -----
+
+// CHECK: #map = affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d5)>
+// CHECK: #map1 = affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2, d3)>
+// CHECK-LABEL: func @forward_max_unpool2d_overlap_dynamic_nc
+func.func @forward_max_unpool2d_overlap_dynamic_nc(%arg0: !torch.vtensor<[?,?,2,6],f32>, %arg1: !torch.vtensor<[?,?,2,6],si64>) -> !torch.vtensor<[?,?,3,7],f32> {
+  %int3 = torch.constant.int 3
+  %int7 = torch.constant.int 7
+  %0 = torch.prim.ListConstruct %int3, %int7 : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[DIM0:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?x?x2x6xf32>
+  // CHECK: %[[DIM1:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?x?x2x6xf32>
+  // CHECK: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
+  // CHECK: %[[EMPTY:.*]] = tensor.empty(%[[DIM0]], %[[DIM1]]) : tensor<?x?x3x7xf32>
+  // CHECK: %[[FILL:.*]] = linalg.fill ins(%[[ZERO]] : f32) outs(%[[EMPTY]] : tensor<?x?x3x7xf32>) -> tensor<?x?x3x7xf32>
+  // CHECK: = linalg.generic
+  // CHECK-SAME: indexing_maps = [#map, #map, #map1]
+  // CHECK-SAME: iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction"]
+  // CHECK: ins(
+  // CHECK: outs(%[[FILL]] : tensor<?x?x3x7xf32>)
+  // CHECK: ^bb0(%[[IN:.*]]: f32, %[[IDX:.*]]: i64, %[[OUT:.*]]: f32):
+  // CHECK:   %[[CAST:.*]] = arith.index_cast %[[IDX]] : i64 to index
+  // CHECK:   %[[IDX2:.*]] = linalg.index 2 : index
+  // CHECK:   %[[IDX3:.*]] = linalg.index 3 : index
+  // CHECK:   %[[C7:.*]] = arith.constant 7 : index
+  // CHECK:   %[[MUL:.*]] = arith.muli %[[IDX2]], %[[C7]] : index
+  // CHECK:   %[[ADD:.*]] = arith.addi %[[MUL]], %[[IDX3]] : index
+  // CHECK:   %[[CMP:.*]] = arith.cmpi eq, %[[CAST]], %[[ADD]] : index
+  // CHECK:   %[[SEL:.*]] = arith.select %[[CMP]], %[[IN]], %[[OUT]] : f32
+  // CHECK:   linalg.yield %[[SEL]] : f32
+  %1 = torch.aten.max_unpool2d %arg0, %arg1, %0 : !torch.vtensor<[?,?,2,6],f32>, !torch.vtensor<[?,?,2,6],si64>, !torch.list<int> -> !torch.vtensor<[?,?,3,7],f32>
+  return %1 : !torch.vtensor<[?,?,3,7],f32>
+}
+
+// -----
+
+// CHECK: #map = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7) -> (d0, d1, d5, d6, d7)>
+// CHECK: #map1 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7) -> (d0, d1, d2, d3, d4)>
+// CHECK-LABEL: func @forward_max_unpool3d_overlap
+func.func @forward_max_unpool3d_overlap(%arg0: !torch.vtensor<[?,?,2,2,4],f32>, %arg1: !torch.vtensor<[?,?,2,2,4],si64>) -> !torch.vtensor<[?,?,3,4,5],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %int4 = torch.constant.int 4
+  %int5 = torch.constant.int 5
+  %output_size = torch.prim.ListConstruct %int3, %int4, %int5 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int1, %int2, %int1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0, %int0, %int0 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
+  // CHECK: %[[EMPTY:.*]] = tensor.empty(%{{.*}}, %{{.*}}) : tensor<?x?x3x4x5xf32>
+  // CHECK: %[[FILL:.*]] = linalg.fill ins(%[[ZERO]] : f32) outs(%[[EMPTY]] : tensor<?x?x3x4x5xf32>) -> tensor<?x?x3x4x5xf32>
+  // CHECK: = linalg.generic
+  // CHECK-SAME: indexing_maps = [#map, #map, #map1]
+  // CHECK-SAME: iterator_types = ["parallel", "parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]
+  // CHECK: ins(
+  // CHECK: outs(%[[FILL]] : tensor<?x?x3x4x5xf32>)
+  %1 = torch.aten.max_unpool3d %arg0, %arg1, %output_size, %stride, %padding : !torch.vtensor<[?,?,2,2,4],f32>, !torch.vtensor<[?,?,2,2,4],si64>, !torch.list<int>, !torch.list<int>, !torch.list<int> -> !torch.vtensor<[?,?,3,4,5],f32>
+  return %1 : !torch.vtensor<[?,?,3,4,5],f32>
 }
 
 // -----
