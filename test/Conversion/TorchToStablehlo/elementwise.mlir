@@ -643,6 +643,26 @@ func.func @torch.aten.abs(%arg0: !torch.vtensor<[15,15],si64>) -> !torch.vtensor
 
 // -----
 
+// CHECK-LABEL: func.func @torch.aten.abs$complex64(
+// CHECK: %[[X:.*]] = torch_c.to_builtin_tensor
+// CHECK: stablehlo.abs %[[X]] : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
+func.func @torch.aten.abs$complex64(%arg0: !torch.vtensor<[2],complex<f32>>) -> !torch.vtensor<[2],f32> {
+  %0 = torch.aten.abs %arg0 : !torch.vtensor<[2],complex<f32>> -> !torch.vtensor<[2],f32>
+  return %0 : !torch.vtensor<[2],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.abs$complex128(
+// CHECK: %[[X:.*]] = torch_c.to_builtin_tensor
+// CHECK: stablehlo.abs %[[X]] : (tensor<?xcomplex<f64>>) -> tensor<?xf64>
+func.func @torch.aten.abs$complex128(%arg0: !torch.vtensor<[?],complex<f64>>) -> !torch.vtensor<[?],f64> {
+  %0 = torch.aten.abs %arg0 : !torch.vtensor<[?],complex<f64>> -> !torch.vtensor<[?],f64>
+  return %0 : !torch.vtensor<[?],f64>
+}
+
+// -----
+
 // CHECK-LABEL:  func.func @torch.aten.polar$f32(
 // CHECK-SAME:         %[[ARG0:.*]]: !torch.vtensor<[3,4],f32>,
 // CHECK-SAME:         %[[ARG1:.*]]: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[3,4],complex<f32>> {
