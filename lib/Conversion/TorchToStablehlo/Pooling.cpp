@@ -901,7 +901,6 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
   input =
       hlo::promoteType(rewriter, op.getLoc(), input, outTy.getElementType());
   inputTy = cast<RankedTensorType>(input.getType());
-  Type inputElemTy = inputTy.getElementType();
   int64_t inputRank = inputTy.getRank();
   ArrayRef<int64_t> inputShape = inputTy.getShape();
 
@@ -935,7 +934,20 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
     return success();
   }
 
-  Value initVal = createInitialValueForAtenPoolingOp(op, inputElemTy, rewriter,
+  // higher-precision accumulation for floating-point types to match
+  Type outElemTy = outTy.getElementType();
+  Type accElemTy = outElemTy;
+
+  if (outElemTy.isF16() || outElemTy.isBF16()) {
+    accElemTy = rewriter.getF32Type();
+  } else if (outElemTy.isF32()) {
+    accElemTy = rewriter.getF64Type();
+  }
+
+  input = hlo::promoteType(rewriter, op.getLoc(), input, accElemTy);
+  RankedTensorType accTy = RankedTensorType::get(outTy.getShape(), accElemTy);
+
+  Value initVal = createInitialValueForAtenPoolingOp(op, accElemTy, rewriter,
                                                      options.allowNonFinites);
   if (!initVal)
     return rewriter.notifyMatchFailure(op, "unsupported element type");
@@ -960,12 +972,12 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
       stablehloPadding);
 
   auto reduceWindowProd = stablehlo::ReduceWindowOp::create(
-      rewriter, op->getLoc(), outTy, input, initVal, windowDimensions,
+      rewriter, op->getLoc(), accTy, input, initVal, windowDimensions,
       windowStrides, baseDilations, windowDilations, pad);
 
   // define scalar reduction body
   Block &prodBlock = reduceWindowProd.getBody().emplaceBlock();
-  RankedTensorType blockArgumentType = RankedTensorType::get({}, inputElemTy);
+  RankedTensorType blockArgumentType = RankedTensorType::get({}, accElemTy);
   prodBlock.addArgument(blockArgumentType, op->getLoc());
   prodBlock.addArgument(blockArgumentType, op->getLoc());
   BlockArgument *firstArg = prodBlock.args_begin();
@@ -976,7 +988,7 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
     rewriter.setInsertionPointToStart(&prodBlock);
 
     // logical AND for bool input else multiplied
-    Value prodResult = inputElemTy.isInteger(1)
+    Value prodResult = accElemTy.isInteger(1)
                            ? stablehlo::AndOp::create(rewriter, op->getLoc(),
                                                       *firstArg, *secondArg)
                                  ->getResult(0)
@@ -986,7 +998,9 @@ LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewrite(
     stablehlo::ReturnOp::create(rewriter, op->getLoc(), prodResult);
   }
 
-  rewriter.replaceOp(op, reduceWindowProd.getResults());
+  Value result = hlo::promoteType(rewriter, op.getLoc(),
+                                  reduceWindowProd.getResult(0), outElemTy);
+  rewriter.replaceOp(op, result);
   return success();
 }
 

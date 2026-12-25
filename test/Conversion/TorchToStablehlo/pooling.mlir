@@ -365,23 +365,52 @@ func.func @torch.aten.avg_pool1d$asymmetric_padding(%arg0: !torch.vtensor<[1,3,3
   %2 = torch.prim.ListConstruct %int1, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
   %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %false, %true : !torch.vtensor<[1,3,32],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,3,17],f32>
   return %3 : !torch.vtensor<[1,3,17],f32>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @torch.aten.cumprod(
 // CHECK-SAME:                                  %[[ARG0:.*]]: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
 // CHECK:           %[[T0:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[2,3],f32> -> tensor<2x3xf32>
-// CHECK:           %[[INIT:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<f32>
-// CHECK:           %[[RES:.*]] = "stablehlo.reduce_window"(%[[T0]], %[[INIT]])
+// CHECK:           %[[CONV_IN:.*]] = stablehlo.convert %[[T0]] : (tensor<2x3xf32>) -> tensor<2x3xf64>
+// CHECK:           %[[INIT:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+// CHECK:           %[[RES:.*]] = "stablehlo.reduce_window"(%[[CONV_IN]], %[[INIT]])
 // CHECK{LITERAL}:    <{padding = dense<[[0, 0], [2, 0]]> : tensor<2x2xi64>, window_dilations = array<i64: 1, 1>, window_dimensions = array<i64: 1, 3>, window_strides = array<i64: 1, 1>}> ({
-// CHECK:           ^bb0(%[[A0:.*]]: tensor<f32>, %[[A1:.*]]: tensor<f32>):
-// CHECK:             %[[MUL:.*]] = stablehlo.multiply %[[A0]], %[[A1]] : tensor<f32>
-// CHECK:             stablehlo.return %[[MUL]] : tensor<f32>
-// CHECK:           }) : (tensor<2x3xf32>, tensor<f32>) -> tensor<2x3xf32>
-// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[RES]] : tensor<2x3xf32> -> !torch.vtensor<[2,3],f32>
+// CHECK:           ^bb0(%[[A0:.*]]: tensor<f64>, %[[A1:.*]]: tensor<f64>):
+// CHECK:             %[[MUL:.*]] = stablehlo.multiply %[[A0]], %[[A1]] : tensor<f64>
+// CHECK:             stablehlo.return %[[MUL]] : tensor<f64>
+// CHECK:           }) : (tensor<2x3xf64>, tensor<f64>) -> tensor<2x3xf64>
+// CHECK:           %[[CONV_OUT:.*]] = stablehlo.convert %[[RES]] : (tensor<2x3xf64>) -> tensor<2x3xf32>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[CONV_OUT]] : tensor<2x3xf32> -> !torch.vtensor<[2,3],f32>
 // CHECK:           return %[[OUT]] : !torch.vtensor<[2,3],f32>
 func.func @torch.aten.cumprod(%arg0: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
   %int1 = torch.constant.int 1
   %none = torch.constant.none
   %0 = torch.aten.cumprod %arg0, %int1, %none : !torch.vtensor<[2,3],f32>, !torch.int, !torch.none -> !torch.vtensor<[2,3],f32>
   return %0 : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.cumprod$bf16(
+// CHECK-SAME:                                       %[[ARG0:.*]]: !torch.vtensor<[2,3],bf16>) -> !torch.vtensor<[2,3],bf16> {
+// CHECK:           %[[T0:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[2,3],bf16> -> tensor<2x3xbf16>
+// CHECK:           %[[CONV_IN:.*]] = stablehlo.convert %[[T0]] : (tensor<2x3xbf16>) -> tensor<2x3xf32>
+// CHECK:           %[[INIT:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+// CHECK:           %[[RES:.*]] = "stablehlo.reduce_window"(%[[CONV_IN]], %[[INIT]])
+// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [2, 0]]> : tensor<2x2xi64>, window_dilations = array<i64: 1, 1>, window_dimensions = array<i64: 1, 3>, window_strides = array<i64: 1, 1>}> ({
+// CHECK:           ^bb0(%[[A0:.*]]: tensor<f32>, %[[A1:.*]]: tensor<f32>):
+// CHECK:             %[[MUL:.*]] = stablehlo.multiply %[[A0]], %[[A1]] : tensor<f32>
+// CHECK:             stablehlo.return %[[MUL]] : tensor<f32>
+// CHECK:           }) : (tensor<2x3xf32>, tensor<f32>) -> tensor<2x3xf32>
+// CHECK:           %[[CONV_OUT:.*]] = stablehlo.convert %[[RES]] : (tensor<2x3xf32>) -> tensor<2x3xbf16>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[CONV_OUT]] : tensor<2x3xbf16> -> !torch.vtensor<[2,3],bf16>
+// CHECK:           return %[[OUT]] : !torch.vtensor<[2,3],bf16>
+func.func @torch.aten.cumprod$bf16(%arg0: !torch.vtensor<[2,3],bf16>) -> !torch.vtensor<[2,3],bf16> {
+  %int1 = torch.constant.int 1
+  %none = torch.constant.none
+  %0 = torch.aten.cumprod %arg0, %int1, %none : !torch.vtensor<[2,3],bf16>, !torch.int, !torch.none -> !torch.vtensor<[2,3],bf16>
+  return %0 : !torch.vtensor<[2,3],bf16>
 }
 
 // -----
