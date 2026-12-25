@@ -356,6 +356,11 @@ static LogicalResult bindLayout(OpBinder binder,
 //
 // Dim 1 of W and R must be numGates * hiddenSize. Dim 1 of B must be
 // 2 * numGates * hiddenSize, since B holds the Wb and Rb biases of every gate.
+// Dim 2 of R must be hiddenSize.
+//
+// For initial_h and initial_c, a static batch dim must match a static X batch
+// dim (a static initial state with a dynamic X batch is allowed), and a static
+// dim 2 must equal hiddenSize.
 static LogicalResult
 checkPerDirectionShapes(OpBinder binder, ConversionPatternRewriter &rewriter,
                         int64_t numDirections, int64_t layout, int64_t numGates,
@@ -398,6 +403,53 @@ checkPerDirectionShapes(OpBinder binder, ConversionPatternRewriter &rewriter,
                        std::to_string(ty.getSizes()[1]) + ") does not match " +
                        std::to_string(expected) + " (" + factorText +
                        std::to_string(numGates) + " gates * hidden_size)");
+  }
+  Value R;
+  if (!binder.tensorOperandAtIndex(R, 2)) {
+    auto rTy = cast<ValueTensorType>(R.getType());
+    if (rTy.hasSizes() && rTy.getSizes().size() == 3 &&
+        rTy.getSizes()[2] != Torch::kUnknownSize &&
+        rTy.getSizes()[2] != hiddenSize)
+      return rewriter.notifyMatchFailure(
+          binder.op, "dim 2 of R (" + std::to_string(rTy.getSizes()[2]) +
+                         ") does not match hidden_size (" +
+                         std::to_string(hiddenSize) + ")");
+  }
+  // X ([seq, batch, input] / [batch, seq, input]) and the initial states
+  // ([dirs, batch, hidden] / [batch, dirs, hidden]) keep batch at the same dim
+  // in both layouts.
+  int64_t batchDim = layout == 1 ? 0 : 1;
+  int64_t xBatch = Torch::kUnknownSize;
+  Value X;
+  if (!binder.tensorOperandAtIndex(X, 0)) {
+    auto xTy = cast<ValueTensorType>(X.getType());
+    if (xTy.hasSizes() &&
+        static_cast<int64_t>(xTy.getSizes().size()) > batchDim)
+      xBatch = xTy.getSizes()[batchDim];
+  }
+  for (auto [idx, name] :
+       {std::pair<int64_t, StringRef>{5, "initial_h"}, {6, "initial_c"}}) {
+    Value state;
+    if (binder.tensorOperandAtIndex(state, idx))
+      continue;
+    auto ty = cast<ValueTensorType>(state.getType());
+    if (!ty.hasSizes() || ty.getSizes().size() != 3)
+      continue;
+    int64_t stateBatch = ty.getSizes()[batchDim];
+    if (xBatch != Torch::kUnknownSize && stateBatch != Torch::kUnknownSize &&
+        stateBatch != xBatch)
+      return rewriter.notifyMatchFailure(
+          binder.op, "batch_size of " + name + " (" +
+                         std::to_string(stateBatch) +
+                         ") does not match batch_size of X (" +
+                         std::to_string(xBatch) + ")");
+    int64_t stateHidden = ty.getSizes()[2];
+    if (stateHidden != Torch::kUnknownSize && stateHidden != hiddenSize)
+      return rewriter.notifyMatchFailure(binder.op,
+                                         "hidden_size of " + name + " (" +
+                                             std::to_string(stateHidden) +
+                                             ") does not match hidden_size (" +
+                                             std::to_string(hiddenSize) + ")");
   }
   return success();
 }
