@@ -1937,6 +1937,126 @@ def NewEmptyStridedModuleDefaultDtype_basic(module, tu: TestUtils):
     module.forward(tu.rand(2, 3, 4))
 
 
+# Copy into each allocation before reading it so the tests compare initialized
+# logical element values independently of the requested physical storage order.
+class NewEmptyStridedModuleChannelsLast(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3, 4, 5], torch.float32, True),
+        ]
+    )
+    def forward(self, a):
+        x = torch.ops.aten.new_empty_strided(
+            a, size=[2, 3, 4, 5], stride=[60, 1, 15, 3]
+        )
+        y = x.copy_(a)
+        return x + y
+
+
+@register_test_case(module_factory=lambda: NewEmptyStridedModuleChannelsLast())
+def NewEmptyStridedModuleChannelsLast_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3, 4, 5))
+
+
+class NewEmptyStridedModuleChannelsLastBatchOne(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 3, 4, 5], torch.float32, True),
+        ]
+    )
+    def forward(self, a):
+        x = torch.ops.aten.new_empty_strided(
+            a, size=[1, 3, 4, 5], stride=[60, 1, 15, 3]
+        )
+        y = x.copy_(a)
+        return x + y
+
+
+@register_test_case(module_factory=lambda: NewEmptyStridedModuleChannelsLastBatchOne())
+def NewEmptyStridedModuleChannelsLastBatchOne_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 3, 4, 5))
+
+
+class NewEmptyStridedModuleChannelsLast3d(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3, 4, 5, 6], torch.float32, True),
+        ]
+    )
+    def forward(self, a):
+        x = torch.ops.aten.new_empty_strided(
+            a, size=[2, 3, 4, 5, 6], stride=[360, 1, 90, 18, 3]
+        )
+        y = x.copy_(a)
+        return x + y
+
+
+@register_test_case(module_factory=lambda: NewEmptyStridedModuleChannelsLast3d())
+def NewEmptyStridedModuleChannelsLast3d_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3, 4, 5, 6))
+
+
+class NewEmptyStridedModuleTransposed(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3], torch.float32, True),
+        ]
+    )
+    def forward(self, a):
+        x = torch.ops.aten.new_empty_strided(a, size=[2, 3], stride=[1, 2])
+        y = x.copy_(a)
+        return x + y
+
+
+@register_test_case(module_factory=lambda: NewEmptyStridedModuleTransposed())
+def NewEmptyStridedModuleTransposed_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3))
+
+
+class NewEmptyStridedModuleSingletonStrides(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 3, 1, 5], torch.float32, True),
+        ]
+    )
+    def forward(self, a):
+        x = torch.ops.aten.new_empty_strided(
+            a, size=[1, 3, 1, 5], stride=[999, 1, 111, 3]
+        )
+        y = x.copy_(a)
+        return x + y
+
+
+@register_test_case(module_factory=lambda: NewEmptyStridedModuleSingletonStrides())
+def NewEmptyStridedModuleSingletonStrides_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 3, 1, 5))
+
+
 # ==============================================================================
 
 
