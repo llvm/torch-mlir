@@ -463,12 +463,11 @@ Value legalizeArgMaxInputType(PatternRewriter &rewriter, Operation *op,
                               Value input) {
   auto inputTy = cast<RankedTensorType>(input.getType());
   auto elemTy = inputTy.getElementType();
-  // Keep i8 as-is (supported by TOSA pro_int argmax). Cast other integer
-  // types to f32, including i1 (handled via i1->i8->f32).
-  if (!elemTy.isInteger() || elemTy.isInteger(8))
+  // TOSA argmax has no i1 variant, so widen i1 to i8. Other integer types are
+  // passed through, so argmax compares them exactly.
+  if (!elemTy.isInteger(1))
     return input;
-  auto castTy =
-      RankedTensorType::get(inputTy.getShape(), rewriter.getF32Type());
+  auto castTy = inputTy.clone(rewriter.getIntegerType(8));
   auto casted = tosa::tosaCastTensorToType(rewriter, input, castTy);
   return casted ? *casted : input;
 }
