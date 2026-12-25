@@ -1426,8 +1426,12 @@ public:
       size = convert;
     }
 
+    Value isKnownSizeNonZero =
+        arith::CmpIOp::create(b, arith::CmpIPredicate::ne, knownSize, zero);
+
     // Check we are only inferring one dimension if not in strict mode. In
-    // strict mode, there will only ever statically be one inferred dim.
+    // strict mode, there will only ever statically be one inferred dim, and no
+    // dynamic size is 0.
     if (!isAssumingStrictSymbolicShapes(rewriter)) {
       Value countPred =
           arith::CmpIOp::create(b, arith::CmpIPredicate::sle, count, one);
@@ -1435,6 +1439,14 @@ public:
           b, loc, countPred,
           b.getStringAttr(
               "must have at most one inferred (negative) dimension"));
+      // As in eager, an inferred dimension next to a size 0 is an error, as no
+      // unique size fits.
+      Value hasNoInferredDim =
+          arith::CmpIOp::create(b, arith::CmpIPredicate::eq, count, zero);
+      cf::AssertOp::create(
+          b, loc, arith::OrIOp::create(b, hasNoInferredDim, isKnownSizeNonZero),
+          b.getStringAttr(
+              "cannot infer a dimension when another dimension has size 0"));
     }
 
     // Determine the total size of the inferred dimension and update the
@@ -1448,7 +1460,11 @@ public:
       totalSize = arith::MulIOp::create(b, totalSize, dim);
     }
 
-    Value inferredSize = arith::DivSIOp::create(b, totalSize, knownSize);
+    // Only an inferred dimension uses the quotient. Dividing by 1 when a known
+    // size is 0 keeps a view without -1 from dividing by zero.
+    Value divisor =
+        arith::SelectOp::create(b, isKnownSizeNonZero, knownSize, one);
+    Value inferredSize = arith::DivSIOp::create(b, totalSize, divisor);
     for (auto &size : sizes) {
       Value isNeg =
           arith::CmpIOp::create(b, arith::CmpIPredicate::slt, size, zero);

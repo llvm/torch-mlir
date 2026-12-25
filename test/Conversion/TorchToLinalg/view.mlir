@@ -308,3 +308,29 @@ func.func @gather_graph(%arg0: !torch.vtensor<[5,3],f32>, %arg1: !torch.vtensor<
   %9 = torch.aten.unflatten.int %8, %int0, %5 : !torch.vtensor<[?,3],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[?,?,3],f32>
   return %9 : !torch.vtensor<[?,?,3],f32>
 }
+
+// -----
+
+// Without -1, a size 0 must not make the inferred size divide by zero. A -1
+// when another size is 0 asserts.
+// CHECK-LABEL: func.func @torch.aten.view$reshapeZeroSize(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,?],f32>, %{{.*}}: !torch.int) -> !torch.vtensor<[?,?],f32>
+// CHECK:     %[[SELF:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,?],f32> -> tensor<?x?xf32>
+// CHECK:     %[[ONE:.*]] = arith.constant 1 : i64
+// CHECK:     %[[NON_ZERO:.*]] = arith.cmpi ne, %[[KNOWN:[0-9a-z_]+]], %[[ZERO:[0-9a-z_]+]] : i64
+// CHECK:     %[[AT_MOST_ONE:.*]] = arith.cmpi sle, %[[COUNT:[0-9a-z_]+]], %[[ONE]] : i64
+// CHECK:     cf.assert %[[AT_MOST_ONE]], "must have at most one inferred (negative) dimension"
+// CHECK:     %[[NOT_INFERRED:.*]] = arith.cmpi eq, %[[COUNT]], %[[ZERO]] : i64
+// CHECK:     %[[VALID:.*]] = arith.ori %[[NOT_INFERRED]], %[[NON_ZERO]] : i1
+// CHECK:     cf.assert %[[VALID]], "cannot infer a dimension when another dimension has size 0"
+// CHECK:     %[[DIVISOR:.*]] = arith.select %[[NON_ZERO]], %[[KNOWN]], %[[ONE]] : i64
+// CHECK:     arith.divsi %{{.*}}, %[[DIVISOR]] : i64
+// CHECK:     tensor.reshape %[[SELF]]
+
+func.func @torch.aten.view$reshapeZeroSize(%arg0: !torch.vtensor<[?,?],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,?],f32> {
+  %int0 = torch.constant.int 0
+  %0 = torch.aten.size.int %arg0, %int0 : !torch.vtensor<[?,?],f32>, !torch.int -> !torch.int
+  %1 = torch.prim.ListConstruct %0, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.view %arg0, %1 : !torch.vtensor<[?,?],f32>, !torch.list<int> -> !torch.vtensor<[?,?],f32>
+  return %2 : !torch.vtensor<[?,?],f32>
+}
