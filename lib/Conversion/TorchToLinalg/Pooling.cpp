@@ -413,6 +413,112 @@ static Value createMaxUnpoolOp(Operation *op, int64_t poolingDimensionality,
   return result;
 }
 
+// General max unpooling lowering that handles arbitrary stride, padding, and
+// overlapping pooling windows by reducing over input spatial dimensions.
+static Value createGeneralMaxUnpoolOp(Operation *op,
+                                      int64_t poolingDimensionality,
+                                      ConversionPatternRewriter &rewriter,
+                                      Value self, Value indices,
+                                      RankedTensorType resType) {
+  Location loc = op->getLoc();
+  Type indexType = rewriter.getIndexType();
+  const int64_t outRank = resType.getRank();
+  const int64_t NC = outRank - poolingDimensionality;
+
+  auto selfType = cast<RankedTensorType>(self.getType());
+  Type elementType = selfType.getElementType();
+
+  SmallVector<OpFoldResult> outSizes;
+  outSizes.reserve(outRank);
+  for (auto &&[i, dim] : llvm::enumerate(resType.getShape())) {
+    if (ShapedType::isDynamic(dim)) {
+      Value dimVal = tensor::DimOp::create(rewriter, loc, self, i);
+      outSizes.push_back(dimVal);
+    } else {
+      outSizes.push_back(rewriter.getIndexAttr(dim));
+    }
+  }
+
+  // Initialize output tensor with zeros.
+  Value zero = arith::ConstantOp::create(rewriter, loc,
+                                         rewriter.getZeroAttr(elementType));
+  Value init = tensor::EmptyOp::create(rewriter, loc, outSizes, elementType);
+  init = linalg::FillOp::create(rewriter, loc, zero, init).getResult(0);
+
+  // Build affine expressions for input and output mappings.
+  // For 2D: input maps (d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d5),
+  //         output maps (d0, d1, d2, d3, d4, d5) -> (d0, d1, d2, d3).
+  SmallVector<AffineExpr> inputExprs, outputExprs;
+  inputExprs.reserve(outRank);
+  outputExprs.reserve(outRank);
+  const int64_t totalDims = outRank + poolingDimensionality;
+
+  for (int64_t i = 0; i < totalDims; ++i) {
+    AffineExpr dim = rewriter.getAffineDimExpr(i);
+    if (i < outRank)
+      outputExprs.push_back(dim);
+    if (i < NC || i >= outRank)
+      inputExprs.push_back(dim);
+  }
+
+  SmallVector<AffineMap> indexingMaps = AffineMap::inferFromExprList(
+      {inputExprs, inputExprs, outputExprs}, rewriter.getContext());
+
+  // Iterator types: parallel for output dims, reduction for input spatial dims.
+  SmallVector<utils::IteratorType> iteratorTypes;
+  iteratorTypes.reserve(totalDims);
+  iteratorTypes.append(outRank, utils::IteratorType::parallel);
+  iteratorTypes.append(poolingDimensionality, utils::IteratorType::reduction);
+
+  // Compute flat linear index for the current output spatial coordinates.
+  auto computeLinearIndex = [&](OpBuilder &b, Location nestedLoc) -> Value {
+    Value linearIndex;
+    ArrayRef<int64_t> shape = resType.getShape();
+    for (int64_t i = NC; i < outRank; ++i) {
+      Value currentIdx = linalg::IndexOp::create(b, nestedLoc, i);
+      if (!linearIndex) {
+        linearIndex = currentIdx;
+      } else {
+        Value dimSize = arith::ConstantIndexOp::create(b, nestedLoc, shape[i]);
+        linearIndex = arith::MulIOp::create(b, nestedLoc, linearIndex, dimSize);
+        linearIndex =
+            arith::AddIOp::create(b, nestedLoc, linearIndex, currentIdx);
+      }
+    }
+    return linearIndex;
+  };
+
+  auto bodyBuilder = [&](OpBuilder &b, Location nestedLoc, ValueRange args) {
+    Value inputValue = args[0];
+    Value storedIndex = args[1];
+    Value currentOutput = args[2];
+
+    Value indexAsIndex =
+        arith::IndexCastOp::create(b, nestedLoc, indexType, storedIndex);
+    Value currentLinearIndex = computeLinearIndex(b, nestedLoc);
+    Value isMatch =
+        arith::CmpIOp::create(b, nestedLoc, arith::CmpIPredicate::eq,
+                              indexAsIndex, currentLinearIndex);
+    Value result = arith::SelectOp::create(b, nestedLoc, isMatch, inputValue,
+                                           currentOutput);
+    linalg::YieldOp::create(b, nestedLoc, result);
+  };
+
+  Value result =
+      linalg::GenericOp::create(rewriter, loc,
+                                /*resultTensorTypes=*/init.getType(),
+                                /*inputs=*/ValueRange({self, indices}),
+                                /*outputs=*/init,
+                                /*indexingMaps=*/indexingMaps,
+                                /*iteratorTypes=*/iteratorTypes, bodyBuilder)
+          .getResult(0);
+
+  if (result.getType() != resType)
+    result = tensor::CastOp::create(rewriter, loc, resType, result);
+
+  return result;
+}
+
 namespace {
 
 template <typename T> struct DimensionTraits {};
@@ -803,14 +909,9 @@ namespace {
 // value to multiple output values via affine maps in linalg.generic, then,
 // inside the body of generic, we compute out index and compare it with expected
 // index we got from input, returning either input or zero.
-// This method only works if we have non-overlapping pooling windows.
-// In case of overlap (e.g. kernel_size=2, stride=1) we need to map many-to-many
-// input to output values and do a reduction. To construct such mapping we need
-// to know original Kernel size, but it doesn't encoded in aten op. We cannot
-// reconstruct kernel_size either as such reconstruction is ambiguous (e.g. for
-// input_size=2, output_size=5 and stride=2, kernel_size can be either 2 or 3).
-// What worse, without knowing kernel size we cannot even reliably detect such
-// cases and this conversion will just return invalid values.
+// This fast parallel method only works if pooling windows are non-overlapping.
+// When pooling windows may overlap (e.g. kernel_size > stride), we fall back to
+// createGeneralMaxUnpoolOp, which reduces over input spatial dimensions.
 class ConvertAtenMaxUnpool3dOp final
     : public OpConversionPattern<AtenMaxUnpool3dOp> {
 public:
@@ -870,23 +971,28 @@ public:
       return rewriter.notifyMatchFailure(
           op, "stride and padding must be of size 3");
 
+    bool hasPotentialOverlap = false;
     for (auto &&[inDim, outDim, str, pad] :
          llvm::zip_equal(spatialInputShape, inferredOutSize, stride, padding)) {
       // Kernel size computation is ambiguous, this formula will return the
       // biggest possible kernel size. As there is no way to know actual kernel
-      // size we have to treat it conservatively and always bail if kernel size
-      // potentially bigger than stride.
+      // size we have to treat it conservatively and use the general reduction
+      // lowering whenever kernel size is potentially bigger than stride.
       int64_t kernelSize = outDim - (inDim - 1) * str + 2 * pad;
-      if (kernelSize > str)
-        return rewriter.notifyMatchFailure(
-            op, "potential pooling windows overlapping is detected, this case "
-                "is not supported yet");
+      if (kernelSize > str) {
+        hasPotentialOverlap = true;
+        break;
+      }
     }
 
     int64_t poolingDimensionality = 3;
-    Value result = createMaxUnpoolOp(
-        op, poolingDimensionality, rewriter, typeConverter, self, indices,
-        spatialInputShape, inferredOutSize, stride, padding, resType);
+    Value result =
+        hasPotentialOverlap
+            ? createGeneralMaxUnpoolOp(op, poolingDimensionality, rewriter,
+                                       self, indices, resType)
+            : createMaxUnpoolOp(op, poolingDimensionality, rewriter,
+                                typeConverter, self, indices, spatialInputShape,
+                                inferredOutSize, stride, padding, resType);
 
     rewriter.replaceOp(op, result);
     return success();
@@ -925,6 +1031,8 @@ public:
       return rewriter.notifyMatchFailure(op, "input/indices shape mismatch");
 
     auto resType = typeConverter->convertType<RankedTensorType>(op.getType());
+    if (!resType)
+      return rewriter.notifyMatchFailure(op, "invalid result type");
 
     ArrayRef<int64_t> inferredOutSize =
         resType.getShape().take_back(poolingDimensionality);
@@ -942,13 +1050,10 @@ public:
         return rewriter.notifyMatchFailure(op, "Invalid output size");
     }
 
-    // MaxUnpool2d currently supports only default stride and padding
-    SmallVector<int64_t> stride(poolingDimensionality, poolingDimensionality);
-    SmallVector<int64_t> padding(poolingDimensionality, 0);
-
-    Value result = createMaxUnpoolOp(op, poolingDimensionality, rewriter,
-                                     typeConverter, self, indices, inputSize,
-                                     inferredOutSize, stride, padding, resType);
+    // AtenMaxUnpool2dOp does not encode stride or padding, so overlapping
+    // windows cannot be ruled out statically; use the general lowering.
+    Value result = createGeneralMaxUnpoolOp(op, poolingDimensionality, rewriter,
+                                            self, indices, resType);
 
     rewriter.replaceOp(op, result);
     return success();
