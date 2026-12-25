@@ -68,6 +68,8 @@ if torch_version_for_comparison() < version.parse("2.5.0.dev"):
     }
 
 LINALG_CRASHING_SET = {
+    # Missing empty_permuted lowering triggers a crash in the JIT diagnostic handler.
+    "EmptyPermutedModule_basic",
     # Runtime op verification: subview is out-of-bounds of the base memref
     "Conv_Transpose1dModule_basic",
     "Conv_Transpose1dStaticModule_basic",
@@ -110,6 +112,8 @@ TORCHDYNAMO_XFAIL_SET = {
     # https://github.com/pytorch/torchdynamo/issues/1954
     "UniformNoCorrelationModule_basic",
     #### Torch-MLIR internal compiler errors
+    # No Torch-to-Linalg lowering for aten.empty_permuted.
+    "EmptyPermutedModule_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # These are probably due to slightly different ops being recorded by
@@ -402,6 +406,8 @@ TORCHDYNAMO_CRASHING_SET = {
 }
 
 FX_IMPORTER_XFAIL_SET = {
+    # No Torch-to-Linalg lowering for aten.empty_permuted.
+    "EmptyPermutedModule_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # Torch-to-Linalg nearest2d rounds explicit scales up to integers and
@@ -537,7 +543,12 @@ FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
     "RollModule_basic",
 }
 
+# This fails cleanly through FX; only the JIT diagnostic handler crashes.
+FX_IMPORTER_CRASHING_SET -= {"EmptyPermutedModule_basic"}
+
 FX_IMPORTER_STABLEHLO_XFAIL_SET = {
+    # No Torch-to-StableHLO lowering for aten.empty_permuted.
+    "EmptyPermutedModule_basic",
     # The compare lowering promotes a 0-d integer tensor instead of casting it
     # to the uint8 dtype of the other operand.
     "ElementwiseGtUInt8ZeroRankTensorModule_basic",
@@ -1753,6 +1764,8 @@ STABLEHLO_PASS_SET = {
 }
 
 STABLEHLO_CRASHING_SET = {
+    # Missing empty_permuted lowering triggers a crash in the JIT diagnostic handler.
+    "EmptyPermutedModule_basic",
     "IndexPutWithNoneAndBroadcastModule_basic",
     "ReduceMaxAlongDimUnsignedInt_basic",
     "ReduceMinAlongDimUnsignedInt_basic",
@@ -1972,6 +1985,7 @@ TOSA_PASS_SET = {
     "EmptyModule_float",
     "EmptyModule_int",
     "EmptyModule_uint8",
+    "EmptyPermutedModule_basic",
     "EmptyStridedModule_basic",
     "NewEmptyModuleDefaultDtype_basic",
     "NewEmptyModuleFalsePinMemory_basic",
@@ -2832,6 +2846,8 @@ LTC_XFAIL_SET = {
 }
 
 ONNX_XFAIL_SET = {
+    # PyTorch's ONNX exporter has no function or decomposition for aten.empty_permuted.
+    "EmptyPermutedModule_basic",
     # The onnx.Cast lowering does not support int16 targets.
     "ElementwiseGtUInt8Int8Module_basic",
     # The ONNX importer does not legalize Cast from ui8 to si16 or a ui8
@@ -3477,6 +3493,9 @@ ONNX_CRASHING_SET -= {
     "Conv_Transpose2dModule_basic",
 }
 
+# ONNX export rejects this operator cleanly, without the JIT diagnostic handler.
+ONNX_CRASHING_SET -= {"EmptyPermutedModule_basic"}
+
 FX_IMPORTER_TOSA_XFAIL_SET = {
     "ArgsortTensorInteger_basic",
     "AtenSymConstrainRangeForSize_basic",
@@ -3970,6 +3989,8 @@ ONNX_TOSA_CRASHING_SET = {
 }
 
 ONNX_TOSA_XFAIL_SET = {
+    # PyTorch's ONNX exporter has no function or decomposition for aten.empty_permuted.
+    "EmptyPermutedModule_basic",
     # ONNX conversion produces six stride values for avg_pool3d.
     "AvgPool3dSignedZero_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.
