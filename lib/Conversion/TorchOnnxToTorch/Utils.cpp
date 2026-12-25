@@ -503,6 +503,56 @@ LogicalResult mlir::torch::onnx_c::createDequantizePerChannelTensor(
                               output, outFloatTy);
 }
 
+Value mlir::torch::onnx_c::reshapeQuantParamToRank1(
+    ConversionPatternRewriter &rewriter, Location loc, Value param,
+    int64_t size) {
+  auto paramType = cast<Torch::ValueTensorType>(param.getType());
+  if (paramType.getSizes().size() == 1)
+    return param;
+  Value sizes = Torch::toIntListConstruct(rewriter, loc, {size});
+  return Torch::AtenReshapeOp::create(
+      rewriter, loc,
+      paramType.getWithSizesAndDtype(ArrayRef<int64_t>{size},
+                                     paramType.getOptionalDtype()),
+      param, sizes);
+}
+
+Value mlir::torch::onnx_c::createUnitScaleDequantizeTensor(
+    ConversionPatternRewriter &rewriter, Location loc, Value input,
+    Value zeroPoint, std::optional<int64_t> axis, FloatType outFloatTy) {
+  Value output;
+  LogicalResult result = success();
+  if (!axis) {
+    Value scale = Torch::ConstantFloatOp::create(rewriter, loc,
+                                                 rewriter.getF64FloatAttr(1.0));
+    Value zp =
+        zeroPoint
+            ? Value(Torch::AtenItemOp::create(
+                  rewriter, loc, rewriter.getType<Torch::IntType>(), zeroPoint))
+            : Value(Torch::ConstantIntOp::create(rewriter, loc, 0));
+    result = createDequantizeTensor(rewriter, loc, input, scale, zp, output,
+                                    outFloatTy);
+  } else {
+    // dequantize_per_channel takes rank-1 scales and zero points.
+    int64_t size =
+        cast<Torch::ValueTensorType>(input.getType()).getSizes()[*axis];
+    assert(zeroPoint && size != Torch::kUnknownSize &&
+           "expected a zero point and a static size along the axis");
+    Type f32Type = rewriter.getF32Type();
+    Value scales = Torch::ValueTensorLiteralOp::create(
+        rewriter, loc,
+        rewriter.getType<Torch::ValueTensorType>(ArrayRef<int64_t>{size},
+                                                 f32Type),
+        DenseElementsAttr::get(RankedTensorType::get({size}, f32Type), 1.0f));
+    zeroPoint = reshapeQuantParamToRank1(rewriter, loc, zeroPoint, size);
+    result = createDequantizePerChannelTensor(
+        rewriter, loc, input, scales, zeroPoint, *axis, output, outFloatTy);
+  }
+  assert(succeeded(result) && "expected an integer input with sizes");
+  (void)result;
+  return output;
+}
+
 LogicalResult mlir::torch::onnx_c::createDequantizePerTokenTensor(
     ConversionPatternRewriter &rewriter, Location loc, Value input, Value scale,
     Value zeroPoint, Value &output, FloatType outFloatTy) {
@@ -558,4 +608,49 @@ std::pair<Value, Value> mlir::torch::onnx_c::createQuantizationBounds(
                                        rewriter.getI64IntegerAttr(min)),
           Torch::ConstantIntOp::create(rewriter, loc,
                                        rewriter.getI64IntegerAttr(max))};
+}
+
+FailureOr<MatMulQuantInfo> mlir::torch::onnx_c::classifyMatMulQuantParam(
+    ArrayRef<int64_t> operandShape, ArrayRef<int64_t> paramShape, bool isA) {
+  if (llvm::all_of(paramShape, [](int64_t size) { return size == 1; }))
+    return MatMulQuantInfo{MatMulQuantKind::PerTensor, 0, 1};
+
+  // A 1-D operand has no row (for `a`) or column (for `b`) axis.
+  int64_t rank = operandShape.size();
+  if (rank < 2)
+    return failure();
+  int64_t axis = isA ? rank - 2 : rank - 1;
+  int64_t otherAxis = isA ? rank - 1 : rank - 2;
+  int64_t axisSize = operandShape[axis];
+  if (axisSize == Torch::kUnknownSize)
+    return failure();
+
+  if (paramShape.size() == 1) {
+    if (paramShape[0] != axisSize)
+      return failure();
+    return MatMulQuantInfo{MatMulQuantKind::PerAxis, axis, axisSize};
+  }
+
+  int64_t paramRank = paramShape.size();
+  if (paramRank > rank)
+    return failure();
+  int64_t offset = rank - paramRank;
+  bool batchVaries = false;
+  for (auto [i, size] : llvm::enumerate(paramShape)) {
+    int64_t dim = offset + i;
+    if (dim == axis) {
+      if (size != axisSize)
+        return failure();
+    } else if (dim == otherAxis) {
+      if (size != 1)
+        return failure();
+    } else if (size != 1) {
+      if (size == Torch::kUnknownSize || size != operandShape[dim])
+        return failure();
+      batchVaries = true;
+    }
+  }
+  return MatMulQuantInfo{batchVaries ? MatMulQuantKind::Batched
+                                     : MatMulQuantKind::PerAxis,
+                         axis, axisSize};
 }
