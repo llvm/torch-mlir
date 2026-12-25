@@ -6306,6 +6306,26 @@ def CumprodInputDtypeInt32Module_basic(module, tu: TestUtils):
     module.forward(tu.randint(2, 7, 4).to(torch.int32))
 
 
+class CumprodWithBoolDtypeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 7, 4], torch.bool, True),
+        ]
+    )
+    def forward(self, val):
+        return torch.ops.aten.cumprod(val, dim=1, dtype=6)
+
+
+@register_test_case(module_factory=lambda: CumprodWithBoolDtypeModule())
+def CumprodWithBoolDtypeModule_basic(module, tu: TestUtils):
+    module.forward(tu.randint(2, 7, 4, low=0, high=2).to(torch.bool))
+
+
 # ==============================================================================
 
 
