@@ -16,6 +16,8 @@ from torch_mlir_e2e_test.test_suite import COMMON_TORCH_MLIR_LOWERING_XFAILS
 print(f"TORCH_VERSION_FOR_COMPARISON =", torch_version_for_comparison())
 
 LINALG_XFAIL_SET = COMMON_TORCH_MLIR_LOWERING_XFAILS | {
+    # Negative AvgPool3d divisors produce -0 instead of eager's +0.
+    "AvgPool3dSignedZero_basic",
     # TorchScript importer fails: required keyword attribute 'unused' is undefined
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
     "AtenEmbeddingBagStaticModule_basic",
@@ -72,9 +74,6 @@ LINALG_CRASHING_SET = {
     "Conv_Transpose2dModule_basic",
     "ConvolutionModule2DTransposeStridedStatic_basic",
     "ConvolutionModule2DTransposeStrided_basic",
-    "GridSamplerBasic1_basic",
-    "GridSamplerBasic2_basic",
-    "GridSamplerBasic3_basic",
     # Crashes due to copy to a smaller destination buffer than the source buffer.
     "SliceCopyStartGreaterThanDimSize_Module_basic",
     # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
@@ -111,6 +110,8 @@ TORCHDYNAMO_XFAIL_SET = {
     # https://github.com/pytorch/torchdynamo/issues/1954
     "UniformNoCorrelationModule_basic",
     #### Torch-MLIR internal compiler errors
+    # Negative AvgPool3d divisors produce -0 instead of eager's +0.
+    "AvgPool3dSignedZero_basic",
     # These are probably due to slightly different ops being recorded by
     # torchdynamo vs. torchscript.
     # No upstream decompositions.
@@ -175,6 +176,7 @@ TORCHDYNAMO_XFAIL_SET = {
     "GtIntModule_basic",
     "MulIntModule_basic",
     "NeIntModule_basic",
+    "RemainderIntModule_basic",
     "SqrtIntModule_basic",
     "SubIntModule_basic",
     "TensorToIntZeroRank_basic",
@@ -403,6 +405,8 @@ TORCHDYNAMO_CRASHING_SET = {
 }
 
 FX_IMPORTER_XFAIL_SET = {
+    # Negative AvgPool3d divisors produce -0 instead of eager's +0.
+    "AvgPool3dSignedZero_basic",
     # Torch-to-Linalg nearest2d rounds explicit scales up to integers and
     # uses integer floor division, producing incorrect source indices.
     "UpSampleNearest2dFloat32Scale_basic",
@@ -414,6 +418,9 @@ FX_IMPORTER_XFAIL_SET = {
     "AllBoolTrueModule_basic",
     "AnyBoolFalseModule_basic",
     "AnyBoolTrueModule_basic",
+    # Torch-to-Linalg lowers the uint8 reduction with an i1 accumulator but
+    # retains the uint8 result type, producing an invalid mixed-type arith.ori.
+    "ReduceAnyDimsUint8Module_basic",
     "ArangeStartOutViewModule_basic",
     "AtenFloatScalarModule_basic",
     # TODO: The values are extremely close to the golden values, but the test fails because of strict rtol/atol.
@@ -432,7 +439,6 @@ FX_IMPORTER_XFAIL_SET = {
     # PyTorch's required NaN placement for topk.
     "AtenTopKNaNInfStaticModule_basic",
     "AtenTopKSmallestNaNInfStaticModule_basic",
-    "Aten_TrilinearModuleZerodDimBug_basic",
     "AvgPool2dCHWModule_basic",
     "QuantizedReluInt32_basic",
     "QuantizedReluInt8_basic",
@@ -517,6 +523,11 @@ FX_IMPORTER_XFAIL_SET = {
     "ElementwiseClampMinModule_bfloat16",
     "ElementwiseClampModule_bfloat16",
     "ElementwiseReluModule_bfloat16",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
@@ -529,12 +540,33 @@ FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
     "Aten_TrilinearModuleSumdims_basic",
     "SliceOutOfLowerBoundEndIndexModule_basic",
     "RollModule_basic",
-    # The while-like torch.prim.Loop is lowered to an scf.for with an upper
-    # bound of INT64_MAX and no exit, so the compiled test never finishes.
-    "TorchPrimLoopWhileLikeHOPModule_basic",
 }
 
 FX_IMPORTER_STABLEHLO_XFAIL_SET = {
+    # The compare lowering promotes a 0-d integer tensor instead of casting it
+    # to the uint8 dtype of the other operand.
+    "ElementwiseGtUInt8ZeroRankTensorModule_basic",
+    "ElementwiseLtZeroRankTensorUInt8Module_basic",
+    # The compare lowering compares uint8 and int8 in i8 instead of int16.
+    "ElementwiseGtUInt8Int8Module_basic",
+    # The compare lowering compares a bool tensor with an int scalar as
+    # unsigned.
+    "ElementwiseGtBoolNegScalarModule_basic",
+    # The uint8 sort, kthvalue and scatter_reduce tests fail, as their int
+    # versions do. The StableHLO clamp lowering does not convert mixed operand
+    # dtypes.
+    "AtenKthvalueUInt8Module_basic",
+    "ElementwiseClampTensorUInt8Int16Module_basic",
+    "ScatterReduceUInt8MaxModule",
+    "ScatterReduceUInt8MaxModuleIncludeSelf",
+    "ScatterReduceUInt8MeanModule",
+    "ScatterReduceUInt8MeanModuleIncludeSelf",
+    "ScatterReduceUInt8MinModule",
+    "ScatterReduceUInt8MinModuleIncludeSelf",
+    "SortTensorUInt8Descending_basic",
+    "SortTensorUInt8_basic",
+    # AvgPool3d lowering ignores divisor_override.
+    "AvgPool3dSignedZero_basic",
     # StableHLO scatter lowering fails bufferization for these tests.
     "ScatterAddDenseFloat16Module_basic",
     "ScatterAddDenseSignedZeroModule_basic",
@@ -553,17 +585,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "EmbeddingForwardFlagsModule_basic",
     "ElementwiseAtanTensorBFloat16SpecialValuesModule_basic",
     "ElementwiseClampIntToFloatModule_basic",
-    "ElementwiseRemainderScalarModule_Bool_NegativeDivisor_basic",
-    "ElementwiseRemainderScalarModule_Float_NegativeDividend_basic",
-    "ElementwiseRemainderScalarModule_Float_NegativeDivisor_basic",
-    "ElementwiseRemainderScalarModule_Int_Float_NegativeDividend_basic",
-    "ElementwiseRemainderScalarModule_Int_NegativeDividend_basic",
-    "ElementwiseRemainderScalarModule_Int_NegativeDivisor_basic",
-    "ElementwiseRemainderTensorModule_Float_NegativeDivisor_basic",
-    "ElementwiseRemainderTensorModule_Int_Float_NegativeDividend_basic",
-    "ElementwiseRemainderTensorModule_Int_Float_NegativeDivisor_basic",
-    "ElementwiseRemainderTensorModule_Int_NegativeDividend_basic",
-    "ElementwiseRemainderTensorModule_Int_NegativeDivisor_basic",
     "ElementwiseRshiftScalarSignedInt8Module_basic",
     "LinalgVectorNormRank0Module_basic",
     "MaxPool1dCeilModeTrueModule_basic",
@@ -585,16 +606,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "SignAndLogarithmOfDeterminantBatchedModule_F32",
     "SignAndLogarithmOfDeterminantDynamicModule_F32",
     "SignAndLogarithmOfDeterminantModule_F32",
-    "SliceCopyEndGreaterThanDimSize_Module_basic",
-    "SliceCopyNegative_Module_basic",
-    "SliceCopyNonZeroDim_Module_basic",
-    "SliceCopy_Module_basic",
-    "SliceScatterModule_basic",
-    "SliceScatterNegativeDimModule_basic",
-    "SliceScatterNegativeEndModule_basic",
-    "SliceScatterStaticModule_basic",
-    "SliceScatterStepVariationModule_basic",
-    "SliceScatterZeroDimModule_basic",
     "TimeOutModule_basic",
     "AdaptiveAvgPool3dDynamicNoBatch_basic",
     "AdaptiveAvgPool3dDynamic_basic",
@@ -621,6 +632,16 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "AtenComplexViewModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFftRfft2DLastDim_basic",
     "AtenFftRfft2DMiddleDim_basic",
     "AtenFloatScalarModule_basic",
@@ -659,7 +680,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "AtenTopKSmallestModule_basic",
     "AtenTopKZeroKStaticModule_basic",
     "Aten_EmbeddingBagExample_basic",
-    "Aten_TrilinearModuleZerodDimBug_basic",
     "AvgPool2dCeilPadNonUnitaryStrides_basic",
     "AvgPool2dCeilScalarKernelStride_basic",
     "AvgPool2dCeilNoPadStridedIncludePadding_basic",
@@ -681,6 +701,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "BroadcastDynamicDimModule_basic",
     "CeilFloatModule_basic",
     "ConstantBoolParameterModule_basic",
+    "ConstantPadNdEmptyDimModule_basic",
     "ContainsIntList_False",
     "ContainsIntList_True",
     "Conv2dFP16NoBiasModule_basic",
@@ -735,6 +756,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "IndexPutBoolMask4DModule_basic",
     "IndexPutBoolMaskAccumulateModule_basic",
     "IndexPutBoolMaskDynamicModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutNegativeIndexModule_basic",
     "IndexPutHackedTwin1DFloatAccumulateModule_basic",
@@ -898,9 +920,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "TensorToFloat_basic",
     "TensorToInt_basic",
     "ThresholdBackward2dMixedModule_basic",
-    # Transposed conv with nonzero output_padding: stablehlo infers a shape one
-    # element short in each spatial dim (197x227 vs 198x226).
-    "TransposedConv2dAsymmetricCrop_basic",
     "UnsafeIndexPutHackedTwin1DFloatNonAccumulateModule_basic",
     "UnsafeViewCollapseDynamicWithAtenSizeIntModule_basic",
     "UpSampleNearest2dBackwardScalesNone_basic",
@@ -943,6 +962,11 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "ElementwiseReluModule_bfloat16",
     # Runtime error: failed to legalize operation 'torch.constant.int'
     "TorchPrimLoopWhileLikeHOPModule_basic",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 FX_IMPORTER_STABLEHLO_CRASHING_SET = {
@@ -1244,8 +1268,13 @@ STABLEHLO_PASS_SET = {
     "RreluWithNoiseBackwardTrainStaticModule_basic",
     "ElementwiseRemainderTensorModule_Float_basic",
     "ElementwiseRemainderTensorModule_Float_NegativeDividend_basic",
+    "ElementwiseRemainderTensorModule_Float_NegativeDivisor_basic",
     "ElementwiseRemainderTensorModule_Int_Float_basic",
+    "ElementwiseRemainderTensorModule_Int_Float_NegativeDividend_basic",
+    "ElementwiseRemainderTensorModule_Int_Float_NegativeDivisor_basic",
     "ElementwiseRemainderTensorModule_Int_basic",
+    "ElementwiseRemainderTensorModule_Int_NegativeDividend_basic",
+    "ElementwiseRemainderTensorModule_Int_NegativeDivisor_basic",
     "ElementwiseRreluEvalStaticModule_basic",
     "ElementwiseRreluTrainStaticModule_basic",
     "ElementwiseRsqrtModule_basic",
@@ -1478,6 +1507,7 @@ STABLEHLO_PASS_SET = {
     "ReduceProdUnsignedIntModule_basic",
     "ReduceProdSignedIntModule_basic",
     "ReduceProdDtypeIntModule_basic",
+    "RemainderIntModule_basic",
     "RepeatInterleaveSelfIntModule_basic",
     "RepeatInterleaveSelfIntNoDimModule_basic",
     "ReturnThreeTensorFloat32_basic",
@@ -1622,6 +1652,7 @@ STABLEHLO_PASS_SET = {
     "IndexSelectTwoIdxModule_basic",
     "IndexSelectWholeDimensionModule_basic",
     "IndexSelectWholeTensorModule_basic",
+    "IndexSelectMoreIdxThanDimSizeModule_basic",
     "IndexTensorStaticContiguousWithNoneModule_basic",
     "IndexTensorStaticNonContiguousWithNoneModule_basic",
     "LayerNormLastDimModule_basic",
@@ -1993,6 +2024,7 @@ TOSA_PASS_SET = {
     "IndexSelectTwoIdxModule_basic",
     "IndexSelectWholeDimensionModule_basic",
     "IndexSelectWholeTensorModule_basic",
+    "IndexSelectMoreIdxThanDimSizeModule_basic",
     "DiagonalWithStaticShapeModule_basic",
     "EinsumStaticDiagonalDimensionModule_basic",
     "ElementwiseAtenFloorDivideBroadcastModule_basic",
@@ -2102,6 +2134,7 @@ TOSA_PASS_SET = {
     "Meshgrid_basic",
     "AvgPool2dCountIncludePadFalseStaticModule_basic",
     "AvgPool2dDivisorOverrideModule_basic",
+    "AvgPool3dSignedZero_basic",
     "TensorSplitSections_GetItemModule_basic",
     "TensorSplitSections_ListUnpackModule_basic",
     "Atleast1dModule0dInput_basic",
@@ -2283,6 +2316,7 @@ TOSA_PASS_SET = {
     "ElementwiseEluModule_basic",
     "ElementwiseEluNonDefaultModule_basic",
     "ElementwiseEqBoolScalarModule_basic",
+    "ElementwiseEqBoolTensorModule_basic",
     "ElementwiseEqDiffWidthScalarModule_basic",
     "ElementwiseEqFloatScalarModule_basic",
     "ElementwiseEqFloatTensorModule_basic",
@@ -2345,6 +2379,7 @@ TOSA_PASS_SET = {
     "ElementwiseMulScalarModule_float",
     "ElementwiseMulScalarModule_int",
     "ElementwiseMulTensorIntModule_basic",
+    "ElementwiseNeBoolTensorModule_basic",
     "ElementwiseNeFloatScalarModule_basic",
     "ElementwiseNeFloatTensorModule_basic",
     "ElementwiseNeFloatTensorStaticModule_basic",
@@ -2717,6 +2752,7 @@ LTC_XFAIL_SET = {
     "QuantizedMLP_basic",
     "QuantizedSingleLayer_basic",
     "QuantizedBatchedInputSingleLayer_basic",
+    "RemainderIntModule_basic",
     "ScalarImplicitFloatModule_basic",
     "ScalarImplicitIntModule_basic",
     "SliceEndSleStartModule_basic",
@@ -2803,6 +2839,25 @@ LTC_XFAIL_SET = {
 }
 
 ONNX_XFAIL_SET = {
+    # The onnx.Cast lowering does not support int16 targets.
+    "ElementwiseGtUInt8Int8Module_basic",
+    # The ONNX importer does not legalize Cast from ui8 to si16 or a ui8
+    # ScatterElements with a min/max reduction. torch.onnx exports
+    # scatter_reduce mean as a ScatterElements with no reduction and has no
+    # export for kthvalue. The int versions of scatter_reduce and kthvalue are
+    # xfailed here as well.
+    "AtenKthvalueUInt8Module_basic",
+    "ElementwiseClampTensorUInt8Int16Module_basic",
+    "ElementwiseMaximumUInt8Int16Module_basic",
+    "ElementwiseMinimumUInt8Int16Module_basic",
+    "ScatterReduceUInt8MaxModule",
+    "ScatterReduceUInt8MaxModuleIncludeSelf",
+    "ScatterReduceUInt8MeanModule",
+    "ScatterReduceUInt8MeanModuleIncludeSelf",
+    "ScatterReduceUInt8MinModule",
+    "ScatterReduceUInt8MinModuleIncludeSelf",
+    # ONNX export drops avg_pool3d divisor_override.
+    "AvgPool3dSignedZero_basic",
     # The ONNX test configuration replaces annotated integer inputs with
     # zero-filled placeholders. Their sums do not match these tests' fixed
     # nonzero output_size values, so eager repeat_interleave rejects them
@@ -2847,7 +2902,6 @@ ONNX_XFAIL_SET = {
     "ElementwiseFmaxModule_basic",
     "MultinomialModule2D_basic",
     "MultinomialModule2D_F32",
-    "PixelShuffleModuleStaticRank4Float32_basic",
     "SliceCopyEndGreaterThanDimSize_Module_basic",
     "SliceCopyNegative_Module_basic",
     "SliceCopyNonZeroDim_Module_basic",
@@ -2898,6 +2952,16 @@ ONNX_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFftRfft2DLastDim_basic",
     "AtenFftRfft2DMiddleDim_basic",
     "AtenStftCenter1D_basic",
@@ -3035,6 +3099,7 @@ ONNX_XFAIL_SET = {
     "HstackBasicFloatModule_basic",
     "HstackBasicIntFloatModule_basic",
     "HstackBasicIntModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutImpl1DFloatAccumulateModule_basic",
     "IndexPutImpl1DFloatNonAccumulateModule_basic",
@@ -3068,8 +3133,6 @@ ONNX_XFAIL_SET = {
     "MaxPool1dModule_basic",
     "MaxPool2dCeilModeTrueModule_basic",
     "MaxPool2dModule_basic",
-    "MaxPool2dWithIndicesBackwardDynamic3DModule_basic",
-    "MaxPool2dWithIndicesBackwardDynamic4DModule_basic",
     "MaxPool2dWithIndicesFullSizeKernelModule_basic",
     "MaxPool2dWithIndicesNonDefaultDilationModule_basic",
     "MaxPool2dWithIndicesNonDefaultParamsModule_basic",
@@ -3116,7 +3179,6 @@ ONNX_XFAIL_SET = {
     "NumelZeroRankModule_basic",
     "PixelShuffleModuleFullDynamic_basic",
     "PixelShuffleModuleSpatiallyStatic_basic",
-    "PixelShuffleModuleStaticRank3Int64_basic",
     "ChannelShuffleDynamicDims_basic",
     "PowIntIntModule_basic",
     "PrimMaxIntModule_basic",
@@ -3131,7 +3193,6 @@ ONNX_XFAIL_SET = {
     "QuantizedDecomposedDequantizePerChannelGroupUnsignedSymmetric_basic",
     "QuantizedDecomposedQuantizePerChannelGroup_basic",
     "QuantizedDecomposedPerChannelGroupGptqSingleCol_basic",
-    "QuantizedDecomposedQuantizePerChannelUnsignedZeroPoint_basic",
     "QuantizedDecomposedChooseQparamsPerTokenAsymmetric_basic",
     "QuantizedDecomposedChooseQparamsPerTokenSymmetric_basic",
     "QuantizedDecomposedDequantizePerToken3D_basic",
@@ -3164,6 +3225,7 @@ ONNX_XFAIL_SET = {
     "ReflectionPad3dModule_basic",
     "ReflectionPad3dModuleFront_basic",
     "ReflectionPad3dModuleBack_basic",
+    "RemainderIntModule_basic",
     "ReshapeAliasCollapseModule_basic",
     "ReshapeAliasExpandModule_basic",
     "ReshapeExpandModule_basic",
@@ -3286,12 +3348,6 @@ ONNX_XFAIL_SET = {
     "UnfoldModule_basic",
     "Unfold_Module_Rank_Zero_Size_Zero_basic",
     "ViewDtypeStaticModule_basic",
-    "Aten_TrilinearModule_basic",
-    "Aten_TrilinearModuleSumdims_basic",
-    "Aten_TrilinearModuleSumAllDims_basic",
-    "Aten_TrilinearModuleVaryingRanks_basic",
-    "Aten_TrilinearModuleVaryingRanksUnorderedExpands_basic",
-    "Aten_TrilinearModuleZerodDimBug_basic",
     "AtenSymConstrainRange_basic",
     "AtenSymConstrainRangeForSize_basic",
     "Aten_AssertScalar_basic",
@@ -3347,7 +3403,6 @@ if torch_version_for_comparison() >= version.parse("2.13.0"):
 if torch_version_for_comparison() >= version.parse("2.16.0.dev"):
     # PyTorch 2.16 and newer export these through the ONNX exporter.
     ONNX_XFAIL_SET = ONNX_XFAIL_SET - {
-        "QuantizedDecomposedQuantizePerChannelUnsignedZeroPoint_basic",
         "QuantizedDecomposedQuantizePerTensorTensor_basic",
         "QuantizedDecomposedQuantizePerTensorTensor2_basic",
     }
@@ -3427,9 +3482,6 @@ ONNX_CRASHING_SET -= {
     "Conv_Transpose1dModule_basic",
     "Conv_Transpose1dStaticModule_basic",
     "Conv_Transpose2dModule_basic",
-    "GridSamplerBasic1_basic",
-    "GridSamplerBasic2_basic",
-    "GridSamplerBasic3_basic",
 }
 
 FX_IMPORTER_TOSA_XFAIL_SET = {
@@ -3485,10 +3537,6 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "AtenKthvalueFloat64Module_basic",
     "AtenKthvalueKeepDimModule_basic",
     "AtenKthvalueModule_basic",
-    "AvgPool3dStaticModule_basic",
-    "AvgPool3dCountIncludePadFalse_basic",
-    "AvgPool3dCountIncludePadFalseWithoutPadding_basic",
-    "AvgPool3dSingleIntTupleStrideModule_basic",
     "IndexPutWithNoneAndBroadcastModule_basic",
     "MultinomialModule2D_F32",
     "MultinomialModule2D_basic",
@@ -3530,6 +3578,16 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFloatScalarModule_basic",
     # TODO: The values are extremely close to the golden values, but the test fails because of strict rtol/atol.
     "AtenInstanceNormModuleFp16_basic",
@@ -3555,8 +3613,6 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "Aten_EmbeddingBagExample_basic",
     "AvgPool1dIntModule_basic",
     "AvgPool1dStaticModule_basic",
-    "AvgPool3dDiffKernelsStridesNoPadCeilPadNotIncluded_basic",
-    "AvgPool3dDiffKernelsStridesPadCeilPadNotIncluded_basic",
     "AvgPool2dIntModule_basic",
     "BernoulliFloatModule_basic",
     "BernoulliPModule_basic",
@@ -3572,6 +3628,7 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "BoolIntTrueModule_basic",
     "BroadcastDynamicDimModule_basic",
     "CeilFloatModule_basic",
+    "ConstantPadNdEmptyDimModule_basic",
     "ContainsIntList_False",
     "ContainsIntList_True",
     "Conv2dQInt8PerChannelModule_basic",
@@ -3645,6 +3702,7 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "IndexPutBoolMask4DModule_basic",
     "IndexPutBoolMaskAccumulateModule_basic",
     "IndexPutBoolMaskDynamicModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutHackedTwin1DFloatAccumulateModule_basic",
     "IndexPutHackedTwin1DIntAccumulateModule_basic",
@@ -3732,7 +3790,6 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "QuantizedDecomposedQuantizePerChannelGroup_basic",
     "QuantizedDecomposedPerChannelGroupGptqSingleCol_basic",
     "QuantizedDecomposedQuantizePerChannelUnsignedZeroPoint_basic",
-    "QuantizedDecomposedQuantizePerTensorUnsigned_basic",
     "QuantizedDecomposedChooseQparamsPerTokenAsymmetric_basic",
     "QuantizedDecomposedChooseQparamsPerTokenSymmetric_basic",
     "QuantizedDecomposedDequantizePerToken3D_basic",
@@ -3768,13 +3825,13 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "RandnLikeModule_basic",
     "RandnModule_basic",
     "ReduceAllDimEmpty_basic",
-    "ReduceAnyDimsFloatModule_basic",
     "ReduceFrobeniusNormComplexModule_basic",
     "ReduceL1NormComplexModule_basic",
     "ReduceL2NormComplexModule_basic",
     "ReduceL3NormKeepDimComplexModule_basic",
     "ReduceMaxAlongDimUnsignedInt_basic",
     "ReduceMinAlongDimUnsignedInt_basic",
+    "RemainderIntModule_basic",
     "RollModule_basic",
     "ScalarConstantTupleModule_basic",
     "ScalarImplicitFloatModule_basic",
@@ -3863,6 +3920,49 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "ElementwiseClampMinModule_bfloat16",
     "ElementwiseClampModule_bfloat16",
     "ElementwiseReluModule_bfloat16",
+    # The TOSA aten.cat lowering casts the uint8 tensor as signed.
+    "TensorsConcatUInt8FloatModule_basic",
+    # aten.outer is decomposed to aten.mul.Tensor, whose TOSA lowering casts
+    # the uint8 tensor as signed.
+    "AtenOuterFloatUInt8_basic",
+    "AtenOuterUInt8Int_basic",
+    # TOSA integer arithmetic is signed, so uint8 values of 128 and above give
+    # wrong results. The uint8 prod and threshold lowerings emit invalid TOSA,
+    # and TOSA has no lowering for sort, kthvalue or scatter_reduce on these
+    # types.
+    "AtenKthvalueUInt8Module_basic",
+    "ElementwiseClampTensorUInt8Int16Module_basic",
+    "ElementwiseClampTensorUInt8Module_basic",
+    "ElementwiseGtUInt8Int8Module_basic",
+    "ElementwiseGtUInt8ScalarModule_basic",
+    "ElementwiseGtUInt8WrappedScalarModule_basic",
+    "ElementwiseGtUInt8ZeroRankTensorModule_basic",
+    "ElementwiseLtZeroRankTensorUInt8Module_basic",
+    "ElementwiseMaximumUInt8Int16Module_basic",
+    "ElementwiseMinimumUInt8Int16Module_basic",
+    "ElementwiseRemainderScalarUInt8Module_basic",
+    "ElementwiseRemainderScalarUInt8NegativeModule_basic",
+    "ElementwiseRemainderTensorUInt8Module_basic",
+    "ReduceMaxUInt8Module_basic",
+    "ReduceMinUInt8Module_basic",
+    "ReduceProdUInt8Module_basic",
+    "ReduceSumDimIntListUInt8Module_basic",
+    "ReduceSumUInt8Module_basic",
+    "ScatterReduceUInt8MaxModule",
+    "ScatterReduceUInt8MaxModuleIncludeSelf",
+    "ScatterReduceUInt8MeanModule",
+    "ScatterReduceUInt8MeanModuleIncludeSelf",
+    "ScatterReduceUInt8MinModule",
+    "ScatterReduceUInt8MinModuleIncludeSelf",
+    "SortTensorUInt8Descending_basic",
+    "SortTensorUInt8_basic",
+    "ThresholdBackwardUInt8Module_basic",
+    "ThresholdUInt8Module_basic",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 ONNX_TOSA_CRASHING_SET = {
@@ -3879,6 +3979,8 @@ ONNX_TOSA_CRASHING_SET = {
 }
 
 ONNX_TOSA_XFAIL_SET = {
+    # ONNX conversion produces six stride values for avg_pool3d.
+    "AvgPool3dSignedZero_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.
     "AddbmmBetaZeroNonFiniteInputModule_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.
@@ -4005,6 +4107,7 @@ ONNX_TOSA_XFAIL_SET = {
     "SafeSoftmaxNonNoneDtypeModule_basic",
     "AdaptiveAvgPool2dFixedKernelStrideSizeStaticModule_basic",
     "ArgmaxKeepdimModule_basic",
+    "AtenInstanceNormDynamicModule_basic",
     # TODO: The values are extremely close to the golden values, but the test fails because of strict rtol/atol.
     "AtenInstanceNormModuleFp16_basic",
     "AtenIntMM_basic",
@@ -4049,6 +4152,7 @@ ONNX_TOSA_XFAIL_SET = {
     "ReduceAminmaxAllDims_basic",
     "ReduceAminmaxSingleDim_basic",
     "ReduceAnyDimFloatModule_basic",
+    "RemainderIntModule_basic",
     "RenormModuleFloat16_basic",
     "RenormModuleFloat32DynamicDims_basic",
     "RenormModuleFloat32NegativeDim_basic",
@@ -4133,6 +4237,16 @@ ONNX_TOSA_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFloatScalarModule_basic",
     "AtenIntBoolOpConstFalseModule_basic",
     "AtenIntBoolOpConstTrueModule_basic",
@@ -4226,6 +4340,7 @@ ONNX_TOSA_XFAIL_SET = {
     "CollapseRank1DynamicModule_basic",
     "CollapseStaticModule_basic",
     "ConstantBoolParameterModule_basic",
+    "ConstantPadNdEmptyDimModule_basic",
     "ConstantPadNdNegativeModule_basic",
     "ConstantPadNdNegativeModule_positiveAmount",
     "ContainsIntList_False",
@@ -4539,6 +4654,7 @@ ONNX_TOSA_XFAIL_SET = {
     "IndexSelectDynamicIndexSizeModule_basic",
     "IndexSelectDynamicInputSizeModule_basic",
     "IndexSelectDynamicModulebasic",
+    "IndexSelectDynamicBoundaryIdxModule_basic",
     "IndexTensorDyanmicInputContiguousWithNoneModule_basic",
     "IndexTensorDyanmicInputNonContiguousWithNoneModule_basic",
     "IndexTensorHackedTwinModule3dInput_basic",
@@ -4700,6 +4816,7 @@ ONNX_TOSA_XFAIL_SET = {
     "OnesLikeModule_falsePinMemory",
     "OnesLikeModule_float",
     "OnesLikeModule_int",
+    "PadToMultipleModule_basic",
     "PermuteNegativeIndexModule_basic",
     "PixelShuffleModuleFullDynamic_basic",
     "PixelShuffleModuleSpatiallyDynamic_basic",

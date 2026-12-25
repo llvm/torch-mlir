@@ -74,14 +74,16 @@ Value getOutputDimForConvTransposeOps(OpBuilder &b, Location loc, Value in,
 // the reduction will be stored.
 Value createReductionLinalgGeneric(
     OpBuilder &b, Location loc, const ReductionOpInfo &opInfo, Value initElem,
-    function_ref<void(OpBuilder &, Location, ValueRange)> bodyBuild);
+    function_ref<void(OpBuilder &, Location, ValueRange)> bodyBuild,
+    Operation *sourceOp = nullptr);
 
 // Create a pointwise operation that uses values in `tensorOperands`, such that
 // the element type of the resulting tensor is `resultElementType`.
 Value createElementwiseLinalgGeneric(
     OpBuilder &b, Location loc, ValueRange tensorOperands,
     Type resultElementType,
-    function_ref<void(OpBuilder &, Location, ValueRange)> bodyBuild);
+    function_ref<void(OpBuilder &, Location, ValueRange)> bodyBuild,
+    Operation *sourceOp = nullptr);
 
 // Broadcasts input tensor based on the broadcastToShape.
 LogicalResult broadcastToGivenShape(Operation *op, PatternRewriter &rewriter,
@@ -95,9 +97,13 @@ LogicalResult broadcastToGivenShape(Operation *op, PatternRewriter &rewriter,
 // <?x?xf32>
 Value removeSizeInformation(OpBuilder &b, Location loc, Value tensor);
 
-// Converts a tensor' element type to the specified `elementType`.
-Value convertTensorToElementType(OpBuilder &b, Location loc, Value tensor,
-                                 Type elementType);
+// Converts a tensor' element type to the specified `elementType`. The
+// original torch dtypes give the signedness of signless integer types, as in
+// `convertScalarToDtype`.
+Value convertTensorToElementType(
+    OpBuilder &b, Location loc, Value tensor, Type elementType,
+    std::optional<Type> srcOriginalDtype = std::nullopt,
+    std::optional<Type> dstOriginalDtype = std::nullopt);
 
 // Convert a scalar type to the corresponding builtin type in the
 // linalg-on-tensors backend.

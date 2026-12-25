@@ -189,15 +189,15 @@ func.func @matmul_integer_to_float_qparam_lengths_mismatch(
 func.func @matmul_integer_to_float_bias_dtype(
     %a: !torch.vtensor<[4,3],si8>,
     %b: !torch.vtensor<[3,5],ui8>,
-    %as: !torch.vtensor<[],f32>,
-    %bs: !torch.vtensor<[],f32>,
-    %bias: !torch.vtensor<[5],si32>
-    ) -> !torch.vtensor<[4,5],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+    %as: !torch.vtensor<[],f16>,
+    %bs: !torch.vtensor<[],f16>,
+    %bias: !torch.vtensor<[5],f32>
+    ) -> !torch.vtensor<[4,5],f16> attributes {torch.onnx_meta.opset_version = 17 : si64} {
   %none = torch.constant.none
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
   %0 = torch.operator "onnx.MatMulIntegerToFloat"(%a, %b, %as, %bs, %none, %none, %bias)
-      : (!torch.vtensor<[4,3],si8>, !torch.vtensor<[3,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],f32>, !torch.none, !torch.none, !torch.vtensor<[5],si32>) -> !torch.vtensor<[4,5],f32>
-  return %0 : !torch.vtensor<[4,5],f32>
+      : (!torch.vtensor<[4,3],si8>, !torch.vtensor<[3,5],ui8>, !torch.vtensor<[],f16>, !torch.vtensor<[],f16>, !torch.none, !torch.none, !torch.vtensor<[5],f32>) -> !torch.vtensor<[4,5],f16>
+  return %0 : !torch.vtensor<[4,5],f16>
 }
 
 // -----
@@ -240,13 +240,13 @@ func.func @matmul_integer_to_float_bias_length(
 func.func @matmul_integer_to_float_result_dtype(
     %a: !torch.vtensor<[4,3],si8>,
     %b: !torch.vtensor<[3,5],ui8>,
-    %as: !torch.vtensor<[],f32>,
-    %bs: !torch.vtensor<[],f32>
-    ) -> !torch.vtensor<[4,5],f16> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+    %as: !torch.vtensor<[],bf16>,
+    %bs: !torch.vtensor<[],bf16>
+    ) -> !torch.vtensor<[4,5],bf16> attributes {torch.onnx_meta.opset_version = 17 : si64} {
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
   %0 = torch.operator "onnx.MatMulIntegerToFloat"(%a, %b, %as, %bs)
-      : (!torch.vtensor<[4,3],si8>, !torch.vtensor<[3,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],f32>) -> !torch.vtensor<[4,5],f16>
-  return %0 : !torch.vtensor<[4,5],f16>
+      : (!torch.vtensor<[4,3],si8>, !torch.vtensor<[3,5],ui8>, !torch.vtensor<[],bf16>, !torch.vtensor<[],bf16>) -> !torch.vtensor<[4,5],bf16>
+  return %0 : !torch.vtensor<[4,5],bf16>
 }
 
 // -----

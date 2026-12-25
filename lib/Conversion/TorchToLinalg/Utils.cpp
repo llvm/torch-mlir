@@ -12,6 +12,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "torch-mlir/Conversion/TorchToLinalg/Utils.h"
 #include "torch-mlir/Conversion/Utils/Utils.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -209,7 +210,8 @@ Value torch_to_linalg::getOutputDimForConvTransposeOps(
 
 Value torch_to_linalg::createReductionLinalgGeneric(
     OpBuilder &b, Location loc, const ReductionOpInfo &opInfo, Value initElem,
-    function_ref<void(OpBuilder &, Location, ValueRange)> bodyBuild) {
+    function_ref<void(OpBuilder &, Location, ValueRange)> bodyBuild,
+    Operation *sourceOp) {
   auto inputType = cast<RankedTensorType>(opInfo.tensorOperand.getType());
 
   // Get the result shape by obtaining the size of each
@@ -255,17 +257,18 @@ Value torch_to_linalg::createReductionLinalgGeneric(
   Value accumulator =
       createInitTensor(b, loc, resultShape, initElem.getType(), initElem);
 
-  return linalg::GenericOp::create(
-             b, loc, /*resultTensorTypes=*/accumulator.getType(),
-             /*inputs=*/opInfo.tensorOperand,
-             /*outputs=*/accumulator, indexingMaps, iteratorTypes, bodyBuild)
-      .getResult(0);
+  auto genericOp = linalg::GenericOp::create(
+      b, loc, /*resultTensorTypes=*/accumulator.getType(),
+      /*inputs=*/opInfo.tensorOperand,
+      /*outputs=*/accumulator, indexingMaps, iteratorTypes, bodyBuild);
+  return genericOp.getResult(0);
 }
 
 Value torch_to_linalg::createElementwiseLinalgGeneric(
     OpBuilder &b, Location loc, ValueRange tensorOperands,
     Type resultElementType,
-    function_ref<void(OpBuilder &, Location, ValueRange)> bodyBuild) {
+    function_ref<void(OpBuilder &, Location, ValueRange)> bodyBuild,
+    Operation *sourceOp) {
   // The overall error handling strategy here is best viewed by thinking about
   // what happens for a single result dimension. This loop not structured that
   // way because it is hard to create the affine maps for each operand unless
@@ -386,12 +389,12 @@ Value torch_to_linalg::createElementwiseLinalgGeneric(
 
   Value initTensor = tensor::EmptyOp::create(
       b, loc, getAsOpFoldResult(resultShape), resultElementType);
-  return linalg::GenericOp::create(b, loc,
-                                   /*resultTensorTypes=*/initTensor.getType(),
-                                   /*inputs=*/tensorOperands,
-                                   /*outputs=*/initTensor, indexingMaps,
-                                   iteratorTypes, bodyBuild)
-      .getResult(0);
+  auto genericOp = linalg::GenericOp::create(
+      b, loc,
+      /*resultTensorTypes=*/initTensor.getType(),
+      /*inputs=*/tensorOperands,
+      /*outputs=*/initTensor, indexingMaps, iteratorTypes, bodyBuild);
+  return genericOp.getResult(0);
 }
 
 // Broadcasts input tensor based on the broadcastToShape.
@@ -628,13 +631,14 @@ Value torch_to_linalg::removeSizeInformation(OpBuilder &b, Location loc,
       b, loc, tensorType.clone(makeShapeLLVMCompatible(unknownSizes)), tensor);
 }
 
-Value torch_to_linalg::convertTensorToElementType(OpBuilder &b, Location loc,
-                                                  Value tensor,
-                                                  Type elementType) {
+Value torch_to_linalg::convertTensorToElementType(
+    OpBuilder &b, Location loc, Value tensor, Type elementType,
+    std::optional<Type> srcOriginalDtype,
+    std::optional<Type> dstOriginalDtype) {
   auto dtypePromoteBody = [&](OpBuilder &builder, Location loc,
                               ValueRange payloadArgs) {
-    Value elem =
-        convertScalarToDtype(builder, loc, payloadArgs[0], elementType);
+    Value elem = convertScalarToDtype(builder, loc, payloadArgs[0], elementType,
+                                      srcOriginalDtype, dstOriginalDtype);
     linalg::YieldOp::create(builder, loc, elem);
   };
   return torch_to_linalg::createElementwiseLinalgGeneric(
@@ -690,39 +694,27 @@ LogicalResult torch_to_linalg::permuteTensor(Operation *op,
     return success();
   }
 
-  // Check if the dimensions are a valid constants.
+  // `dimensions` needs one in-range entry per input dimension.
   int64_t numDimensions = dimensions.size();
   if (inputRank != numDimensions)
     return rewriter.notifyMatchFailure(
         op, "size of `dims` must be equal to the rank of the input");
-  for (uint32_t i = 0; i < numDimensions; i++) {
-    if (dimensions[i] < 0)
-      dimensions[i] = toPositiveDim(dimensions[i], inputRank);
-    if (!isValidDim(dimensions[i], inputRank))
+  for (int64_t &dim : dimensions) {
+    dim = toPositiveDim(dim, inputRank);
+    if (!isValidDim(dim, inputRank))
       return rewriter.notifyMatchFailure(op, "dimension out of range");
   }
 
-  // Check if dimensions are in the original order (no permutation needed).
-  bool isIdentityPermutation = true;
-  for (uint32_t i = 0; i < numDimensions; i++) {
-    if (dimensions[i] != static_cast<int64_t>(i)) {
-      isIdentityPermutation = false;
-      break;
-    }
-  }
-
   // If no permutation is needed, return the input as result.
-  if (isIdentityPermutation) {
+  if (isIdentityPermutation(dimensions)) {
     result = input;
     return success();
   }
 
-  SmallVector<Value> outputDims;
-  for (uint32_t i = 0; i < inputRank; i++)
-    outputDims.push_back(getDimOp(rewriter, loc, input, dimensions[i]));
-
-  Value outVector = tensor::EmptyOp::create(
-      rewriter, loc, getAsOpFoldResult(outputDims), elementType);
+  SmallVector<OpFoldResult> outputSizes =
+      applyPermutation(tensor::getMixedSizes(rewriter, loc, input), dimensions);
+  Value outVector =
+      tensor::EmptyOp::create(rewriter, loc, outputSizes, elementType);
 
   result =
       linalg::TransposeOp::create(rewriter, loc, input, outVector, dimensions)

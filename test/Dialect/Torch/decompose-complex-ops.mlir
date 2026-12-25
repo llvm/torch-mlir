@@ -1434,6 +1434,187 @@ func.func @instance_norm_fp16(%arg0: !torch.vtensor<[1,2,4,4],f16>, %arg1: !torc
 
 // -----
 
+// The mean and the variance divide by the runtime spatial size, and the
+// weight and bias broadcast to the runtime input shape.
+// CHECK-LABEL:  func.func @instance_norm_dynamic_spatial(
+// CHECK-SAME:          %[[INPUT:.*]]: !torch.vtensor<[1,2,?,?],f32>, %[[WEIGHT:.*]]: !torch.vtensor<[2],f32>, %[[BIAS:.*]]: !torch.vtensor<[2],f32>)
+// CHECK-DAG:      %[[C0:.*]] = torch.constant.int 0
+// CHECK-DAG:      %[[C1:.*]] = torch.constant.int 1
+// CHECK-DAG:      %[[C2:.*]] = torch.constant.int 2
+// CHECK-DAG:      %[[C3:.*]] = torch.constant.int 3
+// CHECK-DAG:      %[[NONE:.*]] = torch.constant.none
+// CHECK-DAG:      %[[TRUE:.*]] = torch.constant.bool true
+// CHECK-DAG:      %[[EPS:.*]] = torch.constant.float 1.000000e-05
+// CHECK:          %[[DIMS:.*]] = torch.prim.ListConstruct %[[C2]], %[[C3]] :
+// CHECK:          %[[MEAN_SUM:.*]] = torch.aten.sum.dim_IntList %[[INPUT]], %[[DIMS]], %[[TRUE]], %[[NONE]] :
+// CHECK:          %[[MEAN_H:.*]] = torch.aten.size.int %[[INPUT]], %[[C2]] :
+// CHECK:          %[[MEAN_W:.*]] = torch.aten.size.int %[[INPUT]], %[[C3]] :
+// CHECK:          %[[MEAN_HW:.*]] = torch.aten.mul.int %[[MEAN_H]], %[[MEAN_W]] :
+// CHECK:          %[[MEAN:.*]] = torch.aten.div.Scalar %[[MEAN_SUM]], %[[MEAN_HW]] :
+// CHECK:          %[[MEAN_BC_H:.*]] = torch.aten.size.int %[[INPUT]], %[[C2]] :
+// CHECK:          %[[MEAN_BC_W:.*]] = torch.aten.size.int %[[INPUT]], %[[C3]] :
+// CHECK:          %[[MEAN_SHAPE:.*]] = torch.prim.ListConstruct %[[C1]], %[[C2]], %[[MEAN_BC_H]], %[[MEAN_BC_W]] :
+// CHECK:          %[[MEAN_BC:.*]] = torch.aten.broadcast_to %[[MEAN]], %[[MEAN_SHAPE]] :
+// CHECK:          %[[CENTERED:.*]] = torch.aten.sub.Tensor %[[INPUT]], %[[MEAN_BC]], %[[C1]] :
+// CHECK:          %[[SQUARE:.*]] = torch.aten.mul.Tensor %[[CENTERED]], %[[CENTERED]] :
+// CHECK:          %[[VAR_SUM:.*]] = torch.aten.sum.dim_IntList %[[SQUARE]], %[[DIMS]], %[[TRUE]], %[[NONE]] :
+// CHECK:          %[[VAR_H:.*]] = torch.aten.size.int %[[SQUARE]], %[[C2]] :
+// CHECK:          %[[VAR_W:.*]] = torch.aten.size.int %[[SQUARE]], %[[C3]] :
+// CHECK:          %[[VAR_HW:.*]] = torch.aten.mul.int %[[VAR_H]], %[[VAR_W]] :
+// CHECK:          %[[VAR:.*]] = torch.aten.div.Scalar %[[VAR_SUM]], %[[VAR_HW]] :
+// CHECK:          %[[VAR_EPS:.*]] = torch.aten.add.Scalar %[[VAR]], %[[EPS]], %[[C1]] :
+// CHECK:          %[[RSQRT:.*]] = torch.aten.rsqrt %[[VAR_EPS]] :
+// CHECK:          %[[RSQRT_BC_H:.*]] = torch.aten.size.int %[[INPUT]], %[[C2]] :
+// CHECK:          %[[RSQRT_BC_W:.*]] = torch.aten.size.int %[[INPUT]], %[[C3]] :
+// CHECK:          %[[RSQRT_SHAPE:.*]] = torch.prim.ListConstruct %[[C1]], %[[C2]], %[[RSQRT_BC_H]], %[[RSQRT_BC_W]] :
+// CHECK:          %[[RSQRT_BC:.*]] = torch.aten.broadcast_to %[[RSQRT]], %[[RSQRT_SHAPE]] :
+// CHECK:          %[[NORM:.*]] = torch.aten.mul.Tensor %[[CENTERED]], %[[RSQRT_BC]] :
+// CHECK:          %[[W_U0:.*]] = torch.aten.unsqueeze %[[WEIGHT]], %[[C0]] :
+// CHECK:          %[[W_U1:.*]] = torch.aten.unsqueeze %[[W_U0]], %[[C2]] :
+// CHECK:          %[[W_U2:.*]] = torch.aten.unsqueeze %[[W_U1]], %[[C3]] : !torch.vtensor<[1,2,1],f32>, !torch.int -> !torch.vtensor<[1,2,1,1],f32>
+// CHECK:          %[[W_BC_H:.*]] = torch.aten.size.int %[[INPUT]], %[[C2]] :
+// CHECK:          %[[W_BC_W:.*]] = torch.aten.size.int %[[INPUT]], %[[C3]] :
+// CHECK:          %[[W_SHAPE:.*]] = torch.prim.ListConstruct %[[C1]], %[[C2]], %[[W_BC_H]], %[[W_BC_W]] :
+// CHECK:          %[[WEIGHT_BC:.*]] = torch.aten.broadcast_to %[[W_U2]], %[[W_SHAPE]] :
+// CHECK:          %[[B_U0:.*]] = torch.aten.unsqueeze %[[BIAS]], %[[C0]] :
+// CHECK:          %[[B_U1:.*]] = torch.aten.unsqueeze %[[B_U0]], %[[C2]] :
+// CHECK:          %[[B_U2:.*]] = torch.aten.unsqueeze %[[B_U1]], %[[C3]] : !torch.vtensor<[1,2,1],f32>, !torch.int -> !torch.vtensor<[1,2,1,1],f32>
+// CHECK:          %[[B_BC_H:.*]] = torch.aten.size.int %[[INPUT]], %[[C2]] :
+// CHECK:          %[[B_BC_W:.*]] = torch.aten.size.int %[[INPUT]], %[[C3]] :
+// CHECK:          %[[B_SHAPE:.*]] = torch.prim.ListConstruct %[[C1]], %[[C2]], %[[B_BC_H]], %[[B_BC_W]] :
+// CHECK:          %[[BIAS_BC:.*]] = torch.aten.broadcast_to %[[B_U2]], %[[B_SHAPE]] :
+// CHECK:          %[[SCALED:.*]] = torch.aten.mul.Tensor %[[NORM]], %[[WEIGHT_BC]] :
+// CHECK:          %[[BIASED:.*]] = torch.aten.add.Tensor %[[SCALED]], %[[BIAS_BC]], %[[C1]] :
+// CHECK-NEXT:     return %[[BIASED]] : !torch.vtensor<[1,2,?,?],f32>
+func.func @instance_norm_dynamic_spatial(%arg0: !torch.vtensor<[1,2,?,?],f32>, %arg1: !torch.vtensor<[2],f32>, %arg2: !torch.vtensor<[2],f32>) -> !torch.vtensor<[1,2,?,?],f32> {
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %eps = torch.constant.float 1.000000e-05
+  %mom = torch.constant.float 0.000000e+00
+  %0 = torch.aten.instance_norm %arg0, %arg1, %arg2, %none, %none, %true, %mom, %eps, %false : !torch.vtensor<[1,2,?,?],f32>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>, !torch.none, !torch.none, !torch.bool, !torch.float, !torch.float, !torch.bool -> !torch.vtensor<[1,2,?,?],f32>
+  return %0 : !torch.vtensor<[1,2,?,?],f32>
+}
+
+// -----
+
+// InstanceNorm without weight and bias returns the normalized input.
+// CHECK-LABEL:  func.func @instance_norm_without_affine(
+// CHECK:          %[[CENTERED:.*]] = torch.aten.sub.Tensor
+// CHECK:          %[[RSQRT:.*]] = torch.aten.rsqrt
+// CHECK:          %[[RSQRT_BC:.*]] = torch.aten.broadcast_to %[[RSQRT]]
+// CHECK:          %[[NORM:.*]] = torch.aten.mul.Tensor %[[CENTERED]], %[[RSQRT_BC]] :
+// CHECK-NEXT:     return %[[NORM]] : !torch.vtensor<[1,2,4,4],f32>
+func.func @instance_norm_without_affine(%arg0: !torch.vtensor<[1,2,4,4],f32>) -> !torch.vtensor<[1,2,4,4],f32> {
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %eps = torch.constant.float 1.000000e-05
+  %mom = torch.constant.float 0.000000e+00
+  %0 = torch.aten.instance_norm %arg0, %none, %none, %none, %none, %true, %mom, %eps, %false : !torch.vtensor<[1,2,4,4],f32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.bool, !torch.float, !torch.float, !torch.bool -> !torch.vtensor<[1,2,4,4],f32>
+  return %0 : !torch.vtensor<[1,2,4,4],f32>
+}
+
+// -----
+
+// InstanceNorm with use_input_stats=false is batch_norm in inference mode.
+// CHECK-LABEL:  func.func @instance_norm_running_stats(
+// CHECK-SAME:          %[[INPUT:.*]]: !torch.vtensor<[1,2,4,4],f32>, %[[WEIGHT:.*]]: !torch.vtensor<[2],f32>, %[[BIAS:.*]]: !torch.vtensor<[2],f32>, %[[MEAN:.*]]: !torch.vtensor<[2],f32>, %[[VAR:.*]]: !torch.vtensor<[2],f32>)
+// CHECK-DAG:      %[[C0:.*]] = torch.constant.int 0
+// CHECK-DAG:      %[[C1:.*]] = torch.constant.int 1
+// CHECK-DAG:      %[[C2:.*]] = torch.constant.int 2
+// CHECK-DAG:      %[[C3:.*]] = torch.constant.int 3
+// CHECK-DAG:      %[[EPS:.*]] = torch.constant.float 1.000000e-05
+// CHECK:          %[[MEAN_U0:.*]] = torch.aten.unsqueeze %[[MEAN]], %[[C0]] :
+// CHECK:          %[[MEAN_U1:.*]] = torch.aten.unsqueeze %[[MEAN_U0]], %[[C2]] :
+// CHECK:          %[[MEAN_BC:.*]] = torch.aten.unsqueeze %[[MEAN_U1]], %[[C3]] : !torch.vtensor<[1,2,1],f32>, !torch.int -> !torch.vtensor<[1,2,1,1],f32>
+// CHECK:          %[[VAR_U0:.*]] = torch.aten.unsqueeze %[[VAR]], %[[C0]] :
+// CHECK:          %[[VAR_U1:.*]] = torch.aten.unsqueeze %[[VAR_U0]], %[[C2]] :
+// CHECK:          %[[VAR_BC:.*]] = torch.aten.unsqueeze %[[VAR_U1]], %[[C3]] : !torch.vtensor<[1,2,1],f32>, !torch.int -> !torch.vtensor<[1,2,1,1],f32>
+// CHECK:          %[[VAR_EPS:.*]] = torch.aten.add.Scalar %[[VAR_BC]], %[[EPS]], %[[C1]] :
+// CHECK:          %[[RSQRT:.*]] = torch.aten.rsqrt %[[VAR_EPS]] : !torch.vtensor<[1,2,1,1],f32>
+// CHECK:          %[[CENTERED:.*]] = torch.aten.sub.Tensor %[[INPUT]], %[[MEAN_BC]], %[[C1]] :
+// CHECK:          %[[NORM:.*]] = torch.aten.mul.Tensor %[[CENTERED]], %[[RSQRT]] :
+// CHECK:          %[[W_U0:.*]] = torch.aten.unsqueeze %[[WEIGHT]], %[[C0]] :
+// CHECK:          %[[W_U1:.*]] = torch.aten.unsqueeze %[[W_U0]], %[[C2]] :
+// CHECK:          %[[W_BC:.*]] = torch.aten.unsqueeze %[[W_U1]], %[[C3]] : !torch.vtensor<[1,2,1],f32>, !torch.int -> !torch.vtensor<[1,2,1,1],f32>
+// CHECK:          %[[SCALED:.*]] = torch.aten.mul.Tensor %[[NORM]], %[[W_BC]] :
+// CHECK:          %[[B_U0:.*]] = torch.aten.unsqueeze %[[BIAS]], %[[C0]] :
+// CHECK:          %[[B_U1:.*]] = torch.aten.unsqueeze %[[B_U0]], %[[C2]] :
+// CHECK:          %[[B_BC:.*]] = torch.aten.unsqueeze %[[B_U1]], %[[C3]] : !torch.vtensor<[1,2,1],f32>, !torch.int -> !torch.vtensor<[1,2,1,1],f32>
+// CHECK:          %[[BIASED:.*]] = torch.aten.add.Tensor %[[SCALED]], %[[B_BC]], %[[C1]] :
+// CHECK-NEXT:     return %[[BIASED]] : !torch.vtensor<[1,2,4,4],f32>
+func.func @instance_norm_running_stats(%arg0: !torch.vtensor<[1,2,4,4],f32>, %arg1: !torch.vtensor<[2],f32>, %arg2: !torch.vtensor<[2],f32>, %arg3: !torch.vtensor<[2],f32>, %arg4: !torch.vtensor<[2],f32>) -> !torch.vtensor<[1,2,4,4],f32> {
+  %false = torch.constant.bool false
+  %eps = torch.constant.float 1.000000e-05
+  %mom = torch.constant.float 1.000000e-01
+  %0 = torch.aten.instance_norm %arg0, %arg1, %arg2, %arg3, %arg4, %false, %mom, %eps, %false : !torch.vtensor<[1,2,4,4],f32>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>, !torch.vtensor<[2],f32>, !torch.bool, !torch.float, !torch.float, !torch.bool -> !torch.vtensor<[1,2,4,4],f32>
+  return %0 : !torch.vtensor<[1,2,4,4],f32>
+}
+
+// -----
+
+// InstanceNorm of an input without sizes is not decomposed.
+// CHECK-LABEL:  func.func @instance_norm_no_decompose_unranked(
+// CHECK:          torch.aten.instance_norm
+func.func @instance_norm_no_decompose_unranked(%arg0: !torch.vtensor<*,f32>) -> !torch.vtensor<*,f32> {
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %eps = torch.constant.float 1.000000e-05
+  %mom = torch.constant.float 0.000000e+00
+  %0 = torch.aten.instance_norm %arg0, %none, %none, %none, %none, %true, %mom, %eps, %false : !torch.vtensor<*,f32>, !torch.none, !torch.none, !torch.none, !torch.none, !torch.bool, !torch.float, !torch.float, !torch.bool -> !torch.vtensor<*,f32>
+  return %0 : !torch.vtensor<*,f32>
+}
+
+// -----
+
+// InstanceNorm with an optional weight is not decomposed.
+// CHECK-LABEL:  func.func @instance_norm_no_decompose_optional_weight(
+// CHECK:          torch.aten.instance_norm
+func.func @instance_norm_no_decompose_optional_weight(%arg0: !torch.vtensor<[1,2,4,4],f32>, %arg1: !torch.vtensor<[2],f32>) -> !torch.vtensor<[1,2,4,4],f32> {
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %eps = torch.constant.float 1.000000e-05
+  %mom = torch.constant.float 0.000000e+00
+  %weight = torch.derefine %arg1 : !torch.vtensor<[2],f32> to !torch.optional<vtensor<[2],f32>>
+  %0 = torch.aten.instance_norm %arg0, %weight, %none, %none, %none, %true, %mom, %eps, %false : !torch.vtensor<[1,2,4,4],f32>, !torch.optional<vtensor<[2],f32>>, !torch.none, !torch.none, !torch.none, !torch.bool, !torch.float, !torch.float, !torch.bool -> !torch.vtensor<[1,2,4,4],f32>
+  return %0 : !torch.vtensor<[1,2,4,4],f32>
+}
+
+// -----
+
+// InstanceNorm with a 0-d weight is not decomposed.
+// CHECK-LABEL:  func.func @instance_norm_no_decompose_0d_weight(
+// CHECK:          torch.aten.instance_norm
+func.func @instance_norm_no_decompose_0d_weight(%arg0: !torch.vtensor<[1,2,4,4],f32>, %arg1: !torch.vtensor<[],f32>) -> !torch.vtensor<[1,2,4,4],f32> {
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %eps = torch.constant.float 1.000000e-05
+  %mom = torch.constant.float 0.000000e+00
+  %0 = torch.aten.instance_norm %arg0, %arg1, %none, %none, %none, %true, %mom, %eps, %false : !torch.vtensor<[1,2,4,4],f32>, !torch.vtensor<[],f32>, !torch.none, !torch.none, !torch.none, !torch.bool, !torch.float, !torch.float, !torch.bool -> !torch.vtensor<[1,2,4,4],f32>
+  return %0 : !torch.vtensor<[1,2,4,4],f32>
+}
+
+// -----
+
+// InstanceNorm with an optional running_mean is not decomposed.
+// CHECK-LABEL:  func.func @instance_norm_no_decompose_optional_running_mean(
+// CHECK:          torch.aten.instance_norm
+func.func @instance_norm_no_decompose_optional_running_mean(%arg0: !torch.vtensor<[1,2,4,4],f32>, %arg1: !torch.vtensor<[2],f32>, %arg2: !torch.vtensor<[2],f32>) -> !torch.vtensor<[1,2,4,4],f32> {
+  %none = torch.constant.none
+  %false = torch.constant.bool false
+  %eps = torch.constant.float 1.000000e-05
+  %mom = torch.constant.float 1.000000e-01
+  %mean = torch.derefine %arg1 : !torch.vtensor<[2],f32> to !torch.optional<vtensor<[2],f32>>
+  %0 = torch.aten.instance_norm %arg0, %none, %none, %mean, %arg2, %false, %mom, %eps, %false : !torch.vtensor<[1,2,4,4],f32>, !torch.none, !torch.none, !torch.optional<vtensor<[2],f32>>, !torch.vtensor<[2],f32>, !torch.bool, !torch.float, !torch.float, !torch.bool -> !torch.vtensor<[1,2,4,4],f32>
+  return %0 : !torch.vtensor<[1,2,4,4],f32>
+}
+
+// -----
+
 // CHECK-LABEL: func @pixel_unshuffle_static
 // CHECK-DAG: %[[C2:.*]] = torch.constant.int 2
 // CHECK-DAG: %[[C0:.*]] = torch.constant.int 0
@@ -1504,6 +1685,91 @@ func.func @torch.aten.broadcast_tensors(%arg0: !torch.vtensor<[1,3],f32>, %arg1:
   %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[1,3],f32>, !torch.vtensor<[2,1],f32>) -> !torch.list<vtensor>
   %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[2,3],f32>>
   return %1 : !torch.list<vtensor<[2,3],f32>>
+}
+
+// -----
+
+// A size of 1 broadcasts to 0.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$empty
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[1,3],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[0,1],f32>
+// CHECK-DAG: %[[INT0:.*]] = torch.constant.int 0
+// CHECK-DAG: %[[INT3:.*]] = torch.constant.int 3
+// CHECK-DAG: %[[TRUE:.*]] = torch.constant.bool true
+// CHECK: torch.runtime.assert %[[TRUE]], "tensors are not broadcast compatible"
+// CHECK: torch.runtime.assert %[[TRUE]], "tensors are not broadcast compatible"
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[INT0]], %[[INT3]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: %[[B0:.*]] = torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[1,3],f32>, !torch.list<int> -> !torch.vtensor<[0,3],f32>
+// CHECK: %[[B1:.*]] = torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[0,1],f32>, !torch.list<int> -> !torch.vtensor<[0,3],f32>
+func.func @torch.aten.broadcast_tensors$empty(%arg0: !torch.vtensor<[1,3],f32>, %arg1: !torch.vtensor<[0,1],f32>) -> !torch.list<vtensor<[0,3], f32>>  {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[1,3],f32>, !torch.vtensor<[0,1],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[0,3],f32>>
+  return %1 : !torch.list<vtensor<[0,3],f32>>
+}
+
+// -----
+
+// A known size other than 1 gives the broadcast size, also after a dynamic size,
+// which must then be that size or 1. The results are more static than the
+// declared type and are cast to it.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$dynamic_then_static
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[?,3],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[5,1],f32>
+// CHECK-DAG: %[[INT5:.*]] = torch.constant.int 5
+// CHECK-DAG: %[[INT1:.*]] = torch.constant.int 1
+// CHECK-DAG: %[[INT3:.*]] = torch.constant.int 3
+// CHECK: %[[SIZE:.*]] = torch.aten.size.int %[[ARG0]]
+// CHECK: torch.aten.eq.int %[[SIZE]], %[[INT5]]
+// CHECK: torch.aten.eq.int %[[SIZE]], %[[INT1]]
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[INT5]], %[[INT3]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: %[[B0:.*]] = torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[?,3],f32>, !torch.list<int> -> !torch.vtensor<[5,3],f32>
+// CHECK: %[[C0:.*]] = torch.tensor_static_info_cast %[[B0]] : !torch.vtensor<[5,3],f32> to !torch.vtensor<[?,3],f32>
+// CHECK: %[[B1:.*]] = torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[5,1],f32>, !torch.list<int> -> !torch.vtensor<[5,3],f32>
+// CHECK: %[[C1:.*]] = torch.tensor_static_info_cast %[[B1]] : !torch.vtensor<[5,3],f32> to !torch.vtensor<[?,3],f32>
+// CHECK: %[[LIST:.*]] = torch.prim.ListConstruct %[[C0]], %[[C1]] : (!torch.vtensor<[?,3],f32>, !torch.vtensor<[?,3],f32>) -> !torch.list<vtensor<[?,3],f32>>
+// CHECK: return %[[LIST]]
+func.func @torch.aten.broadcast_tensors$dynamic_then_static(%arg0: !torch.vtensor<[?,3],f32>, %arg1: !torch.vtensor<[5,1],f32>) -> !torch.list<vtensor<[?,3],f32>> {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[?,3],f32>, !torch.vtensor<[5,1],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[?,3],f32>>
+  return %1 : !torch.list<vtensor<[?,3],f32>>
+}
+
+// -----
+
+// With a known size of 1 the dynamic size gives the broadcast size. With a
+// known size other than 1 that size gives it.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$static_then_dynamic
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[1,5],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[?,?],f32>
+// CHECK-DAG: %[[INT0:.*]] = torch.constant.int 0
+// CHECK-DAG: %[[INT5:.*]] = torch.constant.int 5
+// CHECK: %[[SIZE:.*]] = torch.aten.size.int %[[ARG1]], %[[INT0]]
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[SIZE]], %[[INT5]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[1,5],f32>, !torch.list<int> -> !torch.vtensor<[?,5],f32>
+// CHECK: torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[?,?],f32>, !torch.list<int> -> !torch.vtensor<[?,5],f32>
+func.func @torch.aten.broadcast_tensors$static_then_dynamic(%arg0: !torch.vtensor<[1,5],f32>, %arg1: !torch.vtensor<[?,?],f32>) -> !torch.list<vtensor<[?,5],f32>> {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[1,5],f32>, !torch.vtensor<[?,?],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[?,5],f32>>
+  return %1 : !torch.list<vtensor<[?,5],f32>>
+}
+
+// -----
+
+// The products are more static than the declared type, so the result is cast to
+// it.
+// CHECK-LABEL: func.func @torch.aten._trilinear$dynamic_then_static
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[?,3],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[5,3],f32>
+// CHECK-SAME: %[[ARG2:.*]]: !torch.vtensor<[1,3],f32>
+// CHECK: %[[MUL0:.*]] = torch.aten.mul.Tensor %[[ARG0]], %[[ARG1]] : !torch.vtensor<[?,3],f32>, !torch.vtensor<[5,3],f32> -> !torch.vtensor<[5,3],f32>
+// CHECK: %[[MUL1:.*]] = torch.aten.mul.Tensor %[[MUL0]], %[[ARG2]] : !torch.vtensor<[5,3],f32>, !torch.vtensor<[1,3],f32> -> !torch.vtensor<[5,3],f32>
+// CHECK: %[[CAST:.*]] = torch.tensor_static_info_cast %[[MUL1]] : !torch.vtensor<[5,3],f32> to !torch.vtensor<[?,3],f32>
+// CHECK: return %[[CAST]]
+func.func @torch.aten._trilinear$dynamic_then_static(%arg0: !torch.vtensor<[?,3],f32>, %arg1: !torch.vtensor<[5,3],f32>, %arg2: !torch.vtensor<[1,3],f32>) -> !torch.vtensor<[?,3],f32> {
+  %none = torch.prim.ListConstruct : () -> !torch.list<int>
+  %int1 = torch.constant.int 1
+  %0 = torch.aten._trilinear %arg0, %arg1, %arg2, %none, %none, %none, %none, %int1 : !torch.vtensor<[?,3],f32>, !torch.vtensor<[5,3],f32>, !torch.vtensor<[1,3],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.int -> !torch.vtensor<[?,3],f32>
+  return %0 : !torch.vtensor<[?,3],f32>
 }
 
 // -----
@@ -2439,4 +2705,429 @@ func.func @masked_scatter_dynamic(%self: !torch.vtensor<[1,3],f32>, %mask: !torc
 func.func @masked_scatter_static_source(%self: !torch.vtensor<[2,3],f32>, %mask: !torch.vtensor<[2,3],i1>, %source: !torch.vtensor<[4],f32>) -> !torch.vtensor<[2,3],f32> {
   %0 = torch.aten.masked_scatter %self, %mask, %source : !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],i1>, !torch.vtensor<[4],f32> -> !torch.vtensor<[2,3],f32>
   return %0 : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// The FX importer types the result list without sizes, so the slice types come
+// from `self`. A symbolic size makes `dim` unknown, even for a static `self`.
+// CHECK-LABEL:  func.func @split_with_sizes_untyped_list(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>, %[[SIZE:[^:]+]]: !torch.int)
+// CHECK-DAG:      %[[DIM:.*]] = torch.constant.int -1
+// CHECK-DAG:      %[[C0:.*]] = torch.constant.int 0
+// CHECK-DAG:      %[[C1:.*]] = torch.constant.int 1
+// CHECK-DAG:      %[[C2:.*]] = torch.constant.int 2
+// CHECK-DAG:      %[[C5:.*]] = torch.constant.int 5
+// CHECK:          %[[FIRST:.*]] = torch.aten.slice.Tensor %[[SELF]], %[[DIM]], %[[C0]], %[[C2]], %[[C1]] : {{.*}} -> !torch.vtensor<[3,2],f32>
+// CHECK:          %[[END:.*]] = torch.aten.add.int %[[C2]], %[[SIZE]]
+// CHECK:          %[[SECOND:.*]] = torch.aten.slice.Tensor %[[SELF]], %[[DIM]], %[[C2]], %[[END]], %[[C1]] : {{.*}} -> !torch.vtensor<[3,?],f32>
+// CHECK:          %[[MATCH:.*]] = torch.aten.eq.int %[[END]], %[[C5]]
+// CHECK:          torch.runtime.assert %[[MATCH]], "split dim must be sum of split_sizes"
+// CHECK:          torch.prim.ListConstruct %[[FIRST]], %[[SECOND]] : (!torch.vtensor<[3,2],f32>, !torch.vtensor<[3,?],f32>) -> !torch.list<vtensor>
+func.func @split_with_sizes_untyped_list(%arg0: !torch.vtensor<[3,5],f32>, %arg1: !torch.int) -> !torch.list<vtensor> {
+  %int-1 = torch.constant.int -1
+  %int2 = torch.constant.int 2
+  %0 = torch.prim.ListConstruct %int2, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.split_with_sizes %arg0, %0, %int-1 : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.int -> !torch.list<vtensor>
+  return %1 : !torch.list<vtensor>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @split_with_sizes_invalid_dim(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,?],f32>, %[[SIZE:[^:]+]]: !torch.int)
+// CHECK:          %[[C2:.*]] = torch.constant.int 2{{$}}
+// CHECK:          %[[SIZES:.*]] = torch.prim.ListConstruct %[[C2]], %[[SIZE]]
+// CHECK:          %[[SPLIT:.*]] = torch.aten.split_with_sizes %[[SELF]], %[[SIZES]], %[[C2]] : !torch.vtensor<[3,?],f32>, !torch.list<int>, !torch.int -> !torch.list<vtensor>
+// CHECK-NEXT:     return %[[SPLIT]]
+func.func @split_with_sizes_invalid_dim(%arg0: !torch.vtensor<[3,?],f32>, %arg1: !torch.int) -> !torch.list<vtensor> {
+  %int2 = torch.constant.int 2
+  %0 = torch.prim.ListConstruct %int2, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.split_with_sizes %arg0, %0, %int2 : !torch.vtensor<[3,?],f32>, !torch.list<int>, !torch.int -> !torch.list<vtensor>
+  return %1 : !torch.list<vtensor>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @split_with_sizes_negative_size(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,?],f32>, %[[SIZE:[^:]+]]: !torch.int)
+// CHECK-DAG:      %[[DIM:.*]] = torch.constant.int -1{{$}}
+// CHECK-DAG:      %[[NEG:.*]] = torch.constant.int -2{{$}}
+// CHECK:          %[[SIZES:.*]] = torch.prim.ListConstruct %[[NEG]], %[[SIZE]]
+// CHECK:          %[[SPLIT:.*]] = torch.aten.split_with_sizes %[[SELF]], %[[SIZES]], %[[DIM]] : !torch.vtensor<[3,?],f32>, !torch.list<int>, !torch.int -> !torch.list<vtensor>
+// CHECK-NEXT:     return %[[SPLIT]]
+func.func @split_with_sizes_negative_size(%arg0: !torch.vtensor<[3,?],f32>, %arg1: !torch.int) -> !torch.list<vtensor> {
+  %int-1 = torch.constant.int -1
+  %int-2 = torch.constant.int -2
+  %0 = torch.prim.ListConstruct %int-2, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.split_with_sizes %arg0, %0, %int-1 : !torch.vtensor<[3,?],f32>, !torch.list<int>, !torch.int -> !torch.list<vtensor>
+  return %1 : !torch.list<vtensor>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @pad_circular_trailing_zero_pads(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK-DAG:      %[[NONE:.*]] = torch.constant.none
+// CHECK-DAG:      %[[ONE:.*]] = torch.constant.int 1
+// CHECK-DAG:      %[[NEG1:.*]] = torch.constant.int -1
+// CHECK-DAG:      %[[ZERO:.*]] = torch.constant.int 0
+// CHECK-DAG:      %[[TWO:.*]] = torch.constant.int 2
+// CHECK:          %[[LEFT:.*]] = torch.aten.slice.Tensor %[[SELF]], %[[ONE]], %[[NEG1]], %[[NONE]], %[[ONE]] : !torch.vtensor<[3,5],f32>, !torch.int, !torch.int, !torch.none, !torch.int -> !torch.vtensor<[3,1],f32>
+// CHECK:          %[[RIGHT:.*]] = torch.aten.slice.Tensor %[[SELF]], %[[ONE]], %[[ZERO]], %[[TWO]], %[[ONE]] : !torch.vtensor<[3,5],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,2],f32>
+// CHECK:          %[[LIST:.*]] = torch.prim.ListConstruct %[[LEFT]], %[[SELF]], %[[RIGHT]] : (!torch.vtensor<[3,1],f32>, !torch.vtensor<[3,5],f32>, !torch.vtensor<[3,2],f32>) -> !torch.list<vtensor<[3,?],f32>>
+// CHECK:          %[[CAT:.*]] = torch.aten.cat %[[LIST]], %[[ONE]] : !torch.list<vtensor<[3,?],f32>>, !torch.int -> !torch.vtensor<[3,8],f32>
+// CHECK:          return %[[CAT]]
+func.func @pad_circular_trailing_zero_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,8],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int1, %int2, %int0, %int0 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,8],f32>
+  return %1 : !torch.vtensor<[3,8],f32>
+}
+
+// -----
+
+// The last dim is padded first, then the dim before it. A zero pad adds no
+// slice.
+// CHECK-LABEL:  func.func @pad_circular_2d(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[2,3,4],f32>)
+// CHECK:          %[[L2:.*]] = torch.aten.slice.Tensor %[[SELF]], {{.*}} -> !torch.vtensor<[2,3,1],f32>
+// CHECK:          %[[R2:.*]] = torch.aten.slice.Tensor %[[SELF]], {{.*}} -> !torch.vtensor<[2,3,1],f32>
+// CHECK:          %[[LIST2:.*]] = torch.prim.ListConstruct %[[L2]], %[[SELF]], %[[R2]]
+// CHECK:          %[[CAT2:.*]] = torch.aten.cat %[[LIST2]], {{.*}} -> !torch.vtensor<[2,3,6],f32>
+// CHECK:          %[[L1:.*]] = torch.aten.slice.Tensor %[[CAT2]], {{.*}} -> !torch.vtensor<[2,2,6],f32>
+// CHECK-NOT:      torch.aten.slice.Tensor
+// CHECK:          %[[LIST1:.*]] = torch.prim.ListConstruct %[[L1]], %[[CAT2]] :
+// CHECK:          %[[CAT1:.*]] = torch.aten.cat %[[LIST1]], {{.*}} -> !torch.vtensor<[2,5,6],f32>
+// CHECK:          return %[[CAT1]]
+func.func @pad_circular_2d(%arg0: !torch.vtensor<[2,3,4],f32>) -> !torch.vtensor<[2,5,6],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int1, %int1, %int2, %int0 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[2,3,4],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[2,5,6],f32>
+  return %1 : !torch.vtensor<[2,5,6],f32>
+}
+
+// -----
+
+// Circular mode wraps at most once, so a pad larger than the dim is not
+// decomposed. The trailing (0, 0) pair must not be trimmed either: the op
+// must be left unchanged.
+// CHECK-LABEL:  func.func @pad_circular_pad_larger_than_dim(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK:          %[[PADS:.*]] = torch.prim.ListConstruct
+// CHECK:          %[[PAD:.*]] = torch.aten.pad %[[SELF]], %[[PADS]]
+// CHECK-NEXT:     return %[[PAD]]
+func.func @pad_circular_pad_larger_than_dim(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,11],f32> {
+  %int0 = torch.constant.int 0
+  %int6 = torch.constant.int 6
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int6, %int0, %int0, %int0 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,11],f32>
+  return %1 : !torch.vtensor<[3,11],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @pad_circular_non_constant_pads(
+// CHECK:          torch.aten.pad
+// CHECK-NOT:      torch.aten.cat
+func.func @pad_circular_non_constant_pads(%arg0: !torch.vtensor<[3,5],f32>, %arg1: !torch.int) -> !torch.vtensor<[3,?],f32> {
+  %int1 = torch.constant.int 1
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %arg1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,?],f32>
+  return %1 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
+
+// After trimming the trailing (0, 0) pair, four dims are still padded, which
+// reflect mode does not support. The op must be left unchanged.
+// CHECK-LABEL:  func.func @pad_reflect_trailing_zero_pads_4d(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[2,3,4,5,6],f32>)
+// CHECK:          %[[PADS:.*]] = torch.prim.ListConstruct
+// CHECK:          %[[PAD:.*]] = torch.aten.pad %[[SELF]], %[[PADS]]
+// CHECK-NEXT:     return %[[PAD]]
+func.func @pad_reflect_trailing_zero_pads_4d(%arg0: !torch.vtensor<[2,3,4,5,6],f32>) -> !torch.vtensor<[2,5,6,7,8],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %str = torch.constant.str "reflect"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int1, %int1, %int1, %int1, %int1, %int1, %int1, %int1, %int0, %int0 : (!torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[2,3,4,5,6],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[2,5,6,7,8],f32>
+  return %1 : !torch.vtensor<[2,5,6,7,8],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @pad_reflect_trailing_zero_pads_3d(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[2,3,4,5],f32>)
+// CHECK:          %[[PADS:.*]] = torch.prim.ListConstruct %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : (!torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+// CHECK:          %[[PAD:.*]] = torch.aten.reflection_pad3d %[[SELF]], %[[PADS]]
+// CHECK-NEXT:     return %[[PAD]]
+func.func @pad_reflect_trailing_zero_pads_3d(%arg0: !torch.vtensor<[2,3,4,5],f32>) -> !torch.vtensor<[2,5,6,7],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %str = torch.constant.str "reflect"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int1, %int1, %int1, %int1, %int1, %int1, %int0, %int0 : (!torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[2,3,4,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[2,5,6,7],f32>
+  return %1 : !torch.vtensor<[2,5,6,7],f32>
+}
+
+// -----
+
+// Every pad is zero, so the pad is removed. The result type is less refined
+// than the input type, so a static info cast keeps the types consistent.
+// CHECK-LABEL:  func.func @pad_reflect_all_zero_pads(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK-NOT:      torch.aten.pad
+// CHECK:          %[[CAST:.*]] = torch.tensor_static_info_cast %[[SELF]] : !torch.vtensor<[3,5],f32> to !torch.vtensor<[?,?],f32>
+// CHECK-NEXT:     return %[[CAST]]
+func.func @pad_reflect_all_zero_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[?,?],f32> {
+  %int0 = torch.constant.int 0
+  %str = torch.constant.str "reflect"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int0, %int0, %int0, %int0 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[?,?],f32>
+  return %1 : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// Only the leading pads are constant, so circular mode is not decomposed.
+// CHECK-LABEL:  func.func @pad_circular_partially_constant_pads(
+// CHECK:          torch.aten.pad
+// CHECK-NOT:      torch.aten.cat
+func.func @pad_circular_partially_constant_pads(%arg0: !torch.vtensor<[3,5],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,?],f32> {
+  %int1 = torch.constant.int 1
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int1, %int1, %arg1, %arg1 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[?,?],f32>
+  return %1 : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// A negative pad crops the dim, and the positive pad then wraps the cropped
+// dim.
+// CHECK-LABEL:  func.func @pad_circular_negative_pads(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK:          %[[CROP:.*]] = torch.aten.slice.Tensor %[[SELF]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[3,5],f32>, !torch.int, !torch.int, !torch.none, !torch.int -> !torch.vtensor<[3,4],f32>
+// CHECK:          %[[RIGHT:.*]] = torch.aten.slice.Tensor %[[CROP]], {{.*}} -> !torch.vtensor<[3,2],f32>
+// CHECK:          %[[LIST:.*]] = torch.prim.ListConstruct %[[CROP]], %[[RIGHT]] :
+// CHECK:          %[[CAT:.*]] = torch.aten.cat %[[LIST]], {{.*}} -> !torch.vtensor<[3,6],f32>
+// CHECK:          return %[[CAT]]
+func.func @pad_circular_negative_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,6],f32> {
+  %int-1 = torch.constant.int -1
+  %int2 = torch.constant.int 2
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int-1, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,6],f32>
+  return %1 : !torch.vtensor<[3,6],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @pad_circular_crop_only(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK-DAG:      %[[ONE:.*]] = torch.constant.int 1
+// CHECK-DAG:      %[[NEG1:.*]] = torch.constant.int -1
+// CHECK:          %[[CROP:.*]] = torch.aten.slice.Tensor %[[SELF]], %[[ONE]], %[[ONE]], %[[NEG1]], %[[ONE]] : !torch.vtensor<[3,5],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,3],f32>
+// CHECK-NOT:      torch.aten.cat
+// CHECK:          return %[[CROP]]
+func.func @pad_circular_crop_only(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,3],f32> {
+  %int-1 = torch.constant.int -1
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int-1, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,3],f32>
+  return %1 : !torch.vtensor<[3,3],f32>
+}
+
+// -----
+
+// After cropping one element, the dim has size 4, and a pad of 5 would wrap
+// more than once.
+// CHECK-LABEL:  func.func @pad_circular_pad_larger_than_cropped_dim(
+// CHECK:          torch.aten.pad
+// CHECK-NOT:      torch.aten.cat
+func.func @pad_circular_pad_larger_than_cropped_dim(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,9],f32> {
+  %int-1 = torch.constant.int -1
+  %int5 = torch.constant.int 5
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int5, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,9],f32>
+  return %1 : !torch.vtensor<[3,9],f32>
+}
+
+// -----
+
+// The negative pads would crop six elements from a dim of size 5.
+// CHECK-LABEL:  func.func @pad_circular_crop_larger_than_dim(
+// CHECK:          torch.aten.pad
+// CHECK-NOT:      torch.aten.slice.Tensor
+func.func @pad_circular_crop_larger_than_dim(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,?],f32> {
+  %int-3 = torch.constant.int -3
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int-3, %int-3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,?],f32>
+  return %1 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
+
+// The negative pads crop the whole dim of size 5.
+// CHECK-LABEL:  func.func @pad_circular_crop_equal_to_dim(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK-DAG:      %[[ONE:.*]] = torch.constant.int 1
+// CHECK-DAG:      %[[TWO:.*]] = torch.constant.int 2
+// CHECK-DAG:      %[[NEG3:.*]] = torch.constant.int -3
+// CHECK:          %[[CROP:.*]] = torch.aten.slice.Tensor %[[SELF]], %[[ONE]], %[[TWO]], %[[NEG3]], %[[ONE]] : !torch.vtensor<[3,5],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,0],f32>
+// CHECK-NOT:      torch.aten.cat
+// CHECK-NOT:      torch.aten.pad
+// CHECK:          return %[[CROP]]
+func.func @pad_circular_crop_equal_to_dim(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,0],f32> {
+  %int-2 = torch.constant.int -2
+  %int-3 = torch.constant.int -3
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int-2, %int-3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,0],f32>
+  return %1 : !torch.vtensor<[3,0],f32>
+}
+
+// -----
+
+// The last dim is cropped at the start and wrapped at the end. Dim 1 is
+// then wrapped at the start and cropped at the end, and its slices take
+// the size of the cropped dim.
+// CHECK-LABEL:  func.func @pad_circular_negative_pads_2d(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[1,3,4],f32>)
+// CHECK:          %[[CROP2:.*]] = torch.aten.slice.Tensor %[[SELF]], {{.*}} -> !torch.vtensor<[1,3,3],f32>
+// CHECK:          %[[R2:.*]] = torch.aten.slice.Tensor %[[CROP2]], {{.*}} -> !torch.vtensor<[1,3,2],f32>
+// CHECK:          %[[LIST2:.*]] = torch.prim.ListConstruct %[[CROP2]], %[[R2]] :
+// CHECK:          %[[CAT2:.*]] = torch.aten.cat %[[LIST2]], {{.*}} -> !torch.vtensor<[1,3,5],f32>
+// CHECK:          %[[CROP1:.*]] = torch.aten.slice.Tensor %[[CAT2]], {{.*}} -> !torch.vtensor<[1,2,5],f32>
+// CHECK:          %[[L1:.*]] = torch.aten.slice.Tensor %[[CROP1]], {{.*}} -> !torch.vtensor<[1,1,5],f32>
+// CHECK:          %[[LIST1:.*]] = torch.prim.ListConstruct %[[L1]], %[[CROP1]] :
+// CHECK:          %[[CAT1:.*]] = torch.aten.cat %[[LIST1]], {{.*}} -> !torch.vtensor<[1,3,5],f32>
+// CHECK:          return %[[CAT1]]
+func.func @pad_circular_negative_pads_2d(%arg0: !torch.vtensor<[1,3,4],f32>) -> !torch.vtensor<[1,3,5],f32> {
+  %int-1 = torch.constant.int -1
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int-1, %int2, %int1, %int-1 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[1,3,4],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[1,3,5],f32>
+  return %1 : !torch.vtensor<[1,3,5],f32>
+}
+
+// -----
+
+// The pads cannot be checked against a dynamic dim size, so they are assumed
+// to be valid.
+// CHECK-LABEL:  func.func @pad_circular_dynamic_dim(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,?],f32>)
+// CHECK:          %[[LEFT:.*]] = torch.aten.slice.Tensor %[[SELF]], {{.*}} -> !torch.vtensor<[3,1],f32>
+// CHECK:          %[[RIGHT:.*]] = torch.aten.slice.Tensor %[[SELF]], {{.*}} -> !torch.vtensor<[3,1],f32>
+// CHECK:          %[[LIST:.*]] = torch.prim.ListConstruct %[[LEFT]], %[[SELF]], %[[RIGHT]] :
+// CHECK:          %[[CAT:.*]] = torch.aten.cat %[[LIST]], {{.*}} -> !torch.vtensor<[3,?],f32>
+// CHECK:          return %[[CAT]]
+func.func @pad_circular_dynamic_dim(%arg0: !torch.vtensor<[3,?],f32>) -> !torch.vtensor<[3,?],f32> {
+  %int1 = torch.constant.int 1
+  %str = torch.constant.str "circular"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,?],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,?],f32>
+  return %1 : !torch.vtensor<[3,?],f32>
+}
+
+// -----
+
+// All pads are zero, so the pad is removed.
+// CHECK-LABEL:  func.func @pad_reflect_all_zero_pads(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK-NOT:      torch.aten.pad
+// CHECK:          return %[[SELF]]
+func.func @pad_reflect_all_zero_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,5],f32> {
+  %int0 = torch.constant.int 0
+  %str = torch.constant.str "reflect"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int0, %int0, %int0, %int0 : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,5],f32>
+  return %1 : !torch.vtensor<[3,5],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @pad_reflect_empty_pads(
+// CHECK-SAME:      %[[SELF:[^:]+]]: !torch.vtensor<[3,5],f32>)
+// CHECK-NOT:      torch.aten.pad
+// CHECK:          return %[[SELF]]
+func.func @pad_reflect_empty_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vtensor<[3,5],f32> {
+  %str = torch.constant.str "reflect"
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct  : () -> !torch.list<int>
+  %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,5],f32>
+  return %1 : !torch.vtensor<[3,5],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_no_padding(
+// CHECK:          %[[NONE:.*]] = torch.constant.none
+// CHECK:          torch.aten.embedding_bag.padding_idx {{.*}}, %[[NONE]] :
+// CHECK-SAME:       !torch.bool, !torch.none ->
+func.func @_embedding_bag_no_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %int-1 : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[0],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_padding(
+// CHECK:          %[[PAD:.*]] = torch.constant.int 2
+// CHECK:          torch.aten.embedding_bag.padding_idx {{.*}}, %[[PAD]] :
+// CHECK-SAME:       !torch.bool, !torch.int ->
+func.func @_embedding_bag_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %int2 : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_non_const_padding(
+// CHECK-NOT:      torch.aten.embedding_bag.padding_idx
+// CHECK:          torch.aten._embedding_bag
+// CHECK-NOT:      torch.aten.embedding_bag.padding_idx
+func.func @_embedding_bag_non_const_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>, %padding_idx: !torch.int) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %padding_idx : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
 }

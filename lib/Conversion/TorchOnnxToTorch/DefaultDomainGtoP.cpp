@@ -2576,6 +2576,22 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
                          "and therefore it is not supported for LpPool.");
         }
 
+        // The 1-D path below computes the window sum as avg_pool1d * k, which
+        // needs every window divided by k. With ceil_mode, avg_pool leaves the
+        // last window's overhang out of the divisor. The overhang is at most
+        // stride - 1, so add that much trailing pad and use floor mode. That
+        // gives every ceil_mode window, plus possibly extra ones that are
+        // sliced off below. Putting the overhang on the trailing edge matches
+        // onnxruntime.
+        bool sliceCeilWindows = rank == 3 && ceilMode;
+        if (sliceCeilWindows) {
+          if (!resultType.hasSizes())
+            return rewriter.notifyMatchFailure(
+                binder.op, "1-D LpPool with ceil_mode needs a sized result");
+          padding[1] += strides[0] - 1;
+          ceilMode = 0;
+        }
+
         SmallVector<Value> cstKernel, cstPadding, cstStrides;
         Value cstOne = Torch::ConstantIntOp::create(
             rewriter, binder.getLoc(), rewriter.getI64IntegerAttr(1));
@@ -2591,13 +2607,19 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             rewriter, binder.getLoc(),
             Torch::ListType::get(Torch::IntType::get(binder.op->getContext())),
             cstKernel);
+        // aten.avg_pool2d/3d take one symmetric pad per spatial dim. Collapse
+        // the ONNX [begin..., end...] pads to that form when they allow it.
+        int64_t spatialRank = rank - 2;
+        if (rank > 3 && llvm::equal(ArrayRef(padding).take_front(spatialRank),
+                                    ArrayRef(padding).drop_front(spatialRank)))
+          padding.resize(spatialRank);
         Value paddingList = createConstantIntList(binder, rewriter, padding);
         Value stridesList = createConstantIntList(binder, rewriter, strides);
         Value cstCeilMode =
             Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), ceilMode);
         // onnx lp pool doesn't have countIncludePad attribute but set it to
-        // true so that in 1D case numElements is correctly undoes divison. For
-        // 2D/3D case, division is avoided by divison_override.
+        // true so that in the 1D case numElements undoes the division. For the
+        // 2D/3D case, division is avoided by divisor_override.
         Value cstCountIncludePad =
             Torch::ConstantBoolOp::create(rewriter, binder.getLoc(), true);
         Value pv = Torch::ConstantIntOp::create(
@@ -2610,11 +2632,48 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             rewriter, binder.getLoc(), inputTensorType, abs, pv);
         Value avgPool;
         if (rank == 3) {
+          Torch::ValueTensorType poolType = resultType;
+          if (sliceCeilWindows) {
+            SmallVector<int64_t> poolSizes(resultType.getSizes());
+            int64_t inSize = inputTensorType.getSizes()[2];
+            poolSizes[2] =
+                inSize == Torch::kUnknownSize
+                    ? Torch::kUnknownSize
+                    : (inSize + padding[0] + padding[1] - kernel[0]) /
+                              strides[0] +
+                          1;
+            poolType =
+                cast<Torch::ValueTensorType>(resultType.getWithSizesAndDtype(
+                    poolSizes, resultType.getOptionalDtype()));
+            // With static sizes that already agree there is nothing to slice.
+            sliceCeilWindows =
+                poolSizes[2] == Torch::kUnknownSize || poolType != resultType;
+          }
           avgPool = Torch::AtenAvgPool1dOp::create(
-              rewriter, binder.getLoc(), resultType, pow, kernelSizeList,
+              rewriter, binder.getLoc(), poolType, pow, kernelSizeList,
               stridesList, paddingList, cstCeilMode, cstCountIncludePad);
           avgPool = Torch::AtenMulScalarOp::create(
-              rewriter, binder.getLoc(), resultType, avgPool, numElements);
+              rewriter, binder.getLoc(), poolType, avgPool, numElements);
+          if (sliceCeilWindows) {
+            // ceil_mode keeps only the windows that start before the trailing
+            // pad, ceil((in + pad_begin) / stride) of them. The slice clamps
+            // its end to the pooled size.
+            Location loc = binder.getLoc();
+            auto cstInt = [&](int64_t v) -> Value {
+              return Torch::ConstantIntOp::create(
+                  rewriter, loc, rewriter.getI64IntegerAttr(v));
+            };
+            Value dim = cstInt(2);
+            Value end = Torch::AtenAddIntOp::create(
+                rewriter, loc,
+                Torch::AtenSizeIntOp::create(rewriter, loc, operand, dim),
+                cstInt(padding[0] + strides[0] - 1));
+            end = Torch::AtenFloordivIntOp::create(rewriter, loc, end,
+                                                   cstInt(strides[0]));
+            avgPool = Torch::AtenSliceTensorOp::create(rewriter, loc,
+                                                       resultType, avgPool, dim,
+                                                       cstInt(0), end, cstOne);
+          }
         } else if (rank == 4) {
           avgPool = Torch::AtenAvgPool2dOp::create(
               rewriter, binder.getLoc(), resultType, pow, kernelSizeList,
@@ -3268,24 +3327,25 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
             binder.tensorResultType(resultType)) {
           return failure();
         }
-        if (neg == 0) {
-          // replace all negative infs with 0
-          tensor = Torch::AtenReluOp::create(
-              rewriter, binder.getLoc(),
-              dyn_cast<Torch::ValueTensorType>(tensor.getType()), tensor);
+        if (neg != 0 && pos != 0) {
+          rewriter.replaceOpWithNewOp<Torch::AtenIsinfOp>(binder.op, resultType,
+                                                          tensor);
+        } else if (pos != 0) {
+          rewriter.replaceOpWithNewOp<Torch::AtenIsposinfOp>(
+              binder.op, resultType, tensor);
+        } else if (neg != 0) {
+          rewriter.replaceOpWithNewOp<Torch::AtenIsneginfOp>(
+              binder.op, resultType, tensor);
+        } else {
+          // Neither infinity is detected, so every element is false.
+          Location loc = binder.getLoc();
+          Value dtype = Torch::getDtypeIntValueForType(rewriter, loc,
+                                                       resultType.getDtype());
+          Value none = Torch::ConstantNoneOp::create(rewriter, loc);
+          rewriter.replaceOpWithNewOp<Torch::AtenZerosLikeOp>(
+              binder.op, resultType, tensor, dtype, /*layout=*/none,
+              /*device=*/none, /*pin_memory=*/none, /*memory_format=*/none);
         }
-        if (pos == 0) {
-          // first use neg op to flip positive inf to negative inf. Then relu to
-          // replace all positive infs with 0.
-          Value flip = Torch::AtenNegOp::create(
-              rewriter, binder.getLoc(),
-              dyn_cast<Torch::ValueTensorType>(tensor.getType()), tensor);
-          tensor = Torch::AtenReluOp::create(
-              rewriter, binder.getLoc(),
-              dyn_cast<Torch::ValueTensorType>(flip.getType()), flip);
-        }
-        rewriter.replaceOpWithNewOp<Torch::AtenIsinfOp>(binder.op, resultType,
-                                                        tensor);
         return success();
       });
   patterns.onOp("IsNaN", 9,
@@ -3837,6 +3897,23 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
         // the scores tensor shape in Onnx is [BxCxN] while the
         // torchvision expects it to be of shape [N].
         Value boxes = operands[0], scores = operands[1];
+        auto boxesType = cast<Torch::ValueTensorType>(boxes.getType());
+        auto scoresType = cast<Torch::ValueTensorType>(scores.getType());
+        if (!boxesType.hasSizes() || boxesType.getSizes().size() != 3 ||
+            !scoresType.hasSizes() || scoresType.getSizes().size() != 3)
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected boxes and scores to be rank 3 tensors");
+        int64_t numBoxesBatches = boxesType.getSizes()[0];
+        int64_t numScoresBatches = scoresType.getSizes()[0];
+        int64_t numClasses = scoresType.getSizes()[1];
+        if ((numBoxesBatches != 1 && numBoxesBatches != Torch::kUnknownSize) ||
+            (numScoresBatches != 1 && numScoresBatches != Torch::kUnknownSize))
+          return rewriter.notifyMatchFailure(
+              binder.op, "unimplemented: more than one batch");
+        if (numClasses != 1 && numClasses != Torch::kUnknownSize)
+          return rewriter.notifyMatchFailure(
+              binder.op, "unimplemented: more than one class");
+
         FailureOr<Value> squeezedBoxes =
             Torch::squeezeTensor(rewriter, binder.op, loc, 0, boxes);
         if (failed(squeezedBoxes))
@@ -3900,28 +3977,6 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
                                            tensorList, const1);
         }
 
-        // TODO: Support score_threshold input
-        // Filter out the boxes if the score < score_threshold
-        if (operands.size() == 5) {
-          Value scoreThreshold = Torch::AtenItemOp::create(
-              rewriter, loc, rewriter.getType<Torch::FloatType>(), operands[4]);
-          Value minScores = Torch::AtenMinOp::create(
-              rewriter, loc,
-              Torch::ValueTensorType::get(binder.op->getContext(),
-                                          SmallVector<int64_t>{},
-                                          rewriter.getF32Type()),
-              scores);
-          minScores = Torch::AtenItemOp::create(
-              rewriter, loc, rewriter.getType<Torch::FloatType>(), minScores);
-
-          Value scoresCond = Torch::AtenGeFloatOp::create(
-              rewriter, loc, minScores, scoreThreshold);
-          Torch::RuntimeAssertOp::create(
-              rewriter, loc, scoresCond,
-              rewriter.getStringAttr(
-                  "unimplemented: score_threshold should be <= min(scores)"));
-        }
-
         // Get max_output_boxes_per_class and iou_threshold
         Value cst0 = Torch::ConstantIntOp::create(
             rewriter, loc, rewriter.getI64IntegerAttr(0));
@@ -3941,11 +3996,57 @@ void mlir::torch::onnx_c::populateDefaultDomainGtoP(
               rewriter, loc, rewriter.getType<Torch::IntType>(), operands[2]);
         }
 
+        // Drop the boxes whose score is not greater than score_threshold,
+        // including boxes with a NaN score, before NMS. keptIndices maps the
+        // remaining boxes back to their indices in the input.
+        Value keptIndices;
+        if (operands.size() > 4 &&
+            !isa<Torch::NoneType>(operands[4].getType())) {
+          Value scoreThreshold = Torch::AtenItemOp::create(
+              rewriter, loc, rewriter.getType<Torch::FloatType>(), operands[4]);
+          auto squeezedScoresTy =
+              cast<Torch::ValueTensorType>(scores.getType());
+          Value aboveThreshold = Torch::AtenGtScalarOp::create(
+              rewriter, loc,
+              squeezedScoresTy.getWithSizesAndDtype(
+                  squeezedScoresTy.getOptionalSizes(), rewriter.getI1Type()),
+              scores, scoreThreshold);
+          Type si64Type = rewriter.getIntegerType(64, /*signed=*/true);
+          Value nonzero = Torch::AtenNonzeroOp::create(
+              rewriter, loc,
+              Torch::ValueTensorType::get(
+                  binder.op->getContext(),
+                  SmallVector<int64_t>{Torch::kUnknownSize, 1}, si64Type),
+              aboveThreshold);
+          keptIndices = Torch::AtenSqueezeDimOp::create(
+              rewriter, loc,
+              Torch::ValueTensorType::get(
+                  binder.op->getContext(),
+                  SmallVector<int64_t>{Torch::kUnknownSize}, si64Type),
+              nonzero, cst1);
+          auto squeezedBoxesTy = cast<Torch::ValueTensorType>(boxes.getType());
+          boxes = Torch::AtenIndexSelectOp::create(
+              rewriter, loc,
+              squeezedBoxesTy.getWithSizesAndDtype(
+                  SmallVector<int64_t>{Torch::kUnknownSize, 4},
+                  squeezedBoxesTy.getOptionalDtype()),
+              boxes, cst0, keptIndices);
+          scores = Torch::AtenIndexSelectOp::create(
+              rewriter, loc,
+              squeezedScoresTy.getWithSizesAndDtype(
+                  SmallVector<int64_t>{Torch::kUnknownSize},
+                  squeezedScoresTy.getOptionalDtype()),
+              scores, cst0, keptIndices);
+        }
+
         auto nmsTy = Torch::ValueTensorType::get(
             binder.op->getContext(), SmallVector<int64_t>{-1},
             rewriter.getIntegerType(64, /*signed=*/true));
         Value result = Torch::TorchvisionNmsOp::create(
             rewriter, loc, nmsTy, boxes, scores, iouThreshold);
+        if (keptIndices)
+          result = Torch::AtenIndexSelectOp::create(rewriter, loc, nmsTy,
+                                                    keptIndices, cst0, result);
 
         // Slice the result if numOutputBoxes (N) > max_output_boxes_per_class
         Value numOutputBoxes =

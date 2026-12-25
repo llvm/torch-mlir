@@ -31,7 +31,7 @@ target-version = ['py38']
 # "`project` must contain ['version'] properties".
 
 [tool.cibuildwheel]
-build = "cp310-* cp311-* cp312-*"
+build = "cp311-* cp312-*"
 skip = "*-musllinux* *_i686 *-win32"
 build-frontend = "build[uv]"
 test-requires = ["-r pytorch-requirements.txt"]
@@ -55,7 +55,9 @@ before-all = "brew install ccache ninja"
 environment = { MACOSX_DEPLOYMENT_TARGET = "11.0", TORCH_MLIR_ENABLE_ONLY_MLIR_PYTHON_BINDINGS = "1", TORCH_MLIR_ENABLE_JIT_IR_IMPORTER = "0", TORCH_MLIR_ENABLE_LTC = "0", CMAKE_GENERATOR = "Ninja", CMAKE_C_COMPILER_LAUNCHER = "ccache", CMAKE_CXX_COMPILER_LAUNCHER = "ccache" }
 
 [tool.cibuildwheel.windows]
-before-all = "choco install ccache ninja -y"
+# The MSVC STL on the runner image requires a minimum clang-cl version. Keep
+# the LLVM version in sync with .github/actions/setup-build/action.yml.
+before-all = "choco install ccache ninja -y && choco install llvm --version=22.1.8 --allow-downgrade -y"
 before-build = "pip install delvewheel"
 repair-wheel-command = "delvewheel repair --add-path {project}/build/cmake_build/tools/torch-mlir/python_packages/torch_mlir/torch_mlir/_mlir_libs --add-dll TorchMLIRAggregateCAPI.dll --no-dll \"c10.dll;torch_python.dll;torch_cpu.dll\" -w {dest_dir} {wheel}"
 environment = { CC = "clang-cl", CXX = "clang-cl", CCACHE_SLOPPINESS = "pch_defines,time_macros", CMAKE_DISABLE_PRECOMPILE_HEADERS = "ON", TORCH_MLIR_ENABLE_ONLY_MLIR_PYTHON_BINDINGS = "1", TORCH_MLIR_ENABLE_JIT_IR_IMPORTER = "0", TORCH_MLIR_ENABLE_LTC = "0", CMAKE_GENERATOR = "Ninja", CMAKE_C_COMPILER_LAUNCHER = "ccache", CMAKE_CXX_COMPILER_LAUNCHER = "ccache", TORCH_MLIR_CMAKE_BUILD_DIR = "build/cmake_build" }

@@ -39,4 +39,8 @@ runs:
       run: |
         pip install ninja
         choco install ccache --yes
+        # The MSVC STL on the runner image requires a minimum clang-cl
+        # version. Keep in sync with [tool.cibuildwheel.windows] in
+        # pyproject.toml.
+        choco install llvm --version=22.1.8 --allow-downgrade --yes
       shell: bash
