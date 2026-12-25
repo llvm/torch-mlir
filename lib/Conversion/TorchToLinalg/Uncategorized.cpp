@@ -18,7 +18,9 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "torch-mlir/Conversion/TorchToLinalg/Utils.h"
 #include "torch-mlir/Conversion/Utils/Utils.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -26,6 +28,7 @@
 #include "torch-mlir/Dialect/Torch/Utils/TorchUpstream.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "llvm/ADT/APSInt.h"
+#include "llvm/Support/MathExtras.h"
 #include <numeric>
 #include <optional>
 #include <string>
@@ -171,29 +174,88 @@ static Value createCompareOp(OpBuilder &b, Location loc, OpTy op, Value lhs,
 
   Type lhsDtype = lhs.getType();
   Type rhsDtype = rhs.getType();
-  Type elementalType = cast<BaseTensorType>(op.getSelf().getType()).getDtype();
+  // `lhs` and `rhs` are signless, so integer conversions take their
+  // signedness from the torch dtypes. `other` has no torch dtype when it is a
+  // scalar.
+  Type selfDtype = cast<BaseTensorType>(op.getSelf().getType()).getDtype();
+  std::optional<Type> otherDtype;
+  if (auto otherTensorType = dyn_cast<BaseTensorType>(op.getOther().getType()))
+    otherDtype = otherTensorType.getDtype();
+  Type elementalType = selfDtype;
 
   if (lhsDtype.isIntOrFloat() && rhsDtype.isIntOrFloat()) {
     if (isa<mlir::FloatType>(lhsDtype) && isa<mlir::IntegerType>(rhsDtype)) {
-      rhs = convertScalarToDtype(b, loc, rhs, lhsDtype);
+      rhs = convertScalarToDtype(b, loc, rhs, lhsDtype,
+                                 /*srcOriginalDtype=*/otherDtype);
       elementalType = lhsDtype;
     } else if (isa<mlir::IntegerType>(lhsDtype) &&
                isa<mlir::FloatType>(rhsDtype)) {
-      lhs = convertScalarToDtype(b, loc, lhs, rhsDtype);
+      lhs = convertScalarToDtype(b, loc, lhs, rhsDtype,
+                                 /*srcOriginalDtype=*/selfDtype);
       elementalType = rhsDtype;
     } else {
       // Both are either Integer or Float types, but the bit width might be
       // different.
-      if (lhsDtype.getIntOrFloatBitWidth() > rhsDtype.getIntOrFloatBitWidth()) {
-        rhs = convertScalarToDtype(b, loc, rhs, lhsDtype);
+      auto isZeroRank = [](Value v) {
+        auto type = cast<BaseTensorType>(v.getType());
+        return type.hasSizes() && type.getSizes().empty();
+      };
+      bool selfIsZeroRank = isZeroRank(op.getSelf());
+      bool otherIsZeroRank = otherDtype && isZeroRank(op.getOther());
+      bool bothNonBoolIntegers = isa<mlir::IntegerType>(lhsDtype) &&
+                                 isa<mlir::IntegerType>(rhsDtype) &&
+                                 !lhsDtype.isInteger(1) &&
+                                 !rhsDtype.isInteger(1);
+      // PyTorch casts an integer scalar, or a 0-d integer tensor compared
+      // with a dimensioned one, to the dtype of the other integer operand, so
+      // an out-of-range value wraps. A bool operand is promoted instead.
+      bool otherTakesSelfDtype =
+          bothNonBoolIntegers &&
+          (!otherDtype || (otherIsZeroRank && !selfIsZeroRank));
+      bool selfTakesOtherDtype = bothNonBoolIntegers && otherDtype &&
+                                 selfIsZeroRank && !otherIsZeroRank;
+      unsigned lhsWidth = lhsDtype.getIntOrFloatBitWidth();
+      // PyTorch promotes integers of equal width and different signedness to
+      // the signed type of twice the width.
+      bool promoteToWiderSigned =
+          bothNonBoolIntegers && !otherTakesSelfDtype && !selfTakesOtherDtype &&
+          lhsWidth == rhsDtype.getIntOrFloatBitWidth() &&
+          selfDtype.isUnsignedInteger() != otherDtype->isUnsignedInteger();
+      if (promoteToWiderSigned) {
+        Type wideType = b.getIntegerType(2 * lhsWidth);
+        lhs = convertScalarToDtype(b, loc, lhs, wideType,
+                                   /*srcOriginalDtype=*/selfDtype);
+        rhs = convertScalarToDtype(b, loc, rhs, wideType,
+                                   /*srcOriginalDtype=*/otherDtype);
+        elementalType = b.getIntegerType(2 * lhsWidth, /*isSigned=*/true);
+      } else if (otherTakesSelfDtype ||
+                 (!selfTakesOtherDtype &&
+                  lhsDtype.getIntOrFloatBitWidth() >
+                      rhsDtype.getIntOrFloatBitWidth())) {
+        rhs = convertScalarToDtype(b, loc, rhs, lhsDtype,
+                                   /*srcOriginalDtype=*/otherDtype,
+                                   /*dstOriginalDtype=*/selfDtype);
       } else {
-        lhs = convertScalarToDtype(b, loc, lhs, rhsDtype);
+        lhs = convertScalarToDtype(b, loc, lhs, rhsDtype,
+                                   /*srcOriginalDtype=*/selfDtype,
+                                   /*dstOriginalDtype=*/otherDtype);
+        // Compare in `other`'s dtype. It is at least as wide as `self`'s
+        // unless `self` is a 0-d tensor that takes `other`'s dtype.
+        // A bool tensor compared with an int scalar is compared in the
+        // scalar's signed integer type.
+        if (otherDtype)
+          elementalType = *otherDtype;
+        else if (isa<mlir::IntegerType>(rhsDtype))
+          elementalType = b.getIntegerType(rhsDtype.getIntOrFloatBitWidth(),
+                                           /*isSigned=*/true);
       }
     }
   } else {
     op.emitError("unimplemented: type promotion from tensor to scalar.");
     return nullptr;
   }
+  if (!lhs || !rhs)
+    return nullptr;
 
   if constexpr (is_any_same<OpTy, AtenLtScalarOp, AtenLtTensorOp>()) {
     return createLessThan(b, loc, elementalType, lhs, rhs);
@@ -252,16 +314,33 @@ Value createDivModePayload(OpBuilder &b, Location loc,
   typename OpT::Adaptor adaptor(operands);
   Type dtype = cast<RankedTensorType>(converter->convertType(op.getType()))
                    .getElementType();
-  Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], dtype);
-  Value rhs = convertScalarToDtype(
-      b, loc,
-      std::is_same_v<OpT, AtenDivScalarModeOp> ? operands[1] : payloadArgs[1],
-      dtype);
+  // convertScalarToDtype requires the result dtype for 8-bit destinations.
+  Type resultDtype = cast<BaseTensorType>(op.getType()).getDtype();
+  bool isUnsigned = resultDtype.isUnsignedInteger();
+  Type lhsOriginalDtype =
+      cast<BaseTensorType>(op.getSelf().getType()).getDtype();
+  Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], dtype,
+                                   /*srcOriginalDtype=*/lhsOriginalDtype,
+                                   /*dstOriginalDtype=*/resultDtype);
+  Value rhs;
+  if constexpr (std::is_same_v<OpT, AtenDivScalarModeOp>) {
+    rhs = convertScalarToDtype(b, loc, operands[1], dtype,
+                               /*srcOriginalDtype=*/std::nullopt,
+                               /*dstOriginalDtype=*/resultDtype);
+  } else {
+    Type rhsOriginalDtype =
+        cast<BaseTensorType>(op.getOther().getType()).getDtype();
+    rhs = convertScalarToDtype(b, loc, payloadArgs[1], dtype,
+                               /*srcOriginalDtype=*/rhsOriginalDtype,
+                               /*dstOriginalDtype=*/resultDtype);
+  }
+  if (!lhs || !rhs)
+    return nullptr;
 
   Value quotient;
   if (isa<mlir::FloatType>(dtype)) {
     quotient = arith::DivFOp::create(b, loc, lhs, rhs);
-  } else if (dtype.isUnsignedInteger()) {
+  } else if (isUnsigned) {
     quotient = arith::DivUIOp::create(b, loc, lhs, rhs);
   } else {
     assert(dtype.isInteger() &&
@@ -300,13 +379,15 @@ Value createDivModePayload(OpBuilder &b, Location loc,
     // floor division in Python (the // operator)
     if (isa<mlir::FloatType>(dtype))
       return math::FloorOp::create(b, loc, quotient);
-    if (!dtype.isUnsignedInteger()) {
+    if (!isUnsigned) {
       Type defaultIntToFloatType = b.getF64Type();
       lhs = convertScalarToDtype(b, loc, lhs, defaultIntToFloatType);
       rhs = convertScalarToDtype(b, loc, rhs, defaultIntToFloatType);
       quotient = arith::DivFOp::create(b, loc, lhs, rhs);
       Value floor = math::FloorOp::create(b, loc, quotient);
-      Value convert = convertScalarToDtype(b, loc, floor, dtype);
+      Value convert = convertScalarToDtype(b, loc, floor, dtype,
+                                           /*srcOriginalDtype=*/std::nullopt,
+                                           /*dstOriginalDtype=*/resultDtype);
       return convert;
     }
   }
@@ -324,71 +405,61 @@ Value createRemainderPayload(OpBuilder &b, Location loc,
   typename OpT::Adaptor adaptor(operands);
   Type dtype = cast<RankedTensorType>(converter->convertType(op.getType()))
                    .getElementType();
-  Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], dtype);
-  Value rhs = convertScalarToDtype(
-      b, loc,
-      std::is_same_v<OpT, AtenRemainderScalarOp> ? operands[1] : payloadArgs[1],
-      dtype);
+  Type resultDtype = cast<BaseTensorType>(op.getType()).getDtype();
+  Value lhs = convertScalarToDtype(
+      b, loc, payloadArgs[0], dtype,
+      /*srcOriginalDtype=*/
+      cast<BaseTensorType>(op.getSelf().getType()).getDtype(),
+      /*dstOriginalDtype=*/resultDtype);
+  Value rhs;
+  if constexpr (std::is_same_v<OpT, AtenRemainderScalarOp>)
+    rhs = convertScalarToDtype(b, loc, operands[1], dtype,
+                               /*srcOriginalDtype=*/std::nullopt,
+                               /*dstOriginalDtype=*/resultDtype);
+  else
+    rhs = convertScalarToDtype(
+        b, loc, payloadArgs[1], dtype,
+        /*srcOriginalDtype=*/
+        cast<BaseTensorType>(op.getOther().getType()).getDtype(),
+        /*dstOriginalDtype=*/resultDtype);
+  if (!lhs || !rhs)
+    return nullptr;
 
-  // The remainder op we wish to create would look roughly like this:
-  // rem = a % b
-  // if rem != 0 AND (rem < 0 XOR b < 0) rem += b
-  // This is how python calucates remainders for floats and longs:
-  // https://github.com/python/cpython/blob/2afd1751dd9a35d4ec03b708e3e5cddd72c43f7e/Objects/floatobject.c#L645
-  // https://github.com/python/cpython/blob/2afd1751dd9a35d4ec03b708e3e5cddd72c43f7e/Objects/longobject.c#L3662
-  Value result;
-  if (isa<mlir::FloatType>(dtype)) {
-    Value remainder = arith::RemFOp::create(b, loc, lhs, rhs);
-
-    Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(dtype));
-    Value remainderNotEqualToZero = arith::CmpFOp::create(
-        b, loc, arith::CmpFPredicate::ONE, remainder, zero);
-    Value otherLessThanZero =
-        arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, rhs, zero);
-    Value remainderLessThanZero = arith::CmpFOp::create(
-        b, loc, arith::CmpFPredicate::OLT, remainder, zero);
-    Value xorCondition =
-        arith::XOrIOp::create(b, loc, otherLessThanZero, remainderLessThanZero);
-    Value condition =
-        arith::AndIOp::create(b, loc, remainderNotEqualToZero, xorCondition);
-    Value fixedRemainder = arith::AddFOp::create(b, loc, remainder, rhs);
-    result =
-        arith::SelectOp::create(b, loc, condition, fixedRemainder, remainder);
-  } else {
-    assert(dtype.isInteger() &&
-           "dtype should be a float or integer (signless or signed)");
-    Value remainder = arith::RemSIOp::create(b, loc, lhs, rhs);
-
-    Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(dtype));
-    Value remainderNotEqualToZero = arith::CmpIOp::create(
-        b, loc, arith::CmpIPredicate::ne, remainder, zero);
-    Value otherLessThanZero =
-        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, rhs, zero);
-    Value remainderLessThanZero = arith::CmpIOp::create(
-        b, loc, arith::CmpIPredicate::slt, remainder, zero);
-    Value xorCondition =
-        arith::XOrIOp::create(b, loc, otherLessThanZero, remainderLessThanZero);
-    Value condition =
-        arith::AndIOp::create(b, loc, remainderNotEqualToZero, xorCondition);
-    Value fixedRemainder = arith::AddIOp::create(b, loc, remainder, rhs);
-    result =
-        arith::SelectOp::create(b, loc, condition, fixedRemainder, remainder);
-  }
-  return result;
+  return createRemainder(b, loc, lhs, rhs,
+                         torch_to_linalg::isUnsignedTorchType(resultDtype));
 }
 
+// Emit the arithmetic for affine quantization: (input / scale) [+zp] [round]
+// clamp(qmin, qmax) -> cast to outputType.
+// roundBeforeAdd=true  matches quantize_per_tensor / quantize_per_channel:
+//   round(input/scale) + zeroPoint
+// roundBeforeAdd=false matches quantize_per_token:
+//   round(input/scale + zeroPoint)
+// The arithmetic runs in f32 whatever the input and scale types, as Inductor's
+// quantize lowerings do: they upcast bf16 inputs and cast the scales to f32.
+// https://github.com/pytorch/pytorch/blob/f3c0cf56a7577d677c37718c4edc41b8fc7fb51a/torch/_inductor/lowering.py#L1953-L1954
+// https://github.com/pytorch/pytorch/blob/f3c0cf56a7577d677c37718c4edc41b8fc7fb51a/torch/_inductor/lowering.py#L1974-L1975
 static Value createQuantizePayload(OpBuilder &b, Location loc,
                                    const TypeConverter *converter, Value input,
                                    Value scale, Value zeroPoint, Value quantMin,
                                    Value quantMax, Type outputType,
-                                   bool outputIsUnsigned) {
-  Type computeType = input.getType();
+                                   bool outputIsUnsigned, bool roundBeforeAdd,
+                                   Type zeroPointDtype = {}) {
+  Type computeType = b.getF32Type();
+  input = convertScalarToDtype(b, loc, input, computeType);
+  quantMin = convertScalarToDtype(b, loc, quantMin, computeType);
+  quantMax = convertScalarToDtype(b, loc, quantMax, computeType);
   scale = materializeScalarToDtype(b, loc, converter, scale, computeType);
-  zeroPoint =
-      materializeScalarToDtype(b, loc, converter, zeroPoint, computeType);
+  zeroPoint = materializeScalarToDtype(b, loc, converter, zeroPoint,
+                                       computeType, zeroPointDtype);
   Value value = arith::DivFOp::create(b, loc, input, scale);
-  value = math::RoundEvenOp::create(b, loc, value);
-  value = arith::AddFOp::create(b, loc, value, zeroPoint);
+  if (roundBeforeAdd) {
+    value = math::RoundEvenOp::create(b, loc, value);
+    value = arith::AddFOp::create(b, loc, value, zeroPoint);
+  } else {
+    value = arith::AddFOp::create(b, loc, value, zeroPoint);
+    value = math::RoundEvenOp::create(b, loc, value);
+  }
   value = arith::MaximumFOp::create(b, loc, value, quantMin);
   value = arith::MinimumFOp::create(b, loc, value, quantMax);
   if (outputIsUnsigned)
@@ -412,39 +483,76 @@ getSafeSubtractionWidth(unsigned inputWidth, unsigned zeroPointWidth) {
   }
 }
 
+// Returns (input - zeroPoint) * scale computed in f32 and converted to
+// `outputType`, as Inductor's dequantize lowerings do, casting the scales to
+// f32:
+// https://github.com/pytorch/pytorch/blob/f3c0cf56a7577d677c37718c4edc41b8fc7fb51a/torch/_inductor/lowering.py#L2058-L2062
+// An integer zero point is subtracted exactly in a widened integer type. A
+// floating-point zero point is subtracted in f32, so the fraction of a
+// non-integral zero point survives, as in the PT2E reference:
+// https://github.com/pytorch/pytorch/blob/f3c0cf56a7577d677c37718c4edc41b8fc7fb51a/torch/ao/quantization/fx/_decomposed.py#L1183
 static Value createDequantizePayload(OpBuilder &b, Location loc,
                                      const TypeConverter *converter,
                                      Value input, Value scale, Value zeroPoint,
-                                     Type outputType, bool inputIsUnsigned) {
-  auto inputIntType = cast<mlir::IntegerType>(input.getType());
-  if (zeroPoint) {
-    Type zeroPointType = converter->convertType(zeroPoint.getType());
-    auto zeroPointIntType = cast<IntegerType>(zeroPointType);
-    std::optional<unsigned> subtractionWidth = getSafeSubtractionWidth(
-        inputIntType.getWidth(), zeroPointIntType.getWidth());
-    assert(subtractionWidth && "unsupported quantized input width");
-    IntegerType subtractionType = b.getIntegerType(*subtractionWidth);
-    zeroPoint =
-        materializeScalarToDtype(b, loc, converter, zeroPoint, subtractionType);
-    if (inputIsUnsigned)
-      input = arith::ExtUIOp::create(b, loc, subtractionType, input);
-    else
-      input = arith::ExtSIOp::create(b, loc, subtractionType, input);
-    input = arith::SubIOp::create(b, loc, input, zeroPoint);
-  }
-  Type scaleType = isa<Torch::FloatType>(scale.getType())
-                       ? getDefaultDtypeForTorchScalar(scale.getType())
-                       : converter->convertType(scale.getType());
-  scale = materializeScalarToDtype(b, loc, converter, scale, scaleType);
+                                     Type outputType, bool inputIsUnsigned,
+                                     Type zeroPointDtype = {}) {
+  Type computeType = b.getF32Type();
+  Type zeroPointType =
+      zeroPoint ? converter->convertType(zeroPoint.getType()) : Type();
   Value value;
-  if (inputIsUnsigned && !zeroPoint)
-    value = arith::UIToFPOp::create(b, loc, scale.getType(), input);
-  else
-    value = arith::SIToFPOp::create(b, loc, scale.getType(), input);
+  if (isa_and_present<mlir::FloatType>(zeroPointType)) {
+    if (inputIsUnsigned)
+      value = arith::UIToFPOp::create(b, loc, computeType, input);
+    else
+      value = arith::SIToFPOp::create(b, loc, computeType, input);
+    zeroPoint =
+        materializeScalarToDtype(b, loc, converter, zeroPoint, computeType);
+    value = arith::SubFOp::create(b, loc, value, zeroPoint);
+  } else {
+    if (zeroPoint) {
+      auto inputIntType = cast<mlir::IntegerType>(input.getType());
+      auto zeroPointIntType = cast<IntegerType>(zeroPointType);
+      std::optional<unsigned> subtractionWidth = getSafeSubtractionWidth(
+          inputIntType.getWidth(), zeroPointIntType.getWidth());
+      assert(subtractionWidth && "unsupported quantized input width");
+      IntegerType subtractionType = b.getIntegerType(*subtractionWidth);
+      zeroPoint = materializeScalarToDtype(b, loc, converter, zeroPoint,
+                                           subtractionType, zeroPointDtype);
+      if (inputIsUnsigned)
+        input = arith::ExtUIOp::create(b, loc, subtractionType, input);
+      else
+        input = arith::ExtSIOp::create(b, loc, subtractionType, input);
+      input = arith::SubIOp::create(b, loc, input, zeroPoint);
+    }
+    if (inputIsUnsigned && !zeroPoint)
+      value = arith::UIToFPOp::create(b, loc, computeType, input);
+    else
+      value = arith::SIToFPOp::create(b, loc, computeType, input);
+  }
+  scale = materializeScalarToDtype(b, loc, converter, scale, computeType);
   value = arith::MulFOp::create(b, loc, value, scale);
-  if (value.getType() != outputType)
-    value = convertScalarToDtype(b, loc, value, outputType);
-  return value;
+  return convertScalarToDtype(b, loc, value, outputType);
+}
+
+// Returns the Torch element dtype of `zeroPoints`, or a null type when the
+// zero points are none.
+static Type getZeroPointDtype(Value zeroPoints) {
+  auto tensorType = dyn_cast<BaseTensorType>(zeroPoints.getType());
+  return tensorType ? tensorType.getDtype() : Type();
+}
+
+// Creates `self <= threshold` for the threshold ops, comparing integers as
+// unsigned when the torch result dtype is unsigned.
+static Value createThresholdLePredicate(OpBuilder &b, Location loc, Value self,
+                                        Value threshold, Type resultDtype) {
+  if (isa<mlir::FloatType>(self.getType()))
+    return arith::CmpFOp::create(b, loc, arith::CmpFPredicate::ULE, self,
+                                 threshold);
+  return arith::CmpIOp::create(b, loc,
+                               torch_to_linalg::isUnsignedTorchType(resultDtype)
+                                   ? arith::CmpIPredicate::ule
+                                   : arith::CmpIPredicate::sle,
+                               self, threshold);
 }
 
 static Value createLinalgPayloadCalculationForElementwiseOp(
@@ -792,31 +900,39 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
       gelu.emitError("unimplemented: non-floating point dtype");
       return nullptr;
     }
-    // TODO: Take approximation into account.
     std::string approximate;
     if (!matchPattern(gelu.getApproximate(), m_TorchConstantStr(approximate))) {
       gelu.emitError(
           "unimplemented: expected approximate to be a constant str");
       return nullptr;
     }
+    // Use f32 opmath for both GELU modes with low-precision inputs. Rounding
+    // intermediates (especially 1 + erf/tanh(...)) loses the negative tail.
+    Type resultElementType = payloadArgs[0].getType();
+    Type elementType = resultElementType;
+    if (elementType.isF16() || elementType.isBF16())
+      elementType = b.getF32Type();
+    Value self = convertScalarToDtype(b, loc, payloadArgs[0], elementType);
     if (approximate == "none") {
-      Value multiplier = buildUnitNormalCdf(b, loc, payloadArgs[0]);
-      return arith::MulFOp::create(b, loc, payloadArgs[0], multiplier);
+      Value multiplier = buildUnitNormalCdf(b, loc, self);
+      Value result = arith::MulFOp::create(b, loc, self, multiplier);
+      return convertScalarToDtype(b, loc, result, resultElementType);
     }
     if (approximate == "tanh") {
       // GELU(x)=0.5∗x∗(1+Tanh((2/π)^1/2 * (x+0.044715∗x^3)))
       // Ref: https://pytorch.org/docs/stable/generated/torch.nn.GELU.html
       Value cstThree = arith::ConstantOp::create(
           b, loc, IntegerAttr::get(IntegerType::get(op->getContext(), 64), 3));
-      Value xCube = math::FPowIOp::create(b, loc, payloadArgs[0], cstThree);
-      Type elementType = payloadArgs[0].getType();
+      Value xCube = math::FPowIOp::create(b, loc, self, cstThree);
       Value cstAlpha = arith::ConstantOp::create(
           b, loc, FloatAttr::get(elementType, 0.044715));
       Value xCubeMulAlpha = arith::MulFOp::create(b, loc, xCube, cstAlpha);
       Value xPlusXCubeMulAlpha =
-          arith::AddFOp::create(b, loc, payloadArgs[0], xCubeMulAlpha);
+          arith::AddFOp::create(b, loc, self, xCubeMulAlpha);
       Value cstBeta = arith::ConstantOp::create(
-          b, loc, FloatAttr::get(elementType, 0.7977240352174656));
+          b, loc,
+          FloatAttr::get(elementType,
+                         llvm::numbers::sqrt2 * llvm::numbers::inv_sqrtpi));
       Value betaMulX =
           arith::MulFOp::create(b, loc, cstBeta, xPlusXCubeMulAlpha);
       Value tanh = math::TanhOp::create(b, loc, betaMulX);
@@ -826,7 +942,8 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
       Value cstHalf =
           arith::ConstantOp::create(b, loc, FloatAttr::get(elementType, 0.5));
       Value multiplier = arith::MulFOp::create(b, loc, cstHalf, onePlusTanh);
-      return arith::MulFOp::create(b, loc, payloadArgs[0], multiplier);
+      Value result = arith::MulFOp::create(b, loc, self, multiplier);
+      return convertScalarToDtype(b, loc, result, resultElementType);
     }
     gelu.emitError("unimplemented: approximate value should be none or tanh");
     return nullptr;
@@ -874,8 +991,17 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
       // dGELU/dx = 0.5 * (1 + tanh(u))
       //          + 0.5 * x * (1 - tanh(u)^2) * kBeta * (1 + 3 * kKappa * x^2)
       Value self = payloadArgs[1];
+      Value grad = payloadArgs[0];
+      Type resultElementType = grad.getType();
+      if (elementType.isF16() || elementType.isBF16()) {
+        elementType = b.getF32Type();
+        self = convertScalarToDtype(b, loc, self, elementType);
+        grad = convertScalarToDtype(b, loc, grad, elementType);
+      }
       Value cstBeta = arith::ConstantOp::create(
-          b, loc, FloatAttr::get(elementType, 0.7977240352174656));
+          b, loc,
+          FloatAttr::get(elementType,
+                         llvm::numbers::sqrt2 * llvm::numbers::inv_sqrtpi));
       Value cstKappa = arith::ConstantOp::create(
           b, loc, FloatAttr::get(elementType, 0.044715));
       Value cstOne =
@@ -910,7 +1036,8 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
           b, loc, halfXOneMinusTanhSquared, innerDerivative);
       Value derivative =
           arith::AddFOp::create(b, loc, leftDerivative, rightDerivative);
-      return arith::MulFOp::create(b, loc, payloadArgs[0], derivative);
+      Value result = arith::MulFOp::create(b, loc, grad, derivative);
+      return convertScalarToDtype(b, loc, result, resultElementType);
     }
     geluBackward.emitError(
         "unimplemented: approximate value should be none or tanh");
@@ -1163,10 +1290,19 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
   }
   if (auto mul = dyn_cast<AtenMulTensorOp>(op)) {
     AtenMulTensorOp::Adaptor adaptor(operands);
+    Type resultElementType = cast<BaseTensorType>(mul.getType()).getDtype();
+    Type lhsOriginalDtype =
+        cast<BaseTensorType>(mul.getSelf().getType()).getDtype();
+    Type rhsOriginalDtype =
+        cast<BaseTensorType>(mul.getOther().getType()).getDtype();
     Type dtype = cast<RankedTensorType>(converter->convertType(mul.getType()))
                      .getElementType();
-    Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], dtype);
-    Value rhs = convertScalarToDtype(b, loc, payloadArgs[1], dtype);
+    Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], dtype,
+                                     /*srcOriginalDtype=*/lhsOriginalDtype,
+                                     /*dstOriginalDtype=*/resultElementType);
+    Value rhs = convertScalarToDtype(b, loc, payloadArgs[1], dtype,
+                                     /*srcOriginalDtype=*/rhsOriginalDtype,
+                                     /*dstOriginalDtype=*/resultElementType);
     if (isa<mlir::FloatType>(dtype)) {
       return arith::MulFOp::create(b, loc, lhs, rhs);
     } else if (isa<mlir::ComplexType>(dtype)) {
@@ -1208,12 +1344,23 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     AtenDivTensorOp::Adaptor adaptor(operands);
     Type dtype = cast<RankedTensorType>(converter->convertType(div.getType()))
                      .getElementType();
-    Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], dtype);
-    Value rhs = convertScalarToDtype(b, loc, payloadArgs[1], dtype);
+    Type resultDtype = cast<BaseTensorType>(div.getType()).getDtype();
+    Type lhsOriginalDtype =
+        cast<BaseTensorType>(div.getSelf().getType()).getDtype();
+    Type rhsOriginalDtype =
+        cast<BaseTensorType>(div.getOther().getType()).getDtype();
+    Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], dtype,
+                                     /*srcOriginalDtype=*/lhsOriginalDtype,
+                                     /*dstOriginalDtype=*/resultDtype);
+    Value rhs = convertScalarToDtype(b, loc, payloadArgs[1], dtype,
+                                     /*srcOriginalDtype=*/rhsOriginalDtype,
+                                     /*dstOriginalDtype=*/resultDtype);
+    if (!lhs || !rhs)
+      return nullptr;
     if (isa<mlir::FloatType>(dtype))
       return arith::DivFOp::create(b, loc, lhs, rhs);
     else if (isa<mlir::IntegerType>(dtype)) {
-      if (dtype.isUnsignedInteger())
+      if (resultDtype.isUnsignedInteger())
         return arith::DivUIOp::create(b, loc, lhs, rhs);
       return arith::DivSIOp::create(b, loc, lhs, rhs);
     }
@@ -1353,8 +1500,16 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     Type elemTy =
         cast<RankedTensorType>(converter->convertType(minimum.getType()))
             .getElementType();
-    Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], elemTy);
-    Value rhs = convertScalarToDtype(b, loc, payloadArgs[1], elemTy);
+    Value lhs = convertScalarToDtype(
+        b, loc, payloadArgs[0], elemTy,
+        /*srcOriginalDtype=*/
+        cast<BaseTensorType>(minimum.getSelf().getType()).getDtype(),
+        /*dstOriginalDtype=*/dtype);
+    Value rhs = convertScalarToDtype(
+        b, loc, payloadArgs[1], elemTy,
+        /*srcOriginalDtype=*/
+        cast<BaseTensorType>(minimum.getOther().getType()).getDtype(),
+        /*dstOriginalDtype=*/dtype);
     Value pred = createLessThan(b, loc, dtype, lhs, rhs);
     return arith::SelectOp::create(b, loc, pred, lhs, rhs);
   }
@@ -1363,8 +1518,16 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     Type elemTy =
         cast<RankedTensorType>(converter->convertType(maximum.getType()))
             .getElementType();
-    Value lhs = convertScalarToDtype(b, loc, payloadArgs[0], elemTy);
-    Value rhs = convertScalarToDtype(b, loc, payloadArgs[1], elemTy);
+    Value lhs = convertScalarToDtype(
+        b, loc, payloadArgs[0], elemTy,
+        /*srcOriginalDtype=*/
+        cast<BaseTensorType>(maximum.getSelf().getType()).getDtype(),
+        /*dstOriginalDtype=*/dtype);
+    Value rhs = convertScalarToDtype(
+        b, loc, payloadArgs[1], elemTy,
+        /*srcOriginalDtype=*/
+        cast<BaseTensorType>(maximum.getOther().getType()).getDtype(),
+        /*dstOriginalDtype=*/dtype);
     Value pred = createGreaterThan(b, loc, dtype, lhs, rhs);
     return arith::SelectOp::create(b, loc, pred, lhs, rhs);
   }
@@ -1429,18 +1592,33 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     Type dtype =
         cast<RankedTensorType>(converter->convertType(clampTensor.getType()))
             .getElementType();
+    // The payload values are signless, so integer conversions and compares
+    // take their signedness from the torch dtypes.
+    auto torchDtype = [](Value v) {
+      return cast<BaseTensorType>(v.getType()).getDtype();
+    };
+    Type resultDtype = torchDtype(clampTensor.getResult());
+    bool isUnsigned = resultDtype.isUnsignedInteger();
     bool isMinNone = true;
-    auto result = payloadArgs[0];
+    auto result = convertScalarToDtype(
+        b, loc, payloadArgs[0], dtype,
+        /*srcOriginalDtype=*/torchDtype(clampTensor.getSelf()),
+        /*dstOriginalDtype=*/resultDtype);
     if (!isa<Torch::NoneType>(min.getType())) {
       isMinNone = false;
-      auto minPromoted = convertScalarToDtype(b, loc, payloadArgs[1], dtype);
+      auto minPromoted = convertScalarToDtype(
+          b, loc, payloadArgs[1], dtype,
+          /*srcOriginalDtype=*/torchDtype(clampTensor.getMin()),
+          /*dstOriginalDtype=*/resultDtype);
       Value pred;
       if (isa<mlir::FloatType>(dtype)) {
         pred = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::ULT, result,
                                      minPromoted);
       } else if (isa<mlir::IntegerType>(dtype)) {
-        pred = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, result,
-                                     minPromoted);
+        pred = arith::CmpIOp::create(b, loc,
+                                     isUnsigned ? arith::CmpIPredicate::ult
+                                                : arith::CmpIPredicate::slt,
+                                     result, minPromoted);
       } else {
         clampTensor.emitError(
             "unimplemented: dtype other than float and integer "
@@ -1451,14 +1629,19 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     }
     if (!isa<Torch::NoneType>(max.getType())) {
       max = isMinNone ? payloadArgs[1] : payloadArgs[2];
-      auto maxPromoted = convertScalarToDtype(b, loc, max, dtype);
+      auto maxPromoted = convertScalarToDtype(
+          b, loc, max, dtype,
+          /*srcOriginalDtype=*/torchDtype(clampTensor.getMax()),
+          /*dstOriginalDtype=*/resultDtype);
       Value pred;
       if (isa<mlir::FloatType>(dtype)) {
         pred = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UGT, result,
                                      maxPromoted);
       } else if (isa<mlir::IntegerType>(dtype)) {
-        pred = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sgt, result,
-                                     maxPromoted);
+        pred = arith::CmpIOp::create(b, loc,
+                                     isUnsigned ? arith::CmpIPredicate::ugt
+                                                : arith::CmpIPredicate::sgt,
+                                     result, maxPromoted);
       } else {
         clampTensor.emitError(
             "unimplemented: dtype other than float and integer "
@@ -1508,20 +1691,15 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     Type dtype =
         cast<RankedTensorType>(converter->convertType(atenToDtype.getType()))
             .getElementType();
-    Type resultElementType;
     int64_t dtypeInt;
     if (!matchPattern(atenToDtype.getDtype(), m_TorchConstantInt(&dtypeInt))) {
       atenToDtype.emitError("unimplemented: dtype must be a constant integer");
       return nullptr;
     }
-    FailureOr<Type> maybeResultElementType =
-        torch_to_linalg::getBackendTypeForScalarType(
-            atenToDtype->getContext(), (torch_upstream::ScalarType)dtypeInt);
-    if (failed(maybeResultElementType)) {
-      atenToDtype.emitError("unable to convert `dtypeInt` to builtin type");
-      return nullptr;
-    }
-    resultElementType = *maybeResultElementType;
+    // The torch dtype of the result keeps the signedness that the signless
+    // builtin type drops.
+    Type resultElementType =
+        cast<BaseTensorType>(atenToDtype.getType()).getDtype();
     Value result = convertScalarToDtype(b, loc, input, dtype,
                                         /*srcOriginalDtype=*/inputElementType,
                                         /*dstOriginalDtype=*/resultElementType);
@@ -1535,7 +1713,10 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
       divScalar.emitError("unimplemented: non-floating point dtype");
       return nullptr;
     }
-    Value self = convertScalarToDtype(b, loc, payloadArgs[0], dtype);
+    Type selfOriginalDtype =
+        cast<BaseTensorType>(divScalar.getSelf().getType()).getDtype();
+    Value self = convertScalarToDtype(b, loc, payloadArgs[0], dtype,
+                                      /*srcOriginalDtype=*/selfOriginalDtype);
     Value other = convertScalarToDtype(b, loc, operands[1], dtype);
     return arith::DivFOp::create(b, loc, self, other);
   }
@@ -1574,18 +1755,20 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
         cast<RankedTensorType>(converter->convertType(thresholdOp.getType()))
             .getElementType();
 
+    Type resultDtype = cast<BaseTensorType>(thresholdOp.getType()).getDtype();
     Value self = payloadArgs[0];
     Value threshold =
-        convertScalarToDtype(b, loc, adaptor.getThreshold(), dtype);
-    Value value = convertScalarToDtype(b, loc, adaptor.getValue(), dtype);
+        convertScalarToDtype(b, loc, adaptor.getThreshold(), dtype,
+                             /*srcOriginalDtype=*/std::nullopt,
+                             /*dstOriginalDtype=*/resultDtype);
+    Value value = convertScalarToDtype(b, loc, adaptor.getValue(), dtype,
+                                       /*srcOriginalDtype=*/std::nullopt,
+                                       /*dstOriginalDtype=*/resultDtype);
+    if (!threshold || !value)
+      return nullptr;
 
-    Value predicate;
-    if (isa<mlir::FloatType>(dtype))
-      predicate = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::ULE, self,
-                                        threshold);
-    else
-      predicate = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sle, self,
-                                        threshold);
+    Value predicate =
+        createThresholdLePredicate(b, loc, self, threshold, resultDtype);
     return arith::SelectOp::create(b, loc, predicate, value, self);
   }
   if (auto thresholdBackward = dyn_cast<AtenThresholdBackwardOp>(op)) {
@@ -1596,20 +1779,30 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
                      converter->convertType(thresholdBackward.getType()))
                      .getElementType();
 
-    Value grad = convertScalarToDtype(b, loc, payloadArgs[0], dtype);
-    Value self = convertScalarToDtype(b, loc, payloadArgs[1], dtype);
+    Type resultDtype =
+        cast<BaseTensorType>(thresholdBackward.getType()).getDtype();
+    Value grad = convertScalarToDtype(
+        b, loc, payloadArgs[0], dtype,
+        /*srcOriginalDtype=*/
+        cast<BaseTensorType>(thresholdBackward.getGradOutput().getType())
+            .getDtype(),
+        /*dstOriginalDtype=*/resultDtype);
+    Value self = convertScalarToDtype(
+        b, loc, payloadArgs[1], dtype,
+        /*srcOriginalDtype=*/
+        cast<BaseTensorType>(thresholdBackward.getSelf().getType()).getDtype(),
+        /*dstOriginalDtype=*/resultDtype);
     Value threshold =
-        convertScalarToDtype(b, loc, adaptor.getThreshold(), dtype);
+        convertScalarToDtype(b, loc, adaptor.getThreshold(), dtype,
+                             /*srcOriginalDtype=*/std::nullopt,
+                             /*dstOriginalDtype=*/resultDtype);
+    if (!grad || !self || !threshold)
+      return nullptr;
     Value constantZero =
         arith::ConstantOp::create(b, loc, b.getZeroAttr(dtype));
 
-    Value predicate;
-    if (isa<mlir::FloatType>(dtype))
-      predicate = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::ULE, self,
-                                        threshold);
-    else
-      predicate = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sle, self,
-                                        threshold);
+    Value predicate =
+        createThresholdLePredicate(b, loc, self, threshold, resultDtype);
     return arith::SelectOp::create(b, loc, predicate, constantZero, grad);
   }
   if (auto fillScalar = dyn_cast<AtenFillScalarOp>(op)) {
@@ -1721,7 +1914,7 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
         arith::ConstantOp::create(b, loc, b.getFloatAttr(valueTy, maxI));
     return createQuantizePayload(b, loc, converter, value, quant.getScale(),
                                  quant.getZeroPoint(), qmin, qmax, destTy,
-                                 isUnsigned);
+                                 isUnsigned, /*roundBeforeAdd=*/true);
   }
 
   if (auto q = dyn_cast<QuantizedDecomposedQuantizePerTensorOp>(op)) {
@@ -1738,7 +1931,7 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
     Value qmax = toFloat(q.getQuantMax());
     return createQuantizePayload(b, loc, converter, value, q.getScale(),
                                  q.getZeroPoint(), qmin, qmax, destTy,
-                                 isUnsigned);
+                                 isUnsigned, /*roundBeforeAdd=*/true);
   }
 
   if (auto isClose = dyn_cast<AtenIscloseOp>(op)) {
@@ -1789,6 +1982,264 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
 }
 
 namespace {
+template <typename OpTy>
+FailureOr<std::pair<Type, Type>>
+getChooseQparamsScaleZpTypes(OpTy op, ConversionPatternRewriter &rewriter,
+                             const TypeConverter *typeConverter) {
+  auto scaleResultType = dyn_cast<RankedTensorType>(
+      typeConverter->convertType(op.getScale().getType()));
+  auto zpResultType = dyn_cast<RankedTensorType>(
+      typeConverter->convertType(op.getZeroPoint().getType()));
+  if (!scaleResultType || !zpResultType)
+    return rewriter.notifyMatchFailure(
+        op, "could not convert scale/zero point types");
+
+  Type scaleElemType = scaleResultType.getElementType();
+  Type zpElemType = zpResultType.getElementType();
+  if (!isa<mlir::FloatType>(scaleElemType) ||
+      !isa<mlir::IntegerType>(zpElemType))
+    return rewriter.notifyMatchFailure(
+        op, "expected a float scale and integer zero point result types");
+  return std::make_pair(scaleElemType, zpElemType);
+}
+
+template <typename OpTy>
+class ConvertQuantizedDecomposedChooseQparamsTensorOp
+    : public OpConversionPattern<OpTy> {
+public:
+  ConvertQuantizedDecomposedChooseQparamsTensorOp(TypeConverter &typeConverter,
+                                                  MLIRContext *context,
+                                                  bool allowNonFinites)
+      : OpConversionPattern<OpTy>(typeConverter, context),
+        allowNonFinites(allowNonFinites) {}
+
+private:
+  bool allowNonFinites;
+  LogicalResult
+  matchAndRewrite(OpTy op,
+                  typename OpConversionPattern<OpTy>::OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (failed(verifyLinalgCompatibleTypes(op, rewriter)))
+      return failure();
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    if (!inputType)
+      return rewriter.notifyMatchFailure(op, "expected ranked input tensor");
+
+    Type inFpType = inputType.getElementType();
+    if (!isa<mlir::FloatType>(inFpType))
+      return rewriter.notifyMatchFailure(op, "expected float input tensor");
+
+    int64_t dtypeVal;
+    if (!matchPattern(op.getDtype(), m_TorchConstantInt(&dtypeVal)))
+      return rewriter.notifyMatchFailure(
+          op, "unimplemented: dtype must be a constant integer");
+    auto intDType = cast<IntegerType>(*Torch::getTypeForScalarType(
+        op->getContext(), static_cast<torch_upstream::ScalarType>(dtypeVal)));
+
+    auto scaleZpTypes =
+        getChooseQparamsScaleZpTypes(op, rewriter, this->getTypeConverter());
+    if (failed(scaleZpTypes))
+      return rewriter.notifyMatchFailure(
+          op, "could not get scale and zero point types");
+    Type scaleType = scaleZpTypes->first, zpType = scaleZpTypes->second;
+    // Reference determine_qparams in torch/ao/quantization/utils.py computes
+    // the min/max, the range, and the scale division in the input dtype.
+    // The eps clamp and the zero point are then computed in f32,
+    // and the results are only casted to double/int64 on return.
+    Type computeType = cast<mlir::FloatType>(inFpType).getWidth() < 32
+                           ? Type(rewriter.getF32Type())
+                           : inFpType;
+    auto scaleResultType = cast<RankedTensorType>(
+        this->getTypeConverter()->convertType(op.getScale().getType()));
+    auto zpResultType = cast<RankedTensorType>(
+        this->getTypeConverter()->convertType(op.getZeroPoint().getType()));
+
+    int64_t qminInt, qmaxInt;
+    if (!matchPattern(op.getQuantMin(), m_TorchConstantInt(&qminInt)))
+      return rewriter.notifyMatchFailure(
+          op, "unimplemented: quant_min must be a constant integer");
+    if (!matchPattern(op.getQuantMax(), m_TorchConstantInt(&qmaxInt)))
+      return rewriter.notifyMatchFailure(
+          op, "unimplemented: quant_max must be a constant integer");
+
+    bool isSymmetric =
+        llvm::isa<QuantizedDecomposedChooseQparamsSymmetricTensorOp>(op);
+
+    auto isExactInInputType = [&](double v) {
+      APFloat apValue(v);
+      bool losesInfo;
+      APFloat::opStatus status =
+          apValue.convert(cast<mlir::FloatType>(inFpType).getFloatSemantics(),
+                          APFloat::rmNearestTiesToEven, &losesInfo);
+      return status == APFloat::opOK;
+    };
+    double qrangeVal = static_cast<double>(qmaxInt - qminInt);
+    double divisorVal = isSymmetric ? qrangeVal / 2.0 : qrangeVal;
+    bool nativeScale = isExactInInputType(static_cast<double>(qminInt)) &&
+                       isExactInInputType(static_cast<double>(qmaxInt)) &&
+                       isExactInInputType(qrangeVal) &&
+                       isExactInInputType(divisorVal);
+    Type scaleCalcType = nativeScale ? inFpType : computeType;
+
+    int64_t rank = inputType.getRank();
+    AffineMap identMap = rewriter.getMultiDimIdentityMap(rank);
+    AffineMap scalarMap = AffineMap::get(rank, 0, rewriter.getContext());
+    SmallVector<utils::IteratorType> reductionIter(
+        rank, utils::IteratorType::reduction);
+
+    Value initMax = arith::ConstantOp::create(
+        rewriter, loc,
+        rewriter.getFloatAttr(
+            inFpType, getFloatInf(cast<mlir::FloatType>(inFpType),
+                                  /*negative=*/true, this->allowNonFinites)));
+    Value initMin = arith::ConstantOp::create(
+        rewriter, loc,
+        rewriter.getFloatAttr(
+            inFpType, getFloatInf(cast<mlir::FloatType>(inFpType),
+                                  /*negative=*/false, this->allowNonFinites)));
+
+    Value minInit = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, inFpType), initMin);
+    Value maxInit = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, inFpType), initMax);
+
+    // Compute min and max in a single linalg.generic reduction
+    SmallVector<AffineMap> fusedMinMaxMaps = {identMap, scalarMap, scalarMap};
+    auto fusedMinMaxOp = linalg::GenericOp::create(
+        rewriter, loc,
+        TypeRange{RankedTensorType::get({}, inFpType),
+                  RankedTensorType::get({}, inFpType)},
+        ValueRange{input}, ValueRange{minInit, maxInit}, fusedMinMaxMaps,
+        reductionIter, [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+          Value elem = args[0];
+          Value newMin = arith::MinimumFOp::create(b, bodyLoc, elem, args[1]);
+          Value newMax = arith::MaximumFOp::create(b, bodyLoc, elem, args[2]);
+          linalg::YieldOp::create(b, bodyLoc, ValueRange{newMin, newMax});
+        });
+    Value minResult = fusedMinMaxOp.getResult(0);
+    Value maxResult = fusedMinMaxOp.getResult(1);
+
+    Value qminScalar = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getFloatAttr(scaleCalcType, (double)qminInt));
+    Value qmaxScalar = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getFloatAttr(scaleCalcType, (double)qmaxInt));
+    Value epsScalar = materializeScalarToDtype(
+        rewriter, loc, this->getTypeConverter(), adaptor.getEps(), computeType);
+
+    Value minVal = tensor::ExtractOp::create(rewriter, loc, inFpType, minResult,
+                                             ValueRange{});
+    Value maxVal = tensor::ExtractOp::create(rewriter, loc, inFpType, maxResult,
+                                             ValueRange{});
+    Value minValS = minVal, maxValS = maxVal;
+    if (scaleCalcType != inFpType) {
+      minValS = arith::ExtFOp::create(rewriter, loc, scaleCalcType, minVal, {});
+      maxValS = arith::ExtFOp::create(rewriter, loc, scaleCalcType, maxVal, {});
+    }
+    Value cstZero = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getFloatAttr(scaleCalcType, 0.0));
+    Value minValNeg =
+        arith::MinimumFOp::create(rewriter, loc, minValS, cstZero);
+    Value maxValPos =
+        arith::MaximumFOp::create(rewriter, loc, maxValS, cstZero);
+    Value qrange = arith::SubFOp::create(rewriter, loc, qmaxScalar, qminScalar);
+
+    Value scaleVal;
+    Value numerator, divisor;
+    if (isSymmetric) {
+      // scale = max(max(-min(min_val,0), max(max_val,0)) / (qrange / 2), eps)
+      Value negMinValNeg = arith::NegFOp::create(rewriter, loc, minValNeg);
+      numerator =
+          arith::MaximumFOp::create(rewriter, loc, negMinValNeg, maxValPos);
+      Value two = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getFloatAttr(scaleCalcType, 2.0));
+      divisor = arith::DivFOp::create(rewriter, loc, qrange, two);
+    } else {
+      // scale = max((max(max_val,0) - min(min_val,0)) / qrange, eps)
+      numerator = arith::SubFOp::create(rewriter, loc, maxValPos, minValNeg);
+      divisor = qrange;
+    }
+
+    auto roundToInputType = [&](Value v) -> Value {
+      if (v.getType() == inFpType)
+        return v;
+      Value narrow = arith::TruncFOp::create(rewriter, loc, inFpType, v);
+      return arith::ExtFOp::create(rewriter, loc, v.getType(), narrow, {});
+    };
+    auto extToCompute = [&](Value v) -> Value {
+      if (v.getType() == computeType)
+        return v;
+      return arith::ExtFOp::create(rewriter, loc, computeType, v, {});
+    };
+    numerator = roundToInputType(numerator);
+    Value rawScale = roundToInputType(
+        arith::DivFOp::create(rewriter, loc, numerator, divisor));
+    rawScale = extToCompute(rawScale);
+    scaleVal = arith::MaximumFOp::create(rewriter, loc, rawScale, epsScalar);
+
+    Value zpVal;
+    if (isSymmetric) {
+      // Set zero_point to 128 for unsigned 8-bit (quint8/uint8) dtype, else 0.
+      zpVal = arith::ConstantOp::create(
+          rewriter, loc,
+          rewriter.getIntegerAttr(
+              zpType,
+              (intDType.isUnsigned() && intDType.getWidth() == 8) ? 128 : 0));
+    } else {
+      // zp = clamp(qmin - round(min(min_val,0) / scale).to(torch.int),
+      //            qmin, qmax)
+      bool fitsI32 = llvm::isInt<32>(qminInt) && llvm::isInt<32>(qmaxInt);
+      Type zpCalcType = rewriter.getIntegerType(fitsI32 ? 32 : 64);
+      Value descaledMin = arith::DivFOp::create(
+          rewriter, loc, extToCompute(minValNeg), scaleVal);
+      Value descaledMinRounded =
+          math::RoundEvenOp::create(rewriter, loc, descaledMin);
+      Value descaledMinInt = arith::FPToSIOp::create(rewriter, loc, zpCalcType,
+                                                     descaledMinRounded);
+      Value qminI = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerAttr(zpCalcType, qminInt));
+      Value qmaxI = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerAttr(zpCalcType, qmaxInt));
+      Value rawZp = arith::SubIOp::create(rewriter, loc, qminI, descaledMinInt);
+      Value clampedZp = arith::MinSIOp::create(
+          rewriter, loc, arith::MaxSIOp::create(rewriter, loc, rawZp, qminI),
+          qmaxI);
+      unsigned zpWidth = zpType.getIntOrFloatBitWidth();
+      unsigned calcWidth = zpCalcType.getIntOrFloatBitWidth();
+      if (zpWidth > calcWidth)
+        zpVal = arith::ExtSIOp::create(rewriter, loc, zpType, clampedZp);
+      else if (zpWidth < calcWidth)
+        zpVal = arith::TruncIOp::create(rewriter, loc, zpType, clampedZp);
+      else
+        zpVal = clampedZp;
+    }
+
+    // Guard equivalent to check_min_max_valid from the PyTorch reference
+    // implementation. When min > max (which also covers the empty-tensor),
+    // default to scale=1.0 and zp=0.
+    Value isInvalid = arith::CmpFOp::create(
+        rewriter, loc, arith::CmpFPredicate::OGT, minVal, maxVal);
+    Value defaultScale = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getFloatAttr(computeType, 1.0));
+    Value defaultZp = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getIntegerAttr(zpType, 0));
+    scaleVal = arith::SelectOp::create(rewriter, loc, isInvalid, defaultScale,
+                                       scaleVal);
+    zpVal = arith::SelectOp::create(rewriter, loc, isInvalid, defaultZp, zpVal);
+    if (computeType != scaleType)
+      scaleVal = arith::ExtFOp::create(rewriter, loc, scaleType, scaleVal, {});
+
+    // Return scale and zp as tensors
+    Value scaleTensor = tensor::FromElementsOp::create(
+        rewriter, loc, scaleResultType, ValueRange{scaleVal});
+    Value zpTensor = tensor::FromElementsOp::create(rewriter, loc, zpResultType,
+                                                    ValueRange{zpVal});
+    rewriter.replaceOp(op, {scaleTensor, zpTensor});
+    return success();
+  }
+};
+
 static SmallVector<AffineMap> getPerChannelIndexingMaps(OpBuilder &b,
                                                         int64_t rank,
                                                         int64_t axis,
@@ -1801,17 +2252,6 @@ static SmallVector<AffineMap> getPerChannelIndexingMaps(OpBuilder &b,
     maps.push_back(channel);
   maps.push_back(identity);
   return maps;
-}
-
-static FailureOr<int64_t> getPerChannelAxis(Value axisValue, int64_t rank) {
-  int64_t axis;
-  if (!matchPattern(axisValue, m_TorchConstantInt(&axis)))
-    return failure();
-  if (axis < 0)
-    axis += rank;
-  if (axis < 0 || axis >= rank)
-    return failure();
-  return axis;
 }
 
 class ConvertQuantizedDecomposedQuantizePerChannelOp
@@ -1828,19 +2268,15 @@ public:
     Value scales = adaptor.getScales();
     Value zeroPoints = adaptor.getZeroPoints();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
-    auto scalesType = dyn_cast<RankedTensorType>(scales.getType());
-    auto zeroPointsType = dyn_cast<RankedTensorType>(zeroPoints.getType());
     auto resultType = dyn_cast<RankedTensorType>(
         getTypeConverter()->convertType(op.getResult().getType()));
-    if (!inputType || !scalesType || !zeroPointsType || !resultType ||
-        scalesType.getRank() != 1 || zeroPointsType.getRank() != 1)
-      return rewriter.notifyMatchFailure(
-          op, "expected ranked input/result and rank-1 qparams");
-    FailureOr<int64_t> axis =
-        getPerChannelAxis(op.getAxis(), inputType.getRank());
-    if (failed(axis))
-      return rewriter.notifyMatchFailure(
-          op, "axis must be a constant integer in range [-rank, rank)");
+    if (!inputType || !isa<RankedTensorType>(scales.getType()) ||
+        !isa<RankedTensorType>(zeroPoints.getType()) || !resultType)
+      return rewriter.notifyMatchFailure(op, "expected ranked tensors");
+    std::optional<int64_t> axis = matchLegalConstantIndexIntoListOfSize(
+        op.getAxis(), inputType.getRank());
+    if (!axis)
+      return rewriter.notifyMatchFailure(op, "expected a constant axis");
 
     int64_t quantMin, quantMax;
     if (!matchPattern(op.getQuantMin(), m_TorchConstantInt(&quantMin)) ||
@@ -1872,7 +2308,9 @@ public:
                   b.getFloatAttr(fpType, static_cast<double>(quantMax)));
               Value value = createQuantizePayload(
                   b, bodyLoc, getTypeConverter(), args[0], args[1], args[2],
-                  qmin, qmax, outputType, resultIsUnsigned);
+                  qmin, qmax, outputType, resultIsUnsigned,
+                  /*roundBeforeAdd=*/true,
+                  getZeroPointDtype(op.getZeroPoints()));
               linalg::YieldOp::create(b, bodyLoc, value);
             })
             .getResult(0);
@@ -1896,17 +2334,14 @@ public:
     Value scales = adaptor.getScales();
     Value zeroPoints = adaptor.getZeroPoints();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
-    auto scalesType = dyn_cast<RankedTensorType>(scales.getType());
     auto resultType = dyn_cast<RankedTensorType>(
         getTypeConverter()->convertType(op.getResult().getType()));
-    if (!inputType || !scalesType || !resultType || scalesType.getRank() != 1)
-      return rewriter.notifyMatchFailure(
-          op, "expected ranked input/result and rank-1 scales");
-    FailureOr<int64_t> axis =
-        getPerChannelAxis(op.getAxis(), inputType.getRank());
-    if (failed(axis))
-      return rewriter.notifyMatchFailure(
-          op, "axis must be a constant integer in range [-rank, rank)");
+    if (!inputType || !isa<RankedTensorType>(scales.getType()) || !resultType)
+      return rewriter.notifyMatchFailure(op, "expected ranked tensors");
+    std::optional<int64_t> axis = matchLegalConstantIndexIntoListOfSize(
+        op.getAxis(), inputType.getRank());
+    if (!axis)
+      return rewriter.notifyMatchFailure(op, "expected a constant axis");
 
     bool hasZeroPoints = isa<RankedTensorType>(zeroPoints.getType());
     SmallVector<Value> inputs = {input, scales};
@@ -1931,11 +2366,1176 @@ public:
               Value zeroPoint = hasZeroPoints ? args[2] : Value();
               Value value = createDequantizePayload(
                   b, bodyLoc, getTypeConverter(), args[0], args[1], zeroPoint,
-                  resultType.getElementType(), inputIsUnsigned);
+                  resultType.getElementType(), inputIsUnsigned,
+                  getZeroPointDtype(op.getZeroPoints()));
               linalg::YieldOp::create(b, bodyLoc, value);
             })
             .getResult(0);
     rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+SmallVector<AffineMap> getPerChannelGroupIndexingMaps(OpBuilder &b,
+                                                      int64_t rank,
+                                                      int64_t groupSize,
+                                                      bool hasZeroPoints) {
+  SmallVector<AffineMap> indexingMaps;
+  AffineMap inputMap = b.getMultiDimIdentityMap(rank);
+  indexingMaps.push_back(inputMap);
+
+  SmallVector<AffineExpr> qparamsExprs;
+  qparamsExprs.push_back(b.getAffineDimExpr(rank - 2));
+  qparamsExprs.push_back(b.getAffineDimExpr(rank - 1).floorDiv(groupSize));
+  AffineMap qparamsMap = AffineMap::get(rank, 0, qparamsExprs, b.getContext());
+  indexingMaps.push_back(qparamsMap);
+  if (hasZeroPoints)
+    indexingMaps.push_back(qparamsMap);
+  indexingMaps.push_back(inputMap);
+  return indexingMaps;
+}
+
+/// Returns true if `qparamsType` has the shape [rows, groups] that the group
+/// indexing maps read for `inputType` and `groupSize`.
+static bool hasGroupQparamsShape(RankedTensorType qparamsType,
+                                 RankedTensorType inputType,
+                                 int64_t groupSize) {
+  assert(inputType.getRank() == 2 && "expected a rank-2 input");
+  int64_t rowLength = inputType.getDimSize(1);
+  int64_t groups = ShapedType::isDynamic(rowLength)
+                       ? ShapedType::kDynamic
+                       : llvm::divideCeilSigned(rowLength, groupSize);
+  return succeeded(verifyCompatibleShape(qparamsType.getShape(),
+                                         {inputType.getDimSize(0), groups}));
+}
+
+class ConvertQuantizedDecomposedQuantizePerChannelGroupOp
+    : public OpConversionPattern<QuantizedDecomposedQuantizePerChannelGroupOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedQuantizePerChannelGroupOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (LogicalResult result = verifyLinalgCompatibleTypes(op, rewriter);
+        failed(result))
+      return result;
+
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+    Value scales = adaptor.getScales();
+    Value zeroPoints = adaptor.getZeroPoints();
+
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    auto scalesType = dyn_cast<RankedTensorType>(scales.getType());
+    auto zeroPointsType = dyn_cast<RankedTensorType>(zeroPoints.getType());
+    auto resultType = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getResult().getType()));
+
+    if (!inputType || !scalesType || !zeroPointsType || !resultType)
+      return rewriter.notifyMatchFailure(op, "expected ranked tensors");
+
+    int64_t groupSize;
+    if (!matchPattern(op.getGroupSize(), m_TorchConstantInt(&groupSize)))
+      return rewriter.notifyMatchFailure(op, "group_size must be constant");
+    groupSize = op.getEffectiveGroupSize(groupSize);
+    if (!hasGroupQparamsShape(scalesType, inputType, groupSize) ||
+        !hasGroupQparamsShape(zeroPointsType, inputType, groupSize))
+      return rewriter.notifyMatchFailure(
+          op, "expected scales and zero_points of shape [rows, groups]");
+    int64_t inputRank = inputType.getRank();
+
+    int64_t quantMin, quantMax;
+    if (!matchPattern(op.getQuantMin(), m_TorchConstantInt(&quantMin)) ||
+        !matchPattern(op.getQuantMax(), m_TorchConstantInt(&quantMax)))
+      return rewriter.notifyMatchFailure(op, "quant_min/max must be constant");
+
+    bool resultIsUnsigned = torch_to_linalg::isUnsignedTorchType(
+        cast<BaseTensorType>(op.getResult().getType()).getDtype());
+    Type fpType = inputType.getElementType();
+    Type outputType = resultType.getElementType();
+
+    Value init = tensor::EmptyOp::create(
+        rewriter, loc, getAsOpFoldResult(getTensorSizes(rewriter, loc, input)),
+        outputType);
+
+    SmallVector<AffineMap> indexingMaps = getPerChannelGroupIndexingMaps(
+        rewriter, inputRank, groupSize, /*hasZeroPoints=*/true);
+
+    SmallVector<utils::IteratorType> iteratorTypes(
+        inputRank, utils::IteratorType::parallel);
+
+    Value result =
+        linalg::GenericOp::create(
+            rewriter, loc, resultType, ValueRange{input, scales, zeroPoints},
+            init, indexingMaps, iteratorTypes,
+            [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+              Value inputVal = args[0];
+              Value scaleVal = args[1];
+              Value zpVal = args[2];
+
+              Value qmin = arith::ConstantOp::create(
+                  b, bodyLoc,
+                  b.getFloatAttr(fpType, static_cast<double>(quantMin)));
+              Value qmax = arith::ConstantOp::create(
+                  b, bodyLoc,
+                  b.getFloatAttr(fpType, static_cast<double>(quantMax)));
+
+              Value value = createQuantizePayload(
+                  b, bodyLoc, getTypeConverter(), inputVal, scaleVal, zpVal,
+                  qmin, qmax, outputType, resultIsUnsigned,
+                  /*roundBeforeAdd=*/true,
+                  getZeroPointDtype(op.getZeroPoints()));
+              linalg::YieldOp::create(b, bodyLoc, value);
+            })
+            .getResult(0);
+
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+class ConvertQuantizedDecomposedDequantizePerChannelGroupOp
+    : public OpConversionPattern<
+          QuantizedDecomposedDequantizePerChannelGroupOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedDequantizePerChannelGroupOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (LogicalResult result = verifyLinalgCompatibleTypes(op, rewriter);
+        failed(result))
+      return result;
+
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+    Value scales = adaptor.getScales();
+    Value zeroPoints = adaptor.getZeroPoints();
+
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    auto scalesType = dyn_cast<RankedTensorType>(scales.getType());
+    auto resultType = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getResult().getType()));
+
+    if (!inputType || !scalesType || !resultType)
+      return rewriter.notifyMatchFailure(op, "expected ranked tensors");
+
+    int64_t groupSize;
+    if (!matchPattern(op.getGroupSize(), m_TorchConstantInt(&groupSize)))
+      return rewriter.notifyMatchFailure(op, "group_size must be constant");
+    groupSize = op.getEffectiveGroupSize(groupSize);
+    auto zeroPointsType = dyn_cast<RankedTensorType>(zeroPoints.getType());
+    if (!hasGroupQparamsShape(scalesType, inputType, groupSize) ||
+        (zeroPointsType &&
+         !hasGroupQparamsShape(zeroPointsType, inputType, groupSize)))
+      return rewriter.notifyMatchFailure(
+          op, "expected scales and zero_points of shape [rows, groups]");
+
+    bool hasZeroPoints = static_cast<bool>(zeroPointsType);
+    int64_t inputRank = inputType.getRank();
+
+    Value init = tensor::EmptyOp::create(
+        rewriter, loc, getAsOpFoldResult(getTensorSizes(rewriter, loc, input)),
+        resultType.getElementType());
+
+    SmallVector<AffineMap> indexingMaps = getPerChannelGroupIndexingMaps(
+        rewriter, inputRank, groupSize, hasZeroPoints);
+
+    SmallVector<utils::IteratorType> iteratorTypes(
+        inputRank, utils::IteratorType::parallel);
+
+    bool inputIsUnsigned = torch_to_linalg::isUnsignedTorchType(
+        cast<BaseTensorType>(op.getInput().getType()).getDtype());
+
+    SmallVector<Value> inputs = {input, scales};
+    if (hasZeroPoints)
+      inputs.push_back(zeroPoints);
+
+    Value result =
+        linalg::GenericOp::create(
+            rewriter, loc, resultType, inputs, init, indexingMaps,
+            iteratorTypes,
+            [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+              Value zeroPoint = hasZeroPoints ? args[2] : Value();
+              Value value = createDequantizePayload(
+                  b, bodyLoc, getTypeConverter(), args[0], args[1], zeroPoint,
+                  resultType.getElementType(), inputIsUnsigned,
+                  getZeroPointDtype(op.getZeroPoints()));
+              linalg::YieldOp::create(b, bodyLoc, value);
+            })
+            .getResult(0);
+
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+SmallVector<AffineMap> getPerTokenIndexingMaps(OpBuilder &b, int64_t rank,
+                                               bool hasZeroPoints) {
+  SmallVector<AffineMap> indexingMaps;
+  AffineMap identityMap = b.getMultiDimIdentityMap(rank);
+  indexingMaps.push_back(identityMap);
+
+  SmallVector<AffineExpr> qparamsExprs;
+  for (int64_t i = 0; i < rank - 1; ++i)
+    qparamsExprs.push_back(b.getAffineDimExpr(i));
+  qparamsExprs.push_back(b.getAffineConstantExpr(0));
+  AffineMap qparamsMap = AffineMap::get(rank, 0, qparamsExprs, b.getContext());
+  indexingMaps.push_back(qparamsMap);
+  if (hasZeroPoints)
+    indexingMaps.push_back(qparamsMap);
+  indexingMaps.push_back(identityMap);
+  return indexingMaps;
+}
+
+class ConvertQuantizedDecomposedQuantizePerTokenOp
+    : public OpConversionPattern<QuantizedDecomposedQuantizePerTokenOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedQuantizePerTokenOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (LogicalResult result = verifyLinalgCompatibleTypes(op, rewriter);
+        failed(result))
+      return result;
+
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+    Value scales = adaptor.getScales();
+    Value zeroPoints = adaptor.getZeroPoints();
+
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    auto scalesType = dyn_cast<RankedTensorType>(scales.getType());
+    auto zeroPointsType = dyn_cast<RankedTensorType>(zeroPoints.getType());
+    auto resultType = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getResult().getType()));
+
+    if (!inputType || !scalesType || !zeroPointsType || !resultType)
+      return rewriter.notifyMatchFailure(op, "expected ranked input/result");
+
+    int64_t inputRank = inputType.getRank();
+
+    int64_t quantMin, quantMax;
+    if (!matchPattern(op.getQuantMin(), m_TorchConstantInt(&quantMin)) ||
+        !matchPattern(op.getQuantMax(), m_TorchConstantInt(&quantMax)))
+      return rewriter.notifyMatchFailure(op, "quant_min/max must be constant");
+
+    bool resultIsUnsigned = torch_to_linalg::isUnsignedTorchType(
+        cast<BaseTensorType>(op.getResult().getType()).getDtype());
+    Type fpType = inputType.getElementType();
+    Type outputType = resultType.getElementType();
+
+    Value init = tensor::EmptyOp::create(
+        rewriter, loc, getAsOpFoldResult(getTensorSizes(rewriter, loc, input)),
+        outputType);
+
+    SmallVector<AffineMap> indexingMaps =
+        getPerTokenIndexingMaps(rewriter, inputRank, /*hasZeroPoints=*/true);
+
+    SmallVector<utils::IteratorType> iteratorTypes(
+        inputRank, utils::IteratorType::parallel);
+    Value result =
+        linalg::GenericOp::create(
+            rewriter, loc, resultType, ValueRange{input, scales, zeroPoints},
+            init, indexingMaps, iteratorTypes,
+            [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+              Value qmin = arith::ConstantOp::create(
+                  b, bodyLoc,
+                  b.getFloatAttr(fpType, static_cast<double>(quantMin)));
+              Value qmax = arith::ConstantOp::create(
+                  b, bodyLoc,
+                  b.getFloatAttr(fpType, static_cast<double>(quantMax)));
+              Value value = createQuantizePayload(
+                  b, bodyLoc, getTypeConverter(), args[0], args[1], args[2],
+                  qmin, qmax, outputType, resultIsUnsigned,
+                  /*roundBeforeAdd=*/false,
+                  getZeroPointDtype(op.getZeroPoints()));
+              linalg::YieldOp::create(b, bodyLoc, value);
+            })
+            .getResult(0);
+
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+class ConvertQuantizedDecomposedDequantizePerTokenOp
+    : public OpConversionPattern<QuantizedDecomposedDequantizePerTokenOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedDequantizePerTokenOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (LogicalResult result = verifyLinalgCompatibleTypes(op, rewriter);
+        failed(result))
+      return result;
+
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+    Value scales = adaptor.getScales();
+    Value zeroPoints = adaptor.getZeroPoints();
+
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    auto scalesType = dyn_cast<RankedTensorType>(scales.getType());
+    auto zeroPointsType = dyn_cast<RankedTensorType>(zeroPoints.getType());
+    auto resultType = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getResult().getType()));
+
+    if (!inputType || !scalesType || !zeroPointsType || !resultType)
+      return rewriter.notifyMatchFailure(op, "expected ranked input/result");
+
+    int64_t inputRank = inputType.getRank();
+
+    Value init = tensor::EmptyOp::create(
+        rewriter, loc, getAsOpFoldResult(getTensorSizes(rewriter, loc, input)),
+        resultType.getElementType());
+
+    SmallVector<AffineMap> indexingMaps =
+        getPerTokenIndexingMaps(rewriter, inputRank, /*hasZeroPoints=*/true);
+
+    SmallVector<utils::IteratorType> iteratorTypes(
+        inputRank, utils::IteratorType::parallel);
+
+    bool inputIsUnsigned = torch_to_linalg::isUnsignedTorchType(
+        cast<BaseTensorType>(op.getInput().getType()).getDtype());
+
+    Value result =
+        linalg::GenericOp::create(
+            rewriter, loc, resultType, ValueRange{input, scales, zeroPoints},
+            init, indexingMaps, iteratorTypes,
+            [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+              // The signedness of the zero point is only known from the
+              // original torch type, since the converted builtin type is
+              // signless.
+              Value value = createDequantizePayload(
+                  b, bodyLoc, getTypeConverter(), args[0], args[1], args[2],
+                  resultType.getElementType(), inputIsUnsigned,
+                  getZeroPointDtype(op.getZeroPoints()));
+              linalg::YieldOp::create(b, bodyLoc, value);
+            })
+            .getResult(0);
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+FailureOr<std::pair<int64_t, int64_t>> getQminQmaxFromDtype(MLIRContext *ctx,
+                                                            int64_t dtypeVal) {
+  FailureOr<Type> maybeType = Torch::getTypeForScalarType(
+      ctx, static_cast<torch_upstream::ScalarType>(dtypeVal));
+  if (failed(maybeType))
+    return failure();
+  auto intTy = dyn_cast<IntegerType>(*maybeType);
+  if (!intTy)
+    return failure();
+
+  // PyTorch only supports int8 for now.
+  // See
+  // https://github.com/pytorch/pytorch/blob/75c19b73/torch/ao/quantization/fx/_decomposed.py#L800
+  if (intTy != mlir::IntegerType::get(ctx, 8, mlir::IntegerType::Signed))
+    return failure();
+
+  unsigned width = intTy.getWidth();
+  int64_t qmin, qmax;
+  if (intTy.isUnsigned()) {
+    qmin = 0;
+    qmax = static_cast<int64_t>(APInt::getMaxValue(width).getZExtValue());
+  } else {
+    qmin = APInt::getSignedMinValue(width).getSExtValue();
+    qmax = APInt::getSignedMaxValue(width).getSExtValue();
+  }
+  return std::make_pair(qmin, qmax);
+}
+
+template <typename OpTy, typename AdaptorTy>
+FailureOr<std::pair<RankedTensorType, int64_t>>
+getChooseQparamsInputInfo(OpTy op, AdaptorTy adaptor,
+                          ConversionPatternRewriter &rewriter) {
+  if (LogicalResult result = verifyLinalgCompatibleTypes(op, rewriter);
+      failed(result))
+    return failure();
+
+  Value input = adaptor.getInput();
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  if (!inputType)
+    return rewriter.notifyMatchFailure(op, "expected ranked input");
+
+  int64_t inputRank = inputType.getRank();
+  if (inputRank < 1)
+    return rewriter.notifyMatchFailure(op, "input must have rank >= 1");
+
+  return std::make_pair(inputType, inputRank);
+}
+
+template <typename OpTy>
+FailureOr<std::pair<double, double>>
+getChooseQparamsQminQmax(OpTy op, ConversionPatternRewriter &rewriter) {
+  int64_t dtypeVal;
+  if (!matchPattern(op.getDtype(), m_TorchConstantInt(&dtypeVal)))
+    return rewriter.notifyMatchFailure(op, "dtype must be a constant");
+
+  auto qminqmax = getQminQmaxFromDtype(op->getContext(), dtypeVal);
+  if (failed(qminqmax))
+    return rewriter.notifyMatchFailure(
+        op, "unsupported dtype for choose_qparams_per_token");
+
+  return std::make_pair(static_cast<double>((*qminqmax).first),
+                        static_cast<double>((*qminqmax).second));
+}
+
+class ConvertQuantizedDecomposedChooseQparamsPerTokenAsymmetricOp
+    : public OpConversionPattern<
+          QuantizedDecomposedChooseQparamsPerTokenAsymmetricOp> {
+private:
+  bool allowNonFinites;
+
+public:
+  ConvertQuantizedDecomposedChooseQparamsPerTokenAsymmetricOp(
+      TypeConverter &typeConverter, MLIRContext *context, bool allowNonFinites)
+      : OpConversionPattern(typeConverter, context),
+        allowNonFinites(allowNonFinites) {}
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedChooseQparamsPerTokenAsymmetricOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto inputInfo = getChooseQparamsInputInfo(op, adaptor, rewriter);
+    if (failed(inputInfo))
+      return failure();
+    auto [inputType, inputRank] = *inputInfo;
+
+    auto qminqmax = getChooseQparamsQminQmax(op, rewriter);
+    if (failed(qminqmax))
+      return failure();
+    double qmin = qminqmax->first, qmax = qminqmax->second;
+
+    auto scaleZpTypes =
+        getChooseQparamsScaleZpTypes(op, rewriter, this->getTypeConverter());
+    if (failed(scaleZpTypes))
+      return failure();
+    Type scaleElemType = scaleZpTypes->first, zpElemType = scaleZpTypes->second;
+    // Reference _choose_qparams_per_token_asymmetric_impl computes in
+    // the input dtype and only casts to float64/int64 on return.
+    Type computeType = inputType.getElementType();
+
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+
+    SmallVector<Value> inputSizes = getTensorSizes(rewriter, loc, input);
+    SmallVector<OpFoldResult> outputSizes;
+    for (int64_t i = 0; i < inputRank - 1; ++i)
+      outputSizes.push_back(getAsOpFoldResult(inputSizes[i]));
+    outputSizes.push_back(rewriter.getIndexAttr(1));
+
+    SmallVector<int64_t> outputStaticShape;
+    for (int64_t i = 0; i < inputRank - 1; ++i)
+      outputStaticShape.push_back(inputType.getShape()[i]);
+    outputStaticShape.push_back(1);
+
+    AffineMap inputMap = rewriter.getMultiDimIdentityMap(inputRank);
+    SmallVector<AffineExpr> outExprs;
+    for (int64_t i = 0; i < inputRank - 1; ++i)
+      outExprs.push_back(rewriter.getAffineDimExpr(i));
+    outExprs.push_back(rewriter.getAffineConstantExpr(0));
+    AffineMap outputMap =
+        AffineMap::get(inputRank, 0, outExprs, rewriter.getContext());
+
+    SmallVector<AffineMap> reductionMaps = {inputMap, outputMap, outputMap};
+    SmallVector<utils::IteratorType> reductionIterators(
+        inputRank - 1, utils::IteratorType::parallel);
+    reductionIterators.push_back(utils::IteratorType::reduction);
+
+    RankedTensorType outFType =
+        RankedTensorType::get(outputStaticShape, computeType);
+
+    Value posInf = arith::ConstantOp::create(
+        rewriter, loc,
+        rewriter.getFloatAttr(computeType,
+                              getFloatInf(cast<mlir::FloatType>(computeType),
+                                          /*negative=*/false,
+                                          this->allowNonFinites)));
+    Value negInf = arith::ConstantOp::create(
+        rewriter, loc,
+        rewriter.getFloatAttr(computeType,
+                              getFloatInf(cast<mlir::FloatType>(computeType),
+                                          /*negative=*/true,
+                                          this->allowNonFinites)));
+
+    Value minInit =
+        tensor::EmptyOp::create(rewriter, loc, outputSizes, computeType);
+    Value minInitFilled =
+        linalg::FillOp::create(rewriter, loc, ValueRange{posInf}, minInit)
+            .getResult(0);
+    Value maxInit =
+        tensor::EmptyOp::create(rewriter, loc, outputSizes, computeType);
+    Value maxInitFilled =
+        linalg::FillOp::create(rewriter, loc, ValueRange{negInf}, maxInit)
+            .getResult(0);
+    // single reduction to find min/max values
+    auto minMaxGeneric = linalg::GenericOp::create(
+        rewriter, loc, TypeRange{outFType, outFType}, ValueRange{input},
+        ValueRange{minInitFilled, maxInitFilled}, reductionMaps,
+        reductionIterators,
+        [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+          Value val = args[0];
+          if (val.getType() != computeType)
+            val = arith::ExtFOp::create(b, bodyLoc, computeType, val, {});
+          Value resMin = arith::MinimumFOp::create(b, bodyLoc, val, args[1]);
+          Value resMax = arith::MaximumFOp::create(b, bodyLoc, val, args[2]);
+          linalg::YieldOp::create(b, bodyLoc, ValueRange{resMin, resMax});
+        });
+    Value minTensor = minMaxGeneric.getResult(0);
+    Value maxTensor = minMaxGeneric.getResult(1);
+
+    double eps = static_cast<double>(std::numeric_limits<float>::epsilon());
+    double qrange = static_cast<double>(qmax - qmin);
+
+    RankedTensorType scaleTy =
+        RankedTensorType::get(outputStaticShape, scaleElemType);
+    RankedTensorType zpTy =
+        RankedTensorType::get(outputStaticShape, zpElemType);
+    Value scaleInit =
+        tensor::EmptyOp::create(rewriter, loc, outputSizes, scaleElemType);
+    Value zpInit =
+        tensor::EmptyOp::create(rewriter, loc, outputSizes, zpElemType);
+
+    AffineMap pass2IdentityMap = rewriter.getMultiDimIdentityMap(inputRank);
+    SmallVector<AffineMap> pass2Maps = {pass2IdentityMap, pass2IdentityMap,
+                                        pass2IdentityMap, pass2IdentityMap};
+    SmallVector<utils::IteratorType> pass2Iters(inputRank,
+                                                utils::IteratorType::parallel);
+
+    // Choose per-token asymmetric quantization parameters:
+    //   scale = max((max(0, max_val) - min(0, min_val)) / (qmax - qmin), eps)
+    //
+    //   errSum = (min(0, min_val) / scale + qmin) +
+    //            (max(0, max_val) / scale + qmax)
+    //   zpCandA = qmin - (min(0, min_val) / scale)
+    //   zpCandB = qmax - (max(0, max_val) / scale)
+    //   zero_point = round_even(clamp((errSum > 0) ? zpCandA : zpCandB,
+    //                                qmin, qmax))
+    auto scaleZpGeneric = linalg::GenericOp::create(
+        rewriter, loc, TypeRange{scaleTy, zpTy},
+        ValueRange{minTensor, maxTensor}, ValueRange{scaleInit, zpInit},
+        pass2Maps, pass2Iters,
+        [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+          Value minVal = args[0];
+          Value maxVal = args[1];
+          Value cstQrange = arith::ConstantOp::create(
+              b, bodyLoc, b.getFloatAttr(computeType, qrange));
+          Value cstEps = arith::ConstantOp::create(
+              b, bodyLoc, b.getFloatAttr(computeType, eps));
+          Value cstQminF = arith::ConstantOp::create(
+              b, bodyLoc,
+              b.getFloatAttr(computeType, static_cast<double>(qmin)));
+          Value cstQmaxF = arith::ConstantOp::create(
+              b, bodyLoc,
+              b.getFloatAttr(computeType, static_cast<double>(qmax)));
+
+          Value cstZero = arith::ConstantOp::create(
+              b, bodyLoc, b.getFloatAttr(computeType, 0.0));
+          Value minValNeg =
+              arith::MinimumFOp::create(b, bodyLoc, minVal, cstZero);
+          Value maxValPos =
+              arith::MaximumFOp::create(b, bodyLoc, maxVal, cstZero);
+
+          Value diff = arith::SubFOp::create(b, bodyLoc, maxValPos, minValNeg);
+          Value rawScale = arith::DivFOp::create(b, bodyLoc, diff, cstQrange);
+          Value scale = arith::MaximumFOp::create(b, bodyLoc, rawScale, cstEps);
+
+          Value descaledMin =
+              arith::DivFOp::create(b, bodyLoc, minValNeg, scale);
+          Value descaledMax =
+              arith::DivFOp::create(b, bodyLoc, maxValPos, scale);
+          Value zpFromMinErr =
+              arith::AddFOp::create(b, bodyLoc, cstQminF, descaledMin);
+          Value zpFromMaxErr =
+              arith::AddFOp::create(b, bodyLoc, cstQmaxF, descaledMax);
+          Value errSum =
+              arith::AddFOp::create(b, bodyLoc, zpFromMinErr, zpFromMaxErr);
+          Value cond = arith::CmpFOp::create(
+              b, bodyLoc, arith::CmpFPredicate::OGT, errSum, cstZero);
+          Value zpCandA =
+              arith::SubFOp::create(b, bodyLoc, cstQminF, descaledMin);
+          Value zpCandB =
+              arith::SubFOp::create(b, bodyLoc, cstQmaxF, descaledMax);
+          Value zpF =
+              arith::SelectOp::create(b, bodyLoc, cond, zpCandA, zpCandB);
+          Value zpClamped =
+              arith::MaximumFOp::create(b, bodyLoc, zpF, cstQminF);
+          zpClamped =
+              arith::MinimumFOp::create(b, bodyLoc, zpClamped, cstQmaxF);
+          Value zpRounded = math::RoundEvenOp::create(b, bodyLoc, zpClamped);
+          Value zpI =
+              arith::FPToSIOp::create(b, bodyLoc, zpElemType, zpRounded);
+
+          if (computeType != scaleElemType)
+            scale = arith::ExtFOp::create(b, bodyLoc, scaleElemType, scale, {});
+          linalg::YieldOp::create(b, bodyLoc, ValueRange{scale, zpI});
+        });
+
+    rewriter.replaceOp(op, scaleZpGeneric.getResults());
+    return success();
+  }
+};
+
+class ConvertQuantizedDecomposedChooseQparamsPerTokenOp
+    : public OpConversionPattern<QuantizedDecomposedChooseQparamsPerTokenOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedChooseQparamsPerTokenOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto inputInfo = getChooseQparamsInputInfo(op, adaptor, rewriter);
+    if (failed(inputInfo))
+      return failure();
+    auto [inputType, inputRank] = *inputInfo;
+
+    auto qminqmax = getChooseQparamsQminQmax(op, rewriter);
+    if (failed(qminqmax))
+      return failure();
+    double qmax = (*qminqmax).second;
+
+    auto scaleZpTypes =
+        getChooseQparamsScaleZpTypes(op, rewriter, this->getTypeConverter());
+    if (failed(scaleZpTypes))
+      return failure();
+    Type scaleElemType = scaleZpTypes->first, zpElemType = scaleZpTypes->second;
+    // Reference choose_qparams_per_token computes in the input dtype,
+    // except that f16 is promoted to f32.
+    Type inElemType = inputType.getElementType();
+    Type computeType =
+        inElemType.isF16() ? Type(rewriter.getF32Type()) : inElemType;
+
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+
+    SmallVector<Value> inputSizes = getTensorSizes(rewriter, loc, input);
+    SmallVector<OpFoldResult> outputSizes;
+    for (int64_t i = 0; i < inputRank - 1; ++i)
+      outputSizes.push_back(getAsOpFoldResult(inputSizes[i]));
+    outputSizes.push_back(rewriter.getIndexAttr(1));
+
+    SmallVector<int64_t> outputStaticShape;
+    for (int64_t i = 0; i < inputRank - 1; ++i)
+      outputStaticShape.push_back(inputType.getShape()[i]);
+    outputStaticShape.push_back(1);
+
+    Value absAmaxInitElem = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getFloatAttr(computeType, 0.0));
+    torch_to_linalg::ReductionOpInfo absAmaxOpInfo;
+    absAmaxOpInfo.keepDim = true;
+    absAmaxOpInfo.tensorOperand = input;
+    absAmaxOpInfo.dimSet = {inputRank - 1};
+    Value absAmaxTensor = tensor::CastOp::create(
+        rewriter, loc, RankedTensorType::get(outputStaticShape, computeType),
+        torch_to_linalg::createReductionLinalgGeneric(
+            rewriter, loc, absAmaxOpInfo, absAmaxInitElem,
+            [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+              Value val = args[0];
+              if (val.getType() != computeType)
+                val = arith::ExtFOp::create(b, bodyLoc, computeType, val, {});
+              Value absVal = math::AbsFOp::create(b, bodyLoc, val);
+              Value res =
+                  arith::MaximumFOp::create(b, bodyLoc, absVal, args[1]);
+              linalg::YieldOp::create(b, bodyLoc, res);
+            }));
+
+    double absClampMin = 1e-5;
+    double qmaxF = static_cast<double>(qmax);
+
+    RankedTensorType scaleTy =
+        RankedTensorType::get(outputStaticShape, scaleElemType);
+    RankedTensorType zpTy =
+        RankedTensorType::get(outputStaticShape, zpElemType);
+    Value scaleInit =
+        tensor::EmptyOp::create(rewriter, loc, outputSizes, scaleElemType);
+    Value zpInit =
+        tensor::EmptyOp::create(rewriter, loc, outputSizes, zpElemType);
+
+    AffineMap pass2IdentityMap = rewriter.getMultiDimIdentityMap(inputRank);
+    SmallVector<AffineMap> pass2Maps = {pass2IdentityMap, pass2IdentityMap,
+                                        pass2IdentityMap};
+    SmallVector<utils::IteratorType> pass2Iters(inputRank,
+                                                utils::IteratorType::parallel);
+
+    // Choose per-token symmetric quantization parameters:
+    //   scale = max(abs(max_val), 1e-5) / qmax
+    //   zero_point = 0
+    auto scaleZpGeneric = linalg::GenericOp::create(
+        rewriter, loc, TypeRange{scaleTy, zpTy}, ValueRange{absAmaxTensor},
+        ValueRange{scaleInit, zpInit}, pass2Maps, pass2Iters,
+        [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+          Value cstQmaxF = arith::ConstantOp::create(
+              b, bodyLoc, b.getFloatAttr(computeType, qmaxF));
+          Value cstAbsClampMin = arith::ConstantOp::create(
+              b, bodyLoc, b.getFloatAttr(computeType, absClampMin));
+          Value cstZero = arith::ConstantOp::create(
+              b, bodyLoc, b.getIntegerAttr(zpElemType, 0));
+
+          Value absAmaxVal = args[0];
+          Value clampedAbs =
+              arith::MaximumFOp::create(b, bodyLoc, absAmaxVal, cstAbsClampMin);
+          Value scale = arith::DivFOp::create(b, bodyLoc, clampedAbs, cstQmaxF);
+
+          if (computeType != scaleElemType)
+            scale = arith::ExtFOp::create(b, bodyLoc, scaleElemType, scale, {});
+          linalg::YieldOp::create(b, bodyLoc, ValueRange{scale, cstZero});
+        });
+
+    rewriter.replaceOp(op, scaleZpGeneric.getResults());
+    return success();
+  }
+};
+
+// Returns the indexing maps of input, scale, zero point and result. Unit scale
+// dimensions are broadcast; the others index the blocked input dimensions in
+// order.
+FailureOr<SmallVector<AffineMap>>
+getPerBlockIndexingMaps(OpBuilder &b, ArrayRef<int64_t> inputShape,
+                        Value blockSizeList, ArrayRef<int64_t> scaleShape,
+                        bool hasZeroPoint) {
+  FailureOr<SmallVector<int64_t>> blockSize =
+      getTorchaoBlockSize(blockSizeList, inputShape);
+  if (failed(blockSize))
+    return failure();
+  SmallVector<AffineExpr> blockIndices;
+  SmallVector<int64_t> numBlocks;
+  for (auto [dim, size, block] : llvm::enumerate(inputShape, *blockSize)) {
+    if (size == block)
+      continue;
+    blockIndices.push_back(b.getAffineDimExpr(dim).floorDiv(block));
+    numBlocks.push_back(ShapedType::isDynamic(size) ? size : size / block);
+  }
+  auto scaleBlocks = llvm::make_filter_range(
+      scaleShape, [](int64_t size) { return size != 1; });
+  if (!llvm::equal(scaleBlocks, numBlocks))
+    return failure();
+
+  SmallVector<AffineExpr> qparamsExprs;
+  auto *blockIndex = blockIndices.begin();
+  for (int64_t size : scaleShape)
+    qparamsExprs.push_back(size == 1 ? b.getAffineConstantExpr(0)
+                                     : *blockIndex++);
+  AffineMap qparamsMap =
+      AffineMap::get(inputShape.size(), 0, qparamsExprs, b.getContext());
+
+  AffineMap inputMap = b.getMultiDimIdentityMap(inputShape.size());
+  SmallVector<AffineMap> indexingMaps = {inputMap, qparamsMap};
+  if (hasZeroPoint)
+    indexingMaps.push_back(qparamsMap);
+  indexingMaps.push_back(inputMap);
+  return indexingMaps;
+}
+
+class ConvertTorchaoQuantizeAffineOp
+    : public OpConversionPattern<TorchaoQuantizeAffineOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(TorchaoQuantizeAffineOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (LogicalResult result = verifyLinalgCompatibleTypes(op, rewriter);
+        failed(result))
+      return result;
+    Value input = adaptor.getInput();
+    Value scale = adaptor.getScale();
+    Value zeroPoint = adaptor.getZeroPoint();
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    auto scaleType = dyn_cast<RankedTensorType>(scale.getType());
+    auto zeroPointType = dyn_cast<RankedTensorType>(zeroPoint.getType());
+    auto resultType = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getResult().getType()));
+    if (!inputType || !scaleType || !zeroPointType || !resultType ||
+        zeroPointType.getShape() != scaleType.getShape())
+      return rewriter.notifyMatchFailure(
+          op, "expected ranked tensors and zero_point with the shape of scale");
+
+    FailureOr<SmallVector<AffineMap>> indexingMaps = getPerBlockIndexingMaps(
+        rewriter, inputType.getShape(), op.getBlockSize(), scaleType.getShape(),
+        /*hasZeroPoint=*/true);
+    if (failed(indexingMaps))
+      return rewriter.notifyMatchFailure(
+          op, "expected a block_size list and a scale layout that matches it");
+
+    FailureOr<std::pair<double, double>> bounds = getTorchaoQuantBounds(
+        op.getQuantMin(), op.getQuantMax(), op.getOutputDtype());
+    if (failed(bounds))
+      return rewriter.notifyMatchFailure(
+          op, "expected an integer output_dtype and constant or None "
+              "quant_min/max");
+
+    // Computes in f32, like Inductor.
+    Type computeType = rewriter.getF32Type();
+    Location loc = op.getLoc();
+    Value init = tensor::EmptyOp::create(
+        rewriter, loc, getAsOpFoldResult(getTensorSizes(rewriter, loc, input)),
+        resultType.getElementType());
+    SmallVector<utils::IteratorType> iteratorTypes(
+        inputType.getRank(), utils::IteratorType::parallel);
+    bool resultIsUnsigned = torch_to_linalg::isUnsignedTorchType(
+        cast<BaseTensorType>(op.getResult().getType()).getDtype());
+
+    Value result =
+        linalg::GenericOp::create(
+            rewriter, loc, resultType, ValueRange{input, scale, zeroPoint},
+            init, *indexingMaps, iteratorTypes,
+            [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+              Value value =
+                  convertScalarToDtype(b, bodyLoc, args[0], computeType);
+              Value qmin = arith::ConstantOp::create(
+                  b, bodyLoc, b.getFloatAttr(computeType, bounds->first));
+              Value qmax = arith::ConstantOp::create(
+                  b, bodyLoc, b.getFloatAttr(computeType, bounds->second));
+              value = createQuantizePayload(
+                  b, bodyLoc, getTypeConverter(), value, args[1], args[2], qmin,
+                  qmax, resultType.getElementType(), resultIsUnsigned,
+                  /*roundBeforeAdd=*/true,
+                  getZeroPointDtype(op.getZeroPoint()));
+              linalg::YieldOp::create(b, bodyLoc, value);
+            })
+            .getResult(0);
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+class ConvertTorchaoDequantizeAffineOp
+    : public OpConversionPattern<TorchaoDequantizeAffineOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(TorchaoDequantizeAffineOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (LogicalResult result = verifyLinalgCompatibleTypes(op, rewriter);
+        failed(result))
+      return result;
+    Value input = adaptor.getInput();
+    Value scale = adaptor.getScale();
+    Value zeroPoint = adaptor.getZeroPoint();
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    auto scaleType = dyn_cast<RankedTensorType>(scale.getType());
+    auto zeroPointType = dyn_cast<RankedTensorType>(zeroPoint.getType());
+    auto resultType = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getResult().getType()));
+    bool hasZeroPoint = !isa<Torch::NoneType>(op.getZeroPoint().getType());
+    if (!inputType || !scaleType || !resultType ||
+        (hasZeroPoint &&
+         (!zeroPointType || zeroPointType.getShape() != scaleType.getShape())))
+      return rewriter.notifyMatchFailure(
+          op, "expected ranked tensors and a None zero_point or one with the "
+              "shape of scale");
+
+    FailureOr<SmallVector<AffineMap>> indexingMaps = getPerBlockIndexingMaps(
+        rewriter, inputType.getShape(), op.getBlockSize(), scaleType.getShape(),
+        hasZeroPoint);
+    if (failed(indexingMaps))
+      return rewriter.notifyMatchFailure(
+          op, "expected a block_size list and a scale layout that matches it");
+
+    // Computes in f32, like Inductor.
+    Type computeType = rewriter.getF32Type();
+    SmallVector<Value> inputs = {input, scale};
+    if (hasZeroPoint)
+      inputs.push_back(zeroPoint);
+    Location loc = op.getLoc();
+    Value init = tensor::EmptyOp::create(
+        rewriter, loc, getAsOpFoldResult(getTensorSizes(rewriter, loc, input)),
+        resultType.getElementType());
+    SmallVector<utils::IteratorType> iteratorTypes(
+        inputType.getRank(), utils::IteratorType::parallel);
+
+    Value result =
+        linalg::GenericOp::create(
+            rewriter, loc, resultType, inputs, init, *indexingMaps,
+            iteratorTypes,
+            [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+              Value value = convertScalarToDtype(
+                  b, bodyLoc, args[0], computeType,
+                  cast<BaseTensorType>(op.getInput().getType()).getDtype());
+              if (hasZeroPoint)
+                value = arith::SubFOp::create(
+                    b, bodyLoc, value,
+                    convertScalarToDtype(b, bodyLoc, args[2], computeType,
+                                         getZeroPointDtype(op.getZeroPoint())));
+              value = arith::MulFOp::create(
+                  b, bodyLoc, value,
+                  convertScalarToDtype(b, bodyLoc, args[1], computeType));
+              value = convertScalarToDtype(b, bodyLoc, value,
+                                           resultType.getElementType());
+              linalg::YieldOp::create(b, bodyLoc, value);
+            })
+            .getResult(0);
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+class ConvertTorchaoChooseQparamsAffineOp
+    : public OpConversionPattern<TorchaoChooseQparamsAffineOp> {
+public:
+  ConvertTorchaoChooseQparamsAffineOp(TypeConverter &typeConverter,
+                                      MLIRContext *context,
+                                      bool allowNonFinites)
+      : OpConversionPattern(typeConverter, context),
+        allowNonFinites(allowNonFinites) {}
+
+private:
+  bool allowNonFinites;
+  LogicalResult
+  matchAndRewrite(TorchaoChooseQparamsAffineOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (LogicalResult result = verifyLinalgCompatibleTypes(op, rewriter);
+        failed(result))
+      return result;
+    Value input = adaptor.getInput();
+    auto inputType = cast<RankedTensorType>(input.getType());
+    auto scaleType = cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getScale().getType()));
+    auto zeroPointType = cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getZeroPoint().getType()));
+    auto inputElemType = cast<mlir::FloatType>(inputType.getElementType());
+
+    std::string mappingName;
+    if (!matchPattern(op.getMappingType(), m_TorchConstantStr(mappingName)))
+      return rewriter.notifyMatchFailure(op,
+                                         "expected a constant mapping_type");
+    std::optional<TorchaoMappingType> mappingType =
+        getTorchaoMappingType(mappingName);
+    if (!mappingType)
+      return rewriter.notifyMatchFailure(
+          op, "expected an ASYMMETRIC, SYMMETRIC or SYMMETRIC_NO_CLIPPING_ERR "
+              "mapping_type");
+
+    FailureOr<std::pair<double, double>> bounds = getTorchaoQuantBounds(
+        op.getQuantMin(), op.getQuantMax(), op.getTargetDtype());
+    if (failed(bounds))
+      return rewriter.notifyMatchFailure(
+          op, "expected an integer target_dtype and constant or None "
+              "quant_min/max");
+    double qmin = bounds->first, qmax = bounds->second;
+
+    double eps;
+    if (isa<Torch::NoneType>(op.getEps().getType()))
+      eps = APFloat::getSmallestNormalized(inputElemType.getFloatSemantics())
+                .convertToDouble();
+    else if (!matchPattern(op.getEps(), m_TorchConstantFloat(&eps)))
+      return rewriter.notifyMatchFailure(op, "expected a constant or None eps");
+
+    bool keepdim;
+    if (!matchPattern(op.getKeepdim(), m_TorchConstantBool(&keepdim)))
+      return rewriter.notifyMatchFailure(op, "expected a constant keepdim");
+
+    ArrayRef<int64_t> inputShape = inputType.getShape();
+    int64_t rank = inputType.getRank();
+    SmallVector<int64_t> torchInputShape = makeShapeTorchCompatible(inputShape);
+    FailureOr<SmallVector<int64_t>> blockSize =
+        getTorchaoBlockSize(op.getBlockSize(), torchInputShape);
+    if (failed(blockSize))
+      return rewriter.notifyMatchFailure(op, "expected a block_size list");
+    SmallVector<bool> reduced, spans;
+    if (!getTorchaoReducedDims(torchInputShape, *blockSize, reduced, spans) &&
+        keepdim)
+      return rewriter.notifyMatchFailure(
+          op, "expected a block_size entry larger than 1 with keepdim");
+    SmallVector<int64_t> expectedShape = makeShapeLLVMCompatible(
+        getTorchaoQparamsShape(torchInputShape, *blockSize, spans, keepdim));
+    if (failed(verifyCompatibleShape(scaleType.getShape(), expectedShape)) ||
+        failed(verifyCompatibleShape(zeroPointType.getShape(), expectedShape)))
+      return rewriter.notifyMatchFailure(
+          op, "expected results of the shape given by block_size and keepdim");
+    int64_t resultRank = expectedShape.size();
+
+    // Expands each reduced dimension to [size / block, block].
+    Location loc = op.getLoc();
+    SmallVector<OpFoldResult> inputSizes =
+        tensor::getMixedSizes(rewriter, loc, input);
+    SmallVector<ReassociationIndices> reassociation;
+    SmallVector<OpFoldResult> expandedSizes, blockSizes;
+    SmallVector<AffineExpr> blockExprs;
+    SmallVector<utils::IteratorType> reductionIterators;
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      int64_t expandedDim = expandedSizes.size();
+      if (!reduced[dim]) {
+        reassociation.push_back({expandedDim});
+        expandedSizes.push_back(inputSizes[dim]);
+        blockSizes.push_back(expandedSizes.back());
+        blockExprs.push_back(rewriter.getAffineDimExpr(expandedDim));
+        reductionIterators.push_back(utils::IteratorType::parallel);
+        continue;
+      }
+      reassociation.push_back({expandedDim, expandedDim + 1});
+      if (spans[dim]) {
+        expandedSizes.push_back(rewriter.getIndexAttr(1));
+        expandedSizes.push_back(inputSizes[dim]);
+      } else {
+        int64_t block = (*blockSize)[dim];
+        if (ShapedType::isDynamic(inputShape[dim]))
+          expandedSizes.push_back(getAsOpFoldResult(arith::DivUIOp::create(
+              rewriter, loc, cast<Value>(inputSizes[dim]),
+              arith::ConstantIndexOp::create(rewriter, loc, block))));
+        else
+          expandedSizes.push_back(
+              rewriter.getIndexAttr(inputShape[dim] / block));
+        expandedSizes.push_back(rewriter.getIndexAttr(block));
+      }
+      blockSizes.push_back(expandedSizes[expandedDim]);
+      blockExprs.push_back(rewriter.getAffineDimExpr(expandedDim));
+      reductionIterators.push_back(utils::IteratorType::parallel);
+      reductionIterators.push_back(utils::IteratorType::reduction);
+    }
+    Value expanded = input;
+    if (rank > 0)
+      expanded = tensor::ExpandShapeOp::create(
+          rewriter, loc,
+          RankedTensorType::get(decomposeMixedValues(expandedSizes).first,
+                                inputElemType),
+          input, reassociation, expandedSizes);
+
+    // Computes the minimum and maximum of each block, in the input dtype.
+    auto createFilled = [&](bool negative) {
+      Value init =
+          tensor::EmptyOp::create(rewriter, loc, blockSizes, inputElemType);
+      Value fill = arith::ConstantOp::create(
+          rewriter, loc,
+          rewriter.getFloatAttr(
+              inputElemType,
+              getFloatInf(inputElemType, negative, allowNonFinites)));
+      return linalg::FillOp::create(rewriter, loc, fill, init).getResult(0);
+    };
+    Value minInit = createFilled(/*negative=*/false);
+    Value maxInit = createFilled(/*negative=*/true);
+    AffineMap expandedMap =
+        rewriter.getMultiDimIdentityMap(expandedSizes.size());
+    AffineMap blockMap = AffineMap::get(expandedSizes.size(), 0, blockExprs,
+                                        rewriter.getContext());
+    auto minMax = linalg::GenericOp::create(
+        rewriter, loc, TypeRange{minInit.getType(), maxInit.getType()},
+        expanded, ValueRange{minInit, maxInit},
+        SmallVector<AffineMap>{expandedMap, blockMap, blockMap},
+        reductionIterators,
+        [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+          Value min = arith::MinimumFOp::create(b, bodyLoc, args[0], args[1]);
+          Value max = arith::MaximumFOp::create(b, bodyLoc, args[0], args[2]);
+          linalg::YieldOp::create(b, bodyLoc, ValueRange{min, max});
+        });
+
+    // Computes the quantization parameters in the result shape. Dropped
+    // dimensions have size 1 in the block shape.
+    SmallVector<AffineExpr> qparamsExprs;
+    SmallVector<OpFoldResult> resultSizes;
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      if (!keepdim && spans[dim]) {
+        qparamsExprs.push_back(rewriter.getAffineConstantExpr(0));
+        continue;
+      }
+      qparamsExprs.push_back(rewriter.getAffineDimExpr(resultSizes.size()));
+      resultSizes.push_back(blockSizes[dim]);
+    }
+    AffineMap qparamsMap =
+        AffineMap::get(resultRank, 0, qparamsExprs, rewriter.getContext());
+    AffineMap resultMap = rewriter.getMultiDimIdentityMap(resultRank);
+    Type scaleElemType = scaleType.getElementType();
+    Type zeroPointElemType = zeroPointType.getElementType();
+    Value scaleInit =
+        tensor::EmptyOp::create(rewriter, loc, resultSizes, scaleElemType);
+    Value zeroPointInit =
+        tensor::EmptyOp::create(rewriter, loc, resultSizes, zeroPointElemType);
+    bool zeroPointIsUnsigned = torch_to_linalg::isUnsignedTorchType(
+        cast<BaseTensorType>(op.getZeroPoint().getType()).getDtype());
+
+    auto qparams = linalg::GenericOp::create(
+        rewriter, loc, TypeRange{scaleInit.getType(), zeroPointInit.getType()},
+        minMax.getResults(), ValueRange{scaleInit, zeroPointInit},
+        SmallVector<AffineMap>{qparamsMap, qparamsMap, resultMap, resultMap},
+        SmallVector<utils::IteratorType>(resultRank,
+                                         utils::IteratorType::parallel),
+        [&](OpBuilder &b, Location bodyLoc, ValueRange args) {
+          Type computeType = b.getF32Type();
+          auto constant = [&](double value) -> Value {
+            return arith::ConstantOp::create(
+                b, bodyLoc, b.getFloatAttr(computeType, value));
+          };
+          // Rounds an f32 result to the input dtype, as eager PyTorch does.
+          auto round = [&](Value value) -> Value {
+            if (inputElemType == computeType)
+              return value;
+            Value narrow =
+                arith::TruncFOp::create(b, bodyLoc, inputElemType, value);
+            return arith::ExtFOp::create(b, bodyLoc, computeType, narrow, {});
+          };
+          Value min = convertScalarToDtype(b, bodyLoc, args[0], computeType);
+          Value max = convertScalarToDtype(b, bodyLoc, args[1], computeType);
+          Value zero = constant(0.0);
+          Value minNeg = arith::MinimumFOp::create(b, bodyLoc, min, zero);
+          Value maxPos = arith::MaximumFOp::create(b, bodyLoc, max, zero);
+
+          Value scale, zeroPoint;
+          if (*mappingType == TorchaoMappingType::Symmetric) {
+            // scale = max(-min_neg, max_pos) / ((qmax - qmin) / 2)
+            Value absMax = arith::MaximumFOp::create(
+                b, bodyLoc, arith::NegFOp::create(b, bodyLoc, minNeg), maxPos);
+            scale = round(arith::DivFOp::create(b, bodyLoc, absMax,
+                                                constant((qmax - qmin) / 2)));
+          } else if (*mappingType ==
+                     TorchaoMappingType::SymmetricNoClippingErr) {
+            // scale = smin > smax ? smin : smax, with smin = min_neg / qmin
+            // and smax = max_pos / qmax
+            Value smin = round(
+                arith::DivFOp::create(b, bodyLoc, minNeg, constant(qmin)));
+            Value smax = round(
+                arith::DivFOp::create(b, bodyLoc, maxPos, constant(qmax)));
+            Value isSminLarger = arith::CmpFOp::create(
+                b, bodyLoc, arith::CmpFPredicate::OGT, smin, smax);
+            scale =
+                arith::SelectOp::create(b, bodyLoc, isSminLarger, smin, smax);
+          } else {
+            // scale = (max_pos - min_neg) / (qmax - qmin)
+            Value range =
+                round(arith::SubFOp::create(b, bodyLoc, maxPos, minNeg));
+            scale = round(arith::DivFOp::create(b, bodyLoc, range,
+                                                constant(qmax - qmin)));
+          }
+          scale = round(
+              arith::MaximumFOp::create(b, bodyLoc, scale, constant(eps)));
+
+          if (*mappingType == TorchaoMappingType::Asymmetric) {
+            // zero_point = clamp(qmin - round(min_neg / scale), qmin, qmax)
+            Value descaledMin =
+                round(arith::DivFOp::create(b, bodyLoc, minNeg, scale));
+            descaledMin = math::RoundEvenOp::create(b, bodyLoc, descaledMin);
+            zeroPoint = round(
+                arith::SubFOp::create(b, bodyLoc, constant(qmin), descaledMin));
+            zeroPoint = arith::MaximumFOp::create(b, bodyLoc, zeroPoint,
+                                                  constant(qmin));
+            zeroPoint = round(arith::MinimumFOp::create(b, bodyLoc, zeroPoint,
+                                                        constant(qmax)));
+          } else {
+            // Python's int() truncates the midpoint of the range, which
+            // torch.full_like stores in the input dtype.
+            zeroPoint = round(constant(std::trunc((qmax + qmin + 1) / 2)));
+          }
+
+          scale = convertScalarToDtype(b, bodyLoc, scale, scaleElemType);
+          if (isa<mlir::FloatType>(zeroPointElemType))
+            zeroPoint =
+                convertScalarToDtype(b, bodyLoc, zeroPoint, zeroPointElemType);
+          else if (zeroPointIsUnsigned)
+            zeroPoint = arith::FPToUIOp::create(b, bodyLoc, zeroPointElemType,
+                                                zeroPoint);
+          else
+            zeroPoint = arith::FPToSIOp::create(b, bodyLoc, zeroPointElemType,
+                                                zeroPoint);
+          linalg::YieldOp::create(b, bodyLoc, ValueRange{scale, zeroPoint});
+        });
+
+    // Casts dynamic result sizes to the static sizes of the result types.
+    Value scale =
+        tensor::CastOp::create(rewriter, loc, scaleType, qparams.getResult(0));
+    Value zeroPoint = tensor::CastOp::create(rewriter, loc, zeroPointType,
+                                             qparams.getResult(1));
+    rewriter.replaceOp(op, {scale, zeroPoint});
     return success();
   }
 };
@@ -2018,7 +3618,8 @@ public:
             return;
           }
           linalg::YieldOp::create(b, loc, result);
-        });
+        },
+        /*sourceOp=*/op);
     if (hadErrorCreatingPayload)
       return failure();
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, resultType, generic);
@@ -2656,7 +4257,7 @@ public:
         [&](OpBuilder &b, Location loc, ValueRange args) {
           Value value = createDequantizePayload(
               b, loc, converter, args[0], args[1], args[2], args[3].getType(),
-              operandIsUnsigned);
+              operandIsUnsigned, getZeroPointDtype(make.getZeroPoint()));
           linalg::YieldOp::create(b, loc, value);
         });
     rewriter.replaceOp(op, linalgOp.getResults());
@@ -2692,6 +4293,26 @@ public:
   LogicalResult
   matchAndRewrite(AtenGridSamplerOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    int64_t interpolationMode;
+    if (matchPattern(op.getInterpolationMode(),
+                     m_TorchConstantInt(&interpolationMode)) &&
+        interpolationMode != 0 && interpolationMode != 1)
+      return rewriter.notifyMatchFailure(
+          op, "only bilinear and nearest interpolation modes are supported");
+    int64_t paddingMode;
+    if (!matchPattern(op.getPaddingMode(), m_TorchConstantInt(&paddingMode)) ||
+        paddingMode != 0)
+      return rewriter.notifyMatchFailure(
+          op, "only a constant zeros padding mode is supported");
+    auto inputTy = cast<RankedTensorType>(adaptor.getInput().getType());
+    auto gridTy = cast<RankedTensorType>(adaptor.getGrid().getType());
+    if (inputTy.getRank() != 4 || gridTy.getRank() != 4)
+      return rewriter.notifyMatchFailure(
+          op, "only 4-D input and grid are supported");
+    if (!inputTy.getElementType().isF32() || !gridTy.getElementType().isF32())
+      return rewriter.notifyMatchFailure(
+          op, "only f32 input and grid are supported");
+
     Location loc = op->getLoc();
     Type int64type = rewriter.getI64Type();
     Type floatType = rewriter.getF32Type();
@@ -2722,6 +4343,14 @@ public:
         arith::DivFOp::create(rewriter, loc, innerDim0d, twoFloat);
     Value innerDim1e =
         arith::DivFOp::create(rewriter, loc, innerDim1d, twoFloat);
+    Value innerDim0f =
+        arith::IndexCastOp::create(rewriter, loc, int64type, innerDim0a);
+    Value innerDim1f =
+        arith::IndexCastOp::create(rewriter, loc, int64type, innerDim1a);
+    Value innerDim0g =
+        arith::SIToFPOp::create(rewriter, loc, floatType, innerDim0f);
+    Value innerDim1g =
+        arith::SIToFPOp::create(rewriter, loc, floatType, innerDim1f);
     Value grid = adaptor.getGrid();
     auto gridType = cast<RankedTensorType>(grid.getType());
     auto gridRank = gridType.getRank();
@@ -2755,20 +4384,23 @@ public:
       return res;
     };
 
+    // Nearest mode rounds the source coordinate half to even, as PyTorch
+    // does, and takes `x` when the rounded coordinate equals `lower`.
     auto lambdaNearest = [&](OpBuilder &b, Location loc, Value x, Value y,
-                             Value d) -> Value {
-      Value halfConst = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getFloatAttr(floatType, 0.5));
+                             Value coord, Value lower) -> Value {
+      Value rounded = math::RoundEvenOp::create(b, loc, coord);
       Value checkClosest = arith::CmpFOp::create(
-          b, loc, arith::CmpFPredicate::OLT, d, halfConst);
+          b, loc, arith::CmpFPredicate::OEQ, rounded, lower);
       Value res = arith::SelectOp::create(b, loc, checkClosest, x, y);
       return res;
     };
 
     auto lambdaInterpolate = [&](OpBuilder &b, Location loc, Value iMode,
-                                 Value x, Value y, Value d) -> Value {
+                                 Value x, Value y, Value coord,
+                                 Value lower) -> Value {
+      Value d = arith::SubFOp::create(b, loc, coord, lower);
       Value linear = lambdaLinear(b, loc, x, y, d);
-      Value nearest = lambdaNearest(b, loc, x, y, d);
+      Value nearest = lambdaNearest(b, loc, x, y, coord, lower);
       Value zeroInt =
           arith::ConstantOp::create(b, loc, b.getIntegerAttr(int64type, 0));
       Value checkMode = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
@@ -2798,94 +4430,82 @@ public:
         [&](OpBuilder &b, Location loc, ValueRange args) {
           Value gr0 = args[1];
           Value gr1 = args[0];
-          Value gr0Half = arith::DivFOp::create(b, loc, gr0, twoFloat);
-          Value gr1Half = arith::DivFOp::create(b, loc, gr1, twoFloat);
-          Value gr0HalfSelect =
-              arith::SelectOp::create(b, loc, alignCorners, zeroFloat, gr0Half);
-          Value gr1HalfSelect =
-              arith::SelectOp::create(b, loc, alignCorners, zeroFloat, gr1Half);
+          // Unnormalize the grid to the coordinate PyTorch computes, so that
+          // nearest mode rounds the same value near a tie. Without
+          // align_corners this follows PyTorch's operation order,
+          // ((g + 1) * size - 1) / 2. With align_corners,
+          // (g + 1) * ((size - 1) / 2) equals PyTorch's
+          // ((g + 1) / 2) * (size - 1) because halving is exact.
           Value gplus0 = arith::AddFOp::create(b, loc, gr0, oneFloat);
           Value gplus1 = arith::AddFOp::create(b, loc, gr1, oneFloat);
-          Value gPlusMul0 = arith::MulFOp::create(b, loc, gplus0, innerDim0e);
-          Value gPlusMul1 = arith::MulFOp::create(b, loc, gplus1, innerDim1e);
-          Value result0 =
-              arith::AddFOp::create(b, loc, gPlusMul0, gr0HalfSelect);
-          Value result1 =
-              arith::AddFOp::create(b, loc, gPlusMul1, gr1HalfSelect);
-          Value checkLowerBound0 = arith::CmpFOp::create(
-              b, loc, arith::CmpFPredicate::OLT, result0, zeroFloat);
-          Value checkLowerBound1 = arith::CmpFOp::create(
-              b, loc, arith::CmpFPredicate::OLT, result1, zeroFloat);
-          Value lowerOrig0 =
-              arith::FPToSIOp::create(b, loc, int64type, result0);
-          Value lowerOrig1 =
-              arith::FPToSIOp::create(b, loc, int64type, result1);
+          Value aligned0 = arith::MulFOp::create(b, loc, gplus0, innerDim0e);
+          Value aligned1 = arith::MulFOp::create(b, loc, gplus1, innerDim1e);
+          Value gPlusMul0 = arith::MulFOp::create(b, loc, gplus0, innerDim0g);
+          Value gPlusMul1 = arith::MulFOp::create(b, loc, gplus1, innerDim1g);
+          Value gPlusMulSub0 =
+              arith::SubFOp::create(b, loc, gPlusMul0, oneFloat);
+          Value gPlusMulSub1 =
+              arith::SubFOp::create(b, loc, gPlusMul1, oneFloat);
+          Value unaligned0 =
+              arith::DivFOp::create(b, loc, gPlusMulSub0, twoFloat);
+          Value unaligned1 =
+              arith::DivFOp::create(b, loc, gPlusMulSub1, twoFloat);
+          Value result0 = arith::SelectOp::create(b, loc, alignCorners,
+                                                  aligned0, unaligned0);
+          Value result1 = arith::SelectOp::create(b, loc, alignCorners,
+                                                  aligned1, unaligned1);
+          // Neighbours outside the input read as zero padding, as in PyTorch.
+          // The extracts use indices clamped into the input, and each result
+          // is zeroed unless both of its unclamped indices are in bounds.
+          Value lowerF0 = math::FloorOp::create(b, loc, result0);
+          Value lowerF1 = math::FloorOp::create(b, loc, result1);
+          Value lower0 = arith::FPToSIOp::create(b, loc, int64type, lowerF0);
+          Value lower1 = arith::FPToSIOp::create(b, loc, int64type, lowerF1);
           Value zeroInt =
               arith::ConstantOp::create(b, loc, b.getIntegerAttr(int64type, 0));
           Value oneInt =
               arith::ConstantOp::create(b, loc, b.getIntegerAttr(int64type, 1));
-          Value lowerSub0 = arith::SubIOp::create(b, loc, lowerOrig0, oneInt);
-          Value lowerSub1 = arith::SubIOp::create(b, loc, lowerOrig1, oneInt);
-          Value lower0 = arith::SelectOp::create(b, loc, checkLowerBound0,
-                                                 lowerSub0, lowerOrig0);
-          Value lower1 = arith::SelectOp::create(b, loc, checkLowerBound1,
-                                                 lowerSub1, lowerOrig1);
-          Value lowerValid0 = arith::SelectOp::create(b, loc, checkLowerBound0,
-                                                      zeroInt, lower0);
-          Value lowerValid1 = arith::SelectOp::create(b, loc, checkLowerBound1,
-                                                      zeroInt, lower1);
-          Value upper0 =
-              arith::AddIOp::create(b, loc, int64type, lower0, oneInt);
-          Value upper1 =
-              arith::AddIOp::create(b, loc, int64type, lower1, oneInt);
-          Value notValidUpper0 = arith::CmpIOp::create(
-              rewriter, loc, arith::CmpIPredicate::sgt, upper0, innerDim0c);
-          Value notValidUpper1 = arith::CmpIOp::create(
-              rewriter, loc, arith::CmpIPredicate::sgt, upper1, innerDim1c);
-          Value upperValid0 =
-              arith::SelectOp::create(b, loc, notValidUpper0, lower0, upper0);
-          Value upperValid1 =
-              arith::SelectOp::create(b, loc, notValidUpper1, lower1, upper1);
-          Value lw0 =
-              arith::IndexCastOp::create(b, loc, b.getIndexType(), lowerValid0);
-          Value lw1 =
-              arith::IndexCastOp::create(b, loc, b.getIndexType(), lowerValid1);
-          Value up0 =
-              arith::IndexCastOp::create(b, loc, b.getIndexType(), upperValid0);
-          Value up1 =
-              arith::IndexCastOp::create(b, loc, b.getIndexType(), upperValid1);
+          Value upper0 = arith::AddIOp::create(b, loc, lower0, oneInt);
+          Value upper1 = arith::AddIOp::create(b, loc, lower1, oneInt);
+          auto inBounds = [&](Value idx, Value maxIdx) -> Value {
+            Value geZero = arith::CmpIOp::create(
+                b, loc, arith::CmpIPredicate::sge, idx, zeroInt);
+            Value leMax = arith::CmpIOp::create(
+                b, loc, arith::CmpIPredicate::sle, idx, maxIdx);
+            return arith::AndIOp::create(b, loc, geZero, leMax);
+          };
+          auto clampToIndex = [&](Value idx, Value maxIdx) -> Value {
+            Value clamped = arith::MaxSIOp::create(b, loc, idx, zeroInt);
+            clamped = arith::MinSIOp::create(b, loc, clamped, maxIdx);
+            return castIntToIndex(b, loc, clamped);
+          };
+          Value lowerIn0 = inBounds(lower0, innerDim0c);
+          Value lowerIn1 = inBounds(lower1, innerDim1c);
+          Value upperIn0 = inBounds(upper0, innerDim0c);
+          Value upperIn1 = inBounds(upper1, innerDim1c);
+          Value lw0 = clampToIndex(lower0, innerDim0c);
+          Value lw1 = clampToIndex(lower1, innerDim1c);
+          Value up0 = clampToIndex(upper0, innerDim0c);
+          Value up1 = clampToIndex(upper1, innerDim1c);
           Value N = linalg::IndexOp::create(b, loc, 0);
           Value C = linalg::IndexOp::create(b, loc, 1);
-          Value result00 = lambdaExtract(b, loc, input, N, C, lw0, lw1);
-          Value result00a = arith::SelectOp::create(b, loc, checkLowerBound0,
-                                                    zeroFloat, result00);
-          Value result00b = arith::SelectOp::create(b, loc, checkLowerBound1,
-                                                    zeroFloat, result00a);
-          Value result01 = lambdaExtract(b, loc, input, N, C, lw0, up1);
-          Value result01a = arith::SelectOp::create(b, loc, notValidUpper1,
-                                                    zeroFloat, result01);
-          Value result01b = arith::SelectOp::create(b, loc, checkLowerBound0,
-                                                    zeroFloat, result01a);
-          Value result10 = lambdaExtract(b, loc, input, N, C, up0, lw1);
-          Value result10a = arith::SelectOp::create(b, loc, notValidUpper0,
-                                                    zeroFloat, result10);
-          Value result10b = arith::SelectOp::create(b, loc, checkLowerBound1,
-                                                    zeroFloat, result10a);
-          Value result11 = lambdaExtract(b, loc, input, N, C, up0, up1);
-          Value result11a = arith::SelectOp::create(b, loc, notValidUpper0,
-                                                    zeroFloat, result11);
-          Value result11b = arith::SelectOp::create(b, loc, notValidUpper1,
-                                                    zeroFloat, result11a);
-          Value lw0a = arith::SIToFPOp::create(b, loc, floatType, lower0);
-          Value lw1a = arith::SIToFPOp::create(b, loc, floatType, lower1);
-          Value d1 = arith::SubFOp::create(b, loc, result0, lw0a);
-          Value d0 = arith::SubFOp::create(b, loc, result1, lw1a);
-          Value resultScaled0 =
-              lambdaInterpolate(b, loc, interMode, result00b, result01b, d0);
-          Value resultScaled1 =
-              lambdaInterpolate(b, loc, interMode, result10b, result11b, d0);
-          Value resultScaled = lambdaInterpolate(
-              b, loc, interMode, resultScaled0, resultScaled1, d1);
+          auto extractOrZero = [&](Value idx0, Value idx1, Value valid0,
+                                   Value valid1) -> Value {
+            Value valid = arith::AndIOp::create(b, loc, valid0, valid1);
+            Value val = lambdaExtract(b, loc, input, N, C, idx0, idx1);
+            return arith::SelectOp::create(b, loc, valid, val, zeroFloat);
+          };
+          Value result00 = extractOrZero(lw0, lw1, lowerIn0, lowerIn1);
+          Value result01 = extractOrZero(lw0, up1, lowerIn0, upperIn1);
+          Value result10 = extractOrZero(up0, lw1, upperIn0, lowerIn1);
+          Value result11 = extractOrZero(up0, up1, upperIn0, upperIn1);
+          Value resultScaled0 = lambdaInterpolate(b, loc, interMode, result00,
+                                                  result01, result1, lowerF1);
+          Value resultScaled1 = lambdaInterpolate(b, loc, interMode, result10,
+                                                  result11, result1, lowerF1);
+          Value resultScaled =
+              lambdaInterpolate(b, loc, interMode, resultScaled0, resultScaled1,
+                                result0, lowerF0);
           linalg::YieldOp::create(b, loc, resultScaled);
         });
     rewriter.replaceOp(op, sGrid.getResults());
@@ -3835,361 +5455,240 @@ public:
 } // namespace
 
 namespace {
+/// Sizes of the rotation, derived from the operands as in ONNX Runtime.
+struct RotaryParameters {
+  int64_t numHeads;
+  int64_t headSize;
+  int64_t rotaryDim;
+};
+} // namespace
+
+/// Returns the sizes of the rotation of `op`, or failure if its operands are
+/// not supported.
+static FailureOr<RotaryParameters> getRotaryParameters(
+    OnnxVariantRotaryEmbeddingOp op, Value input, Value positionIds,
+    Value cosCache, Value sinCache, int64_t interleaved, int64_t numHeads,
+    int64_t rotaryEmbeddingDim, ConversionPatternRewriter &rewriter) {
+  // input        : (batch, seq, hidden) or (batch, num_heads, seq, head_size)
+  // position_ids : (batch, seq), (1) or ()
+  // cos_cache    : (max_seq, rotary_dim / 2)
+  // sin_cache    : same shape as cos_cache
+  auto inputType = cast<RankedTensorType>(input.getType());
+  ArrayRef<int64_t> inputShape = inputType.getShape();
+  int64_t inputRank = inputType.getRank();
+  if (inputRank != 3 && inputRank != 4)
+    return rewriter.notifyMatchFailure(op, "expected input of rank 3 or 4");
+  if (ShapedType::isDynamic(inputShape.back()))
+    return rewriter.notifyMatchFailure(op,
+                                       "expected a static innermost input dim");
+
+  auto positionIdsType = cast<RankedTensorType>(positionIds.getType());
+  SmallVector<int64_t> positionIdsShape = {inputShape[0],
+                                           inputShape[inputRank - 2]};
+  if (positionIdsType.getRank() < 2)
+    positionIdsShape.assign(positionIdsType.getRank(), 1);
+  if (!isa<IntegerType>(positionIdsType.getElementType()) ||
+      failed(
+          verifyCompatibleShape(positionIdsType.getShape(), positionIdsShape)))
+    return rewriter.notifyMatchFailure(
+        op, "expected integer position_ids of shape (batch, seq), (1) or ()");
+
+  auto cosCacheType = cast<RankedTensorType>(cosCache.getType());
+  auto sinCacheType = cast<RankedTensorType>(sinCache.getType());
+  if (!cosCacheType.hasStaticShape() || cosCacheType.getRank() != 2 ||
+      cosCacheType.getShape() != sinCacheType.getShape())
+    return rewriter.notifyMatchFailure(
+        op, "expected static cos_cache and sin_cache of rank 2 and the same "
+            "shape");
+
+  Type elementType = inputType.getElementType();
+  if (!isa<mlir::FloatType>(elementType) ||
+      !llvm::all_equal({elementType, cosCacheType.getElementType(),
+                        sinCacheType.getElementType()}))
+    return rewriter.notifyMatchFailure(
+        op, "expected input, cos_cache and sin_cache of the same float type");
+
+  // ONNX Runtime requires num_heads with rotary_embedding_dim. Without it, a
+  // rank-3 input would take its head size from the cache, which only covers
+  // the rotated part of each head.
+  if (rotaryEmbeddingDim > 0 && numHeads <= 0)
+    return rewriter.notifyMatchFailure(
+        op, "expected num_heads with rotary_embedding_dim");
+
+  // ONNX Runtime's CPU kernel treats other values as 0, its JSEP and DML
+  // kernels as 1.
+  if (interleaved != 0 && interleaved != 1)
+    return rewriter.notifyMatchFailure(op, "expected interleaved to be 0 or 1");
+
+  // An empty cache gives head size 0, which a rank-3 input without num_heads
+  // divides by.
+  int64_t cacheDim = cosCacheType.getDimSize(1);
+  if (cacheDim == 0)
+    return rewriter.notifyMatchFailure(op, "expected a non-empty cos_cache");
+
+  int64_t headSize;
+  if (inputRank == 4)
+    headSize = inputShape[3];
+  else if (numHeads > 0)
+    headSize = inputShape[2] / numHeads;
+  else
+    headSize = cacheDim * 2;
+  int64_t rotaryDim = rotaryEmbeddingDim > 0 ? rotaryEmbeddingDim : headSize;
+  if (rotaryDim > headSize)
+    return rewriter.notifyMatchFailure(
+        op, "expected rotary_embedding_dim <= head_size");
+  // Each rotated pair of values uses one cache entry. ONNX Runtime reads a
+  // wider cache with a row stride of rotary_dim / 2, and ONNX's
+  // RotaryEmbedding rejects it.
+  if (2 * cacheDim != rotaryDim)
+    return rewriter.notifyMatchFailure(
+        op, "expected cos_cache dim 1 to be half the rotary dim");
+  // The interleaved pair of the last element of an odd head is out of bounds.
+  if (interleaved && headSize % 2 != 0)
+    return rewriter.notifyMatchFailure(
+        op, "expected an even head_size when interleaved");
+
+  if (inputRank == 4)
+    return RotaryParameters{inputShape[1], headSize, rotaryDim};
+  if (numHeads <= 0)
+    numHeads = inputShape[2] / headSize;
+  if (numHeads * headSize != inputShape[2])
+    return rewriter.notifyMatchFailure(
+        op, "expected hidden_size to be num_heads * head_size");
+  return RotaryParameters{numHeads, headSize, rotaryDim};
+}
+
+namespace {
 class ConvertOnnxVariantRotaryEmbeddingOp
     : public OpConversionPattern<OnnxVariantRotaryEmbeddingOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
 
-private:
-  struct RotaryParameters {
-    int64_t batchSize;      // May be kDynamic
-    int64_t sequenceLength; // May be kDynamic
-    int64_t hiddenSize;
-    int64_t headSize;
-    int64_t rotaryEmbeddingDim;
-    int64_t numHeads;
-    int64_t maxSequenceLength;
-    int64_t inputRank; // 3 or 4
-  };
-
-  static LogicalResult checkInputs(OnnxVariantRotaryEmbeddingOp op, Value input,
-                                   Value positionIds, Value cosCache,
-                                   Value sinCache, int64_t numHeads,
-                                   int64_t rotaryEmbeddingDim,
-                                   RotaryParameters &parameters,
-                                   ConversionPatternRewriter &rewriter) {
-    //    input        : (batch_size, num_heads, sequence_length, hidden_size)
-    //    position_ids : (batch_size, sequence_length)
-    //    cos_cache    : (max_sequence_length, head_size / 2) or
-    //                   (max_sequence_length, rotary_embedding_dim / 2)
-    //    sin_cache    : (max_sequence_length, head_size / 2) or
-    //                   (max_sequence_length, rotary_embedding_dim / 2)
-
-    // Check input - support both rank 3 and rank 4
-    // Rank 3: (batch_size, sequence_length, hidden_size)
-    // Rank 4: (batch_size, num_heads, sequence_length, head_size)
-    // Dynamic batch/seq dimensions are allowed.
-
-    RankedTensorType inputType = cast<RankedTensorType>(input.getType());
-    SmallVector<int64_t> inputShape{inputType.getShape()};
-    int64_t inputRank = inputShape.size();
-
-    if (inputRank != 3 && inputRank != 4)
-      return rewriter.notifyMatchFailure(
-          op, "input is expected to have rank 3 or 4");
-
-    // For rank 3: hidden_size (dim 2) must be static for reshape computation
-    // For rank 4: head_size (dim 3) must be static
-    if (inputRank == 3 && inputShape[2] == ShapedType::kDynamic)
-      return rewriter.notifyMatchFailure(
-          op, "hidden_size (dim 2) must be static for rank 3 input");
-    if (inputRank == 4 && inputShape[3] == ShapedType::kDynamic)
-      return rewriter.notifyMatchFailure(
-          op, "head_size (dim 3) must be static for rank 4 input");
-
-    // Check position_ids - allow dynamic dims, just check rank
-    RankedTensorType positionIdsType =
-        cast<RankedTensorType>(positionIds.getType());
-
-    SmallVector<int64_t> positionIdsShape{positionIdsType.getShape()};
-    if (positionIdsShape.size() != 2)
-      return rewriter.notifyMatchFailure(
-          op, "position_ids is expected to have rank 2");
-
-    // Check cos_cache and sin_cache
-    RankedTensorType cosCacheType = cast<RankedTensorType>(cosCache.getType());
-    if (!cosCacheType.hasStaticShape())
-      return rewriter.notifyMatchFailure(
-          op, "Unimplemented: expected cos_cache to have static shape");
-
-    SmallVector<int64_t> cosCacheShape{cosCacheType.getShape()};
-    if (cosCacheShape.size() != 2)
-      return rewriter.notifyMatchFailure(
-          op, "cos_cache is expected to have rank 2");
-
-    RankedTensorType sinCacheType = cast<RankedTensorType>(sinCache.getType());
-    if (!sinCacheType.hasStaticShape())
-      return rewriter.notifyMatchFailure(
-          op, "Unimplemented: expected sin_cache to have static shape");
-
-    SmallVector<int64_t> sinCacheShape{sinCacheType.getShape()};
-    if (sinCacheShape.size() != 2)
-      return rewriter.notifyMatchFailure(
-          op, "sin_cache is expected to have rank 2");
-
-    if (!llvm::equal(cosCacheShape, sinCacheShape))
-      return rewriter.notifyMatchFailure(
-          op,
-          "Inputs cos_cache and sin_cache are expected to have the same shape");
-
-    // Check for element types.
-    bool areAllElementTypesEqual = llvm::all_equal(
-        {inputType.getElementType(), cosCacheType.getElementType(),
-         sinCacheType.getElementType()});
-    if (!(areAllElementTypesEqual &&
-          isa<mlir::FloatType>(inputType.getElementType())))
-      return rewriter.notifyMatchFailure(
-          op, "Unimplemented: expected input, cos_cache, and sin_cache to be "
-              "of floating-point type");
-
-    if (!isa<mlir::IntegerType>(positionIdsType.getElementType()))
-      return rewriter.notifyMatchFailure(
-          op, "Unimplemented: expected position_ids to be of integer type");
-
-    // Check num_heads and rotary_embedding_dim
-    if (rotaryEmbeddingDim > 0 && numHeads == 0)
-      return rewriter.notifyMatchFailure(
-          op,
-          "num_heads must be non-zero if rotary_embedding_dim is specified");
-
-    // Compute parameters - headSize always comes from cos_cache (static)
-    int64_t maxSequenceLength = cosCacheShape[0];
-    int64_t headSize = cosCacheShape[1] * 2;
-
-    // hiddenSize computation based on rank
-    int64_t hiddenSize;
-    if (inputRank == 3) {
-      hiddenSize = inputShape[2]; // Must be static (checked above)
-    } else {
-      // For rank 4, hidden = num_heads * head_size
-      if (inputShape[1] != ShapedType::kDynamic &&
-          inputShape[3] != ShapedType::kDynamic) {
-        hiddenSize = inputShape[1] * inputShape[3];
-      } else if (numHeads > 0) {
-        hiddenSize = numHeads * headSize;
-      } else {
-        return rewriter.notifyMatchFailure(
-            op, "num_heads attribute required when input dims are dynamic");
-      }
-    }
-
-    // Override headSize if rotaryEmbeddingDim is specified
-    if (rotaryEmbeddingDim > 0 && numHeads > 0) {
-      headSize = hiddenSize / numHeads;
-    }
-
-    if (rotaryEmbeddingDim > 0 && rotaryEmbeddingDim > headSize)
-      return rewriter.notifyMatchFailure(
-          op, "rotary_embedding_dim must be less than or equal to head_size");
-
-    // numHeads computation
-    int64_t computedNumHeads;
-    if (numHeads > 0) {
-      computedNumHeads = numHeads;
-    } else if (hiddenSize != ShapedType::kDynamic) {
-      computedNumHeads = hiddenSize / headSize;
-    } else {
-      return rewriter.notifyMatchFailure(
-          op, "num_heads attribute required when hidden_size is dynamic");
-    }
-
-    // Check cos_cache input shapes
-    if (cosCacheShape[1] != (headSize / 2) &&
-        (rotaryEmbeddingDim > 0 &&
-         (cosCacheShape[1] != (rotaryEmbeddingDim / 2))))
-      return rewriter.notifyMatchFailure(
-          op, "cos_cache shape dimension 1 should be equal to head_size / 2 "
-              "or rotary_embedding_dim / 2");
-
-    // batch/seq may be dynamic - store the static values or kDynamic
-    int64_t batchSize = inputShape[0];
-    int64_t sequenceLength = inputRank == 3 ? inputShape[1] : inputShape[2];
-
-    parameters.batchSize = batchSize;
-    parameters.sequenceLength = sequenceLength;
-    parameters.hiddenSize = hiddenSize;
-    parameters.headSize = headSize;
-    parameters.numHeads = computedNumHeads;
-    parameters.maxSequenceLength = maxSequenceLength;
-    parameters.rotaryEmbeddingDim =
-        rotaryEmbeddingDim > 0 ? rotaryEmbeddingDim : headSize;
-    parameters.inputRank = inputRank;
-
-    return success();
-  }
-
   LogicalResult
   matchAndRewrite(OnnxVariantRotaryEmbeddingOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-
     if (failed(verifyLinalgCompatibleTypes(op, rewriter)))
       return failure();
 
     Location loc = op.getLoc();
-    const TypeConverter *typeConverter = getTypeConverter();
-    MLIRContext *context = rewriter.getContext();
-
     Value input = adaptor.getInput();
     Value positionIds = adaptor.getPositionIds();
     Value cosCache = adaptor.getCosCache();
     Value sinCache = adaptor.getSinCache();
-
-    RankedTensorType resultType =
-        cast<RankedTensorType>(typeConverter->convertType(op.getType()));
-    RankedTensorType inputType = cast<RankedTensorType>(input.getType());
-
-    if (inputType.getElementType() != resultType.getElementType())
+    auto inputType = cast<RankedTensorType>(input.getType());
+    auto resultType =
+        cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+    if (!tensor::CastOp::areCastCompatible(inputType, resultType))
       return rewriter.notifyMatchFailure(
-          op, "Expected input and result to have the same element type");
+          op, "expected a result type compatible with the input");
+    Type elementType = inputType.getElementType();
 
-    int64_t interleaved, isPackedBatching, numHeads, rotaryEmbeddingDim;
-    if (!matchPattern(op.getInterleaved(), m_TorchConstantInt(&interleaved)))
-      return rewriter.notifyMatchFailure(
-          op, "interleaved must be constant integer");
-    if (!matchPattern(op.getIsPackedBatching(),
-                      m_TorchConstantInt(&isPackedBatching)))
-      return rewriter.notifyMatchFailure(
-          op, "is_packed_batching must be constant integer");
-    if (!matchPattern(op.getNumHeads(), m_TorchConstantInt(&numHeads)))
-      return rewriter.notifyMatchFailure(op,
-                                         "num_heads must be constant integer");
-    if (!matchPattern(op.getRotaryEmbeddingDim(),
+    // ONNX Runtime does not use `scale`, and uses `is_packed_batching` only to
+    // reject seq > max_seq, so the lowering ignores both.
+    int64_t interleaved, numHeads, rotaryEmbeddingDim;
+    if (!matchPattern(op.getInterleaved(), m_TorchConstantInt(&interleaved)) ||
+        !matchPattern(op.getNumHeads(), m_TorchConstantInt(&numHeads)) ||
+        !matchPattern(op.getRotaryEmbeddingDim(),
                       m_TorchConstantInt(&rotaryEmbeddingDim)))
-      return rewriter.notifyMatchFailure(
-          op, "rotary_embedding_dim must be constant integer");
+      return rewriter.notifyMatchFailure(op, "expected constant attributes");
 
-    double scale;
-    if (!matchPattern(op.getScale(), m_TorchConstantFloat(&scale)))
-      return rewriter.notifyMatchFailure(op, "scale must be constant float");
+    FailureOr<RotaryParameters> parameters = getRotaryParameters(
+        op, input, positionIds, cosCache, sinCache, interleaved, numHeads,
+        rotaryEmbeddingDim, rewriter);
+    if (failed(parameters))
+      return failure();
 
-    // The `checkInputs` function verifies the validity of all the inputs for
-    // the cases supported by this lowering and also computes the required
-    // rotary parameters.
-    RotaryParameters parameters;
-    if (failed(checkInputs(op, input, positionIds, cosCache, sinCache, numHeads,
-                           rotaryEmbeddingDim, parameters, rewriter)))
-      return rewriter.notifyMatchFailure(
-          op, "Failed to satisfy the constraints in checkInputs function");
-
-    rotaryEmbeddingDim = parameters.rotaryEmbeddingDim;
-    int64_t halfRotaryEmbDim = rotaryEmbeddingDim / 2;
-
-    auto elementType = inputType.getElementType();
-    SmallVector<int64_t> inputShape{inputType.getShape()};
-    bool needsReshape = (parameters.inputRank == 3);
-
-    // Capture original input dims for reshaping back later (only needed for
-    // rank-3 inputs that require reshape)
-    Value origBatchDim, origSeqDim, origHiddenDim;
-
-    // processedInput will always be rank 4 for the linalg.generic
+    // A rank-4 input is (batch, num_heads, seq, head_size). A rank-3 input
+    // (batch, seq, num_heads * head_size) is expanded to
+    // (batch, seq, num_heads, head_size).
+    SmallVector<ReassociationIndices> reassociation = {{0}, {1}, {2, 3}};
     Value processedInput = input;
-    RankedTensorType processedInputType = inputType;
-    if (needsReshape) {
-      origBatchDim = getDimOp(rewriter, loc, input, 0);
-      origSeqDim = getDimOp(rewriter, loc, input, 1);
-      origHiddenDim = getDimOp(rewriter, loc, input, 2);
-
-      // Result type: preserve dynamic markers for batch/seq
-      auto reshapedType =
-          RankedTensorType::get({inputShape[0], parameters.numHeads,
-                                 inputShape[1], parameters.headSize},
-                                elementType);
-
-      // Build i64 shape tensor for tensor.reshape
-      auto i64Type = rewriter.getI64Type();
-      Value numHeadsVal = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getIndexAttr(parameters.numHeads));
-      Value headSizeVal = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getIndexAttr(parameters.headSize));
-      SmallVector<Value> reshapedDimVals = {
-          arith::IndexCastOp::create(rewriter, loc, i64Type, origBatchDim),
-          arith::IndexCastOp::create(rewriter, loc, i64Type, numHeadsVal),
-          arith::IndexCastOp::create(rewriter, loc, i64Type, origSeqDim),
-          arith::IndexCastOp::create(rewriter, loc, i64Type, headSizeVal)};
-      auto shapeType =
-          RankedTensorType::get({static_cast<int64_t>(reshapedDimVals.size())},
-                                rewriter.getI64Type());
-      Value shapeValue = tensor::FromElementsOp::create(
-          rewriter, loc, shapeType, reshapedDimVals);
-      processedInput = tensor::ReshapeOp::create(rewriter, loc, reshapedType,
-                                                 input, shapeValue);
-      processedInputType = reshapedType;
+    unsigned seqDim = 2;
+    if (inputType.getRank() == 3) {
+      auto expandedType = RankedTensorType::get(
+          {inputType.getDimSize(0), inputType.getDimSize(1),
+           parameters->numHeads, parameters->headSize},
+          elementType);
+      processedInput = tensor::ExpandShapeOp::create(
+          rewriter, loc, expandedType, input, reassociation);
+      seqDim = 1;
     }
 
-    // Build result shape for the rank-4 linalg.generic output
-    // processedInput is always rank 4 at this point
-    SmallVector<OpFoldResult> resultDimsOFR =
-        tensor::getMixedSizes(rewriter, loc, processedInput);
+    Value outTensor = tensor::EmptyOp::create(
+        rewriter, loc, tensor::getMixedSizes(rewriter, loc, processedInput),
+        elementType);
+    Value cstRotaryEmbDim =
+        arith::ConstantIndexOp::create(rewriter, loc, parameters->rotaryDim);
+    Value cstHalfRotaryEmbDim = arith::ConstantIndexOp::create(
+        rewriter, loc, parameters->rotaryDim / 2);
 
-    // Create output tensor with mixed static/dynamic dims
-    Value outTensor =
-        tensor::EmptyOp::create(rewriter, loc, resultDimsOFR, elementType);
-    Value zero = arith::ConstantOp::create(rewriter, loc,
-                                           rewriter.getZeroAttr(elementType));
-    outTensor =
-        linalg::FillOp::create(rewriter, loc, zero, outTensor).getResult(0);
-
-    Value cstFloatOne = arith::ConstantOp::create(
-        rewriter, loc, rewriter.getFloatAttr(elementType, 1.0));
-    Value cstFloatMinusOne = arith::ConstantOp::create(
-        rewriter, loc, rewriter.getFloatAttr(elementType, -1.0));
-    Value cstIndexTwo =
-        arith::ConstantOp::create(rewriter, loc, rewriter.getIndexAttr(2));
-    Value cstIndexOne =
-        arith::ConstantOp::create(rewriter, loc, rewriter.getIndexAttr(1));
-    Value cstRotaryEmbDim = arith::ConstantOp::create(
-        rewriter, loc, rewriter.getIndexAttr(rotaryEmbeddingDim));
-    Value cstHalfRotaryEmbDim = arith::ConstantOp::create(
-        rewriter, loc, rewriter.getIndexAttr(halfRotaryEmbDim));
-
-    // Always rank 4 after reshape
-    unsigned processedRank = 4;
     AffineMap identityMap =
-        AffineMap::getMultiDimIdentityMap(processedRank, context);
-    // position_ids maps to (batch, seq) which is dims (0, 2) for rank 4
-    AffineMap positionIdsMap = identityMap.getSubMap({0, 2});
-
+        AffineMap::getMultiDimIdentityMap(4, rewriter.getContext());
+    // A single position_ids value is an offset added to the seq index.
+    int64_t positionIdsRank =
+        cast<RankedTensorType>(positionIds.getType()).getRank();
+    AffineMap positionIdsMap =
+        positionIdsRank == 2
+            ? identityMap.getSubMap({0, seqDim})
+            : AffineMap::get(
+                  4, 0,
+                  SmallVector<AffineExpr>(positionIdsRank,
+                                          rewriter.getAffineConstantExpr(0)),
+                  rewriter.getContext());
     SmallVector<AffineMap> indexingMaps{identityMap, positionIdsMap,
-                                        /*outputMap=*/identityMap};
+                                        identityMap};
     SmallVector<utils::IteratorType> iteratorTypes(
-        processedRank, utils::IteratorType::parallel);
-
-    auto rotaryEmbedding =
+        4, utils::IteratorType::parallel);
+    Value result =
         linalg::GenericOp::create(
             rewriter, loc, outTensor.getType(),
             ValueRange{processedInput, positionIds}, outTensor, indexingMaps,
             iteratorTypes,
             [&](OpBuilder &builder, Location loc, ValueRange args) {
-              // This linalg.generic will be iterating over the 4 dimensions
-              // of the input "b, n, s, h", respectively.
+              // This linalg.generic iterates over the 4 dims of the processed
+              // input. h is the innermost index and i the 3 outer ones.
               //
               // if (interleaved):
               //     cache_idx = (h / 2) % half_rotary_emb_dim
               //     sign = h & 1
-              //     j = sign ? h - 1: h + 1
+              //     j = sign ? h - 1 : h + 1
               // else:
               //     cache_idx = h % half_rotary_emb_dim
-              //     sign = (h >= rotary_emb_dim)
+              //     sign = (h >= half_rotary_emb_dim)
               //     j = (h + half_rotary_emb_dim) % rotary_emb_dim
               //
-              // orig_input = input[b][n][s][h]
-              // rotated_input = input[b][n][s][j]
-              // position_id = position_ids[b][s]
-              // cos_emb = cos_cache[position_id][cache_idx]
-              // sin_emb = sin_cache[position_id][cache_idx]
-              // out[b][n][s][h] = orig_input * cos_emb
-              //                             +
-              //                  (rotated_input * sin_emb) * sign
+              // position_id = position_ids[batch][seq] or position_ids + seq
+              // cos_term = input[i][h] * cos_cache[position_id][cache_idx]
+              // sin_term = input[i][j] * sin_cache[position_id][cache_idx]
+              // out[i][h] = sign ? cos_term + sin_term : cos_term - sin_term
+              //
+              // An h at or past rotary_emb_dim keeps input[i][h]. The body
+              // still reads its indices, which the modulos and, when
+              // interleaved, the even head_size keep in bounds.
 
-              Value b = linalg::IndexOp::create(builder, loc, 0);
-              Value n = linalg::IndexOp::create(builder, loc, 1);
-              Value s = linalg::IndexOp::create(builder, loc, 2);
-              Value h = linalg::IndexOp::create(builder, loc, 3);
+              SmallVector<Value> indices;
+              for (int64_t dim = 0; dim < 4; ++dim)
+                indices.push_back(linalg::IndexOp::create(builder, loc, dim));
+              Value h = indices.back();
 
               Value cacheIdx, sign, rotatedInputLastIdx;
               if (interleaved) {
+                Value cstIndexOne =
+                    arith::ConstantIndexOp::create(builder, loc, 1);
+                Value cstIndexTwo =
+                    arith::ConstantIndexOp::create(builder, loc, 2);
                 cacheIdx = arith::DivSIOp::create(builder, loc, h, cstIndexTwo);
                 cacheIdx = arith::RemSIOp::create(builder, loc, cacheIdx,
                                                   cstHalfRotaryEmbDim);
                 sign = arith::AndIOp::create(builder, loc, h, cstIndexOne);
-                // Converting sign value from index type to bool type.
-                sign = arith::TruncIOp::create(builder, loc,
-                                               rewriter.getI1Type(), sign);
+                sign = arith::IndexCastOp::create(builder, loc,
+                                                  builder.getI1Type(), sign);
+                Value prevIdx =
+                    arith::SubIOp::create(builder, loc, h, cstIndexOne);
+                Value nextIdx =
+                    arith::AddIOp::create(builder, loc, h, cstIndexOne);
                 rotatedInputLastIdx = arith::SelectOp::create(
-                    builder, loc, sign,
-                    arith::SubIOp::create(builder, loc, h, cstIndexOne),
-                    arith::AddIOp::create(builder, loc, h, cstIndexOne));
+                    builder, loc, sign, prevIdx, nextIdx);
               } else {
                 cacheIdx = arith::RemSIOp::create(builder, loc, h,
                                                   cstHalfRotaryEmbDim);
@@ -4203,71 +5702,42 @@ private:
               }
 
               Value positionId = castIntToIndex(builder, loc, args[1]);
+              if (positionIdsRank < 2)
+                positionId = arith::AddIOp::create(builder, loc, positionId,
+                                                   indices[seqDim]);
               Value cosEmb = tensor::ExtractOp::create(
                   builder, loc, cosCache, ValueRange{positionId, cacheIdx});
               Value sinEmb = tensor::ExtractOp::create(
                   builder, loc, sinCache, ValueRange{positionId, cacheIdx});
 
               Value origInput = args[0];
+              indices.back() = rotatedInputLastIdx;
               Value rotatedInput = tensor::ExtractOp::create(
-                  builder, loc, processedInput,
-                  ValueRange{b, n, s, rotatedInputLastIdx});
+                  builder, loc, processedInput, indices);
 
-              Value signMultiplier = arith::SelectOp::create(
-                  builder, loc, sign, cstFloatOne, cstFloatMinusOne);
-
-              Value outputI =
+              Value cosTerm =
                   arith::MulFOp::create(builder, loc, origInput, cosEmb);
-              Value outputJ =
+              Value sinTerm =
                   arith::MulFOp::create(builder, loc, rotatedInput, sinEmb);
-              outputJ =
-                  arith::MulFOp::create(builder, loc, outputJ, signMultiplier);
-              Value out = arith::AddFOp::create(builder, loc, outputI, outputJ);
+              Value sum = arith::AddFOp::create(builder, loc, cosTerm, sinTerm);
+              Value diff =
+                  arith::SubFOp::create(builder, loc, cosTerm, sinTerm);
+              Value out =
+                  arith::SelectOp::create(builder, loc, sign, sum, diff);
+              if (parameters->rotaryDim < parameters->headSize) {
+                Value isRotated = arith::CmpIOp::create(
+                    builder, loc, arith::CmpIPredicate::slt, h,
+                    cstRotaryEmbDim);
+                out = arith::SelectOp::create(builder, loc, isRotated, out,
+                                              origInput);
+              }
               linalg::YieldOp::create(builder, loc, out);
             })
             .getResult(0);
 
-    Value result = rotaryEmbedding;
-
-    // Apply scale if not 1.0
-    if (scale != 1.0) {
-      Value scaleVal = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getFloatAttr(elementType, scale));
-      // Create output tensor with same shape as input
-      Value scaledOutTensor =
-          tensor::EmptyOp::create(rewriter, loc, resultDimsOFR, elementType);
-      result = linalg::GenericOp::create(
-                   rewriter, loc, processedInputType, ValueRange{result},
-                   scaledOutTensor,
-                   SmallVector<AffineMap>{
-                       AffineMap::getMultiDimIdentityMap(4, context),
-                       AffineMap::getMultiDimIdentityMap(4, context)},
-                   SmallVector<utils::IteratorType>(
-                       4, utils::IteratorType::parallel),
-                   [&](OpBuilder &builder, Location loc, ValueRange args) {
-                     Value scaled =
-                         arith::MulFOp::create(builder, loc, args[0], scaleVal);
-                     linalg::YieldOp::create(builder, loc, scaled);
-                   })
-                   .getResult(0);
-    }
-
-    if (needsReshape) {
-      // Reshape (batch, num_heads, seq, head_size) -> (batch, seq, hidden)
-      // Use original input dims to preserve dynamic info
-      // Build i64 shape tensor using original input dims
-      auto i64Type = rewriter.getI64Type();
-      SmallVector<Value> finalDimVals = {
-          arith::IndexCastOp::create(rewriter, loc, i64Type, origBatchDim),
-          arith::IndexCastOp::create(rewriter, loc, i64Type, origSeqDim),
-          arith::IndexCastOp::create(rewriter, loc, i64Type, origHiddenDim)};
-      auto shapeType = RankedTensorType::get(
-          {static_cast<int64_t>(finalDimVals.size())}, rewriter.getI64Type());
-      Value shapeValue = tensor::FromElementsOp::create(
-          rewriter, loc, shapeType, finalDimVals);
-      result = tensor::ReshapeOp::create(rewriter, loc, resultType, result,
-                                         shapeValue);
-    }
+    if (inputType.getRank() == 3)
+      result =
+          tensor::CollapseShapeOp::create(rewriter, loc, result, reassociation);
 
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, resultType, result);
     return success();
@@ -4277,7 +5747,7 @@ private:
 
 void mlir::torch::torch_to_linalg::populateUncategorizedPatternsAndLegality(
     TypeConverter &typeConverter, RewritePatternSet &patterns,
-    ConversionTarget &target) {
+    ConversionTarget &target, bool allowNonFinites) {
   MLIRContext *context = patterns.getContext();
   target.addIllegalOp<
       AtenTanOp, AtenTanhOp, AtenSinhOp, AtenCoshOp, AtenAtanhOp, AtenAcoshOp,
@@ -4306,11 +5776,41 @@ void mlir::torch::torch_to_linalg::populateUncategorizedPatternsAndLegality(
       AtenQuantizePerTensorOp, AtenIscloseOp,
       QuantizedDecomposedDequantizePerTensorOp,
       QuantizedDecomposedQuantizePerTensorOp>();
+  target.addIllegalOp<QuantizedDecomposedQuantizePerTokenOp,
+                      QuantizedDecomposedDequantizePerTokenOp>();
+  patterns.add<ConvertQuantizedDecomposedQuantizePerTokenOp,
+               ConvertQuantizedDecomposedDequantizePerTokenOp>(typeConverter,
+                                                               context);
+  target.addIllegalOp<QuantizedDecomposedChooseQparamsPerTokenAsymmetricOp,
+                      QuantizedDecomposedChooseQparamsPerTokenOp>();
+  patterns.add<ConvertQuantizedDecomposedChooseQparamsPerTokenAsymmetricOp>(
+      typeConverter, context, allowNonFinites);
+  patterns.add<ConvertQuantizedDecomposedChooseQparamsPerTokenOp>(typeConverter,
+                                                                  context);
+  target.addIllegalOp<QuantizedDecomposedQuantizePerChannelGroupOp,
+                      QuantizedDecomposedDequantizePerChannelGroupOp>();
+  patterns.add<ConvertQuantizedDecomposedQuantizePerChannelGroupOp,
+               ConvertQuantizedDecomposedDequantizePerChannelGroupOp>(
+      typeConverter, context);
   target.addIllegalOp<QuantizedDecomposedQuantizePerChannelOp,
                       QuantizedDecomposedDequantizePerChannelOp>();
   patterns.add<ConvertQuantizedDecomposedQuantizePerChannelOp,
                ConvertQuantizedDecomposedDequantizePerChannelOp>(typeConverter,
                                                                  context);
+  target.addIllegalOp<TorchaoQuantizeAffineOp, TorchaoDequantizeAffineOp>();
+  patterns
+      .add<ConvertTorchaoQuantizeAffineOp, ConvertTorchaoDequantizeAffineOp>(
+          typeConverter, context);
+  target.addIllegalOp<TorchaoChooseQparamsAffineOp>();
+  patterns.add<ConvertTorchaoChooseQparamsAffineOp>(typeConverter, context,
+                                                    allowNonFinites);
+  target.addIllegalOp<QuantizedDecomposedChooseQparamsTensorOp,
+                      QuantizedDecomposedChooseQparamsSymmetricTensorOp>();
+  patterns.add<ConvertQuantizedDecomposedChooseQparamsTensorOp<
+                   QuantizedDecomposedChooseQparamsTensorOp>,
+               ConvertQuantizedDecomposedChooseQparamsTensorOp<
+                   QuantizedDecomposedChooseQparamsSymmetricTensorOp>>(
+      typeConverter, context, allowNonFinites);
   patterns.add<ConvertElementwiseOp>(typeConverter, context);
   target.addIllegalOp<AtenNllLossForwardOp>();
   patterns.add<ConvertAtenDetachOp>(typeConverter, context);

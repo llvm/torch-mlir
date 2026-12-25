@@ -39,6 +39,11 @@ def ElementwiseUnaryModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(3, 4))
 
 
+@register_test_case(module_factory=lambda: ElementwiseUnaryModule())
+def ElementwiseUnaryModule_unitDimStride(module, tu: TestUtils):
+    module.forward(tu.rand(4, 1).t())
+
+
 # ==============================================================================
 
 
@@ -1527,6 +1532,68 @@ def ElementwiseGeluApproximateTanhModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(5, 3, low=-0.5, high=0.5))
 
 
+class ElementwiseGeluPrecisionModule(torch.nn.Module):
+    def __init__(self, dtype, approximate="none"):
+        super().__init__()
+        self.dtype = dtype
+        self.approximate = approximate
+
+    @export
+    @annotate_args([None, ([7], torch.float32, True)])
+    def forward(self, x):
+        # Use f32 at the boundary so RefBackend can exercise bf16 internally.
+        return torch.nn.functional.gelu(
+            x.to(self.dtype), approximate=self.approximate
+        ).to(torch.float32)
+
+
+class ElementwiseGeluApproximateTanhPrecisionModule(ElementwiseGeluPrecisionModule):
+    def __init__(self, dtype):
+        super().__init__(dtype, approximate="tanh")
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseGeluApproximateTanhPrecisionModule(torch.float16)
+)
+def ElementwiseGeluApproximateTanhPrecisionModule_f16(module, tu: TestUtils):
+    module.forward(torch.tensor([-3.09765625, -3.0, -2.5, -0.75, 0.0, 0.75, 3.0]))
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseGeluApproximateTanhPrecisionModule(torch.bfloat16)
+)
+def ElementwiseGeluApproximateTanhPrecisionModule_bf16(module, tu: TestUtils):
+    module.forward(torch.tensor([-3.09765625, -3.0, -2.5, -0.75, 0.0, 0.75, 3.0]))
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseGeluApproximateTanhPrecisionModule(torch.float32)
+)
+def ElementwiseGeluApproximateTanhPrecisionModule_f32(module, tu: TestUtils):
+    module.forward(torch.tensor([-3.09765625, -3.0, -2.5, -0.75, 0.0, 0.75, 3.0]))
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseGeluPrecisionModule(torch.float16)
+)
+def ElementwiseGeluPrecisionModule_f16(module, tu: TestUtils):
+    module.forward(torch.tensor([-3.09765625, -3.0, -2.5, -0.75, 0.0, 0.75, 3.0]))
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseGeluPrecisionModule(torch.bfloat16)
+)
+def ElementwiseGeluPrecisionModule_bf16(module, tu: TestUtils):
+    module.forward(torch.tensor([-3.09765625, -3.0, -2.5, -0.75, 0.0, 0.75, 3.0]))
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseGeluPrecisionModule(torch.float32)
+)
+def ElementwiseGeluPrecisionModule_f32(module, tu: TestUtils):
+    module.forward(torch.tensor([-3.09765625, -3.0, -2.5, -0.75, 0.0, 0.75, 3.0]))
+
+
 # ==============================================================================
 
 
@@ -1738,6 +1805,58 @@ class ElementwiseMaximumIntModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: ElementwiseMaximumIntModule())
 def ElementwiseMaximumIntModule_basic(module, tu: TestUtils):
     module.forward(tu.randint(3, 5, high=10), tu.randint(3, 5, high=10))
+
+
+# The uint8 inputs include values of 128 and above, which the signed
+# interpretation of the same bits gets wrong.
+
+
+class ElementwiseMaximumUInt8Int16Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.uint8, True),
+            ([-1], torch.int16, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ops.aten.maximum(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseMaximumUInt8Int16Module())
+def ElementwiseMaximumUInt8Int16Module_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([0, 5, 127, 128, 200, 255], dtype=torch.uint8),
+        torch.tensor([-1, 7, -1, 130, -1, 300], dtype=torch.int16),
+    )
+
+
+class ElementwiseMinimumUInt8Int16Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.uint8, True),
+            ([-1], torch.int16, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ops.aten.minimum(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseMinimumUInt8Int16Module())
+def ElementwiseMinimumUInt8Int16Module_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([0, 5, 127, 128, 200, 255], dtype=torch.uint8),
+        torch.tensor([-1, 7, -1, 130, 300, 100], dtype=torch.int16),
+    )
 
 
 # ==============================================================================
@@ -2238,6 +2357,70 @@ def ElementwiseClampTensorIntModule_basic(module, tu: TestUtils):
     )
 
 
+# The uint8 inputs include values of 128 and above, which the signed
+# interpretation of the same bits gets wrong. The RefBackend returns integer
+# results as signed, so uint8 results are returned as int64.
+
+
+class ElementwiseClampTensorUInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.uint8, True),
+            ([1], torch.uint8, True),
+            ([1], torch.uint8, True),
+        ]
+    )
+    def forward(self, x, min, max):
+        min_clamp = torch.clamp(x, min)
+        max_clamp = torch.clamp(x, max=max)
+        both_clamp = torch.clamp(x, min=min, max=max)
+        return (
+            min_clamp.to(torch.int64),
+            max_clamp.to(torch.int64),
+            both_clamp.to(torch.int64),
+        )
+
+
+@register_test_case(module_factory=lambda: ElementwiseClampTensorUInt8Module())
+def ElementwiseClampTensorUInt8Module_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([0, 5, 127, 128, 200, 255], dtype=torch.uint8),
+        torch.tensor([10], dtype=torch.uint8),
+        torch.tensor([250], dtype=torch.uint8),
+    )
+
+
+class ElementwiseClampTensorUInt8Int16Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.uint8, True),
+            ([1], torch.int16, True),
+            ([1], torch.int16, True),
+        ]
+    )
+    def forward(self, x, min, max):
+        return torch.clamp(x, min=min, max=max)
+
+
+@register_test_case(module_factory=lambda: ElementwiseClampTensorUInt8Int16Module())
+def ElementwiseClampTensorUInt8Int16Module_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([0, 5, 127, 128, 200, 255], dtype=torch.uint8),
+        torch.tensor([-3], dtype=torch.int16),
+        torch.tensor([210], dtype=torch.int16),
+    )
+
+
 # ==============================================================================
 
 
@@ -2511,6 +2694,58 @@ class ElementwiseMulScalarModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: ElementwiseMulScalarModule())
 def ElementwiseMulScalarModule_basic(module, tu: TestUtils):
     module.forward(tu.randint(3, 4, high=10).to(torch.int32))
+
+
+# ==============================================================================
+
+
+# Folding an int8 add narrows the i64 alpha to int8, and the sum wraps on
+# overflow as in PyTorch: 100 + 100 gives -56.
+class ElementwiseAddTensorInt8OverflowModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.x = torch.tensor([100], dtype=torch.int8)
+
+    @export
+    @annotate_args(
+        [
+            None,
+        ]
+    )
+    def forward(self):
+        return self.x + self.x
+
+
+@register_test_case(module_factory=lambda: ElementwiseAddTensorInt8OverflowModule())
+def ElementwiseAddTensorInt8OverflowModule_basic(module, tu: TestUtils):
+    module.forward()
+
+
+# ==============================================================================
+
+
+# Folding a float multiply by a negative int scalar reads the i64 scalar as
+# signed, so -1 multiplies by -1.0 and not by 2^64 - 1.
+class ElementwiseMulScalarFloatTensorNegIntModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.x = torch.tensor([1.5], dtype=torch.float32)
+
+    @export
+    @annotate_args(
+        [
+            None,
+        ]
+    )
+    def forward(self):
+        return torch.mul(self.x, -1)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseMulScalarFloatTensorNegIntModule()
+)
+def ElementwiseMulScalarFloatTensorNegIntModule_basic(module, tu: TestUtils):
+    module.forward()
 
 
 # ==============================================================================
@@ -3290,6 +3525,69 @@ def ElementwiseLogAddExpBroadcastModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class ElementwiseLogAddExpLargeMagnitudeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ops.aten.logaddexp(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseLogAddExpLargeMagnitudeModule())
+def ElementwiseLogAddExpLargeMagnitudeModule_basic(module, tu: TestUtils):
+    # Inputs beyond the fp32 exp overflow threshold (~88). The naive
+    # log(exp(a) + exp(b)) decomposition overflows these to +inf; the stable
+    # max + log1p(exp(-|a - b|)) form used by DecomposeAtenLogAddExpOp stays
+    # finite and matches eager.
+    module.forward(
+        torch.tensor([[100.0, 90.0, -50.0], [120.0, 88.0, 200.0]]),
+        torch.tensor([[95.0, 88.0, 200.0], [119.0, 90.0, 199.0]]),
+    )
+
+
+# ==============================================================================
+
+
+class ElementwiseLogAddExpInfModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ops.aten.logaddexp(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseLogAddExpInfModule())
+def ElementwiseLogAddExpInfModule_basic(module, tu: TestUtils):
+    # When both inputs are the same infinity, a - b is NaN. The inf-mask guard
+    # in DecomposeAtenLogAddExpOp selects the shared infinity so the result
+    # matches eager (+inf / -inf) instead of degenerating to NaN. The remaining
+    # columns cover mixed and finite cases where the mask must stay inactive.
+    inf = float("inf")
+    module.forward(
+        torch.tensor([[inf, -inf, inf, 2.0], [inf, -inf, -inf, inf]]),
+        torch.tensor([[inf, -inf, -inf, 3.0], [1.0, 2.0, inf, -inf]]),
+    )
+
+
+# ==============================================================================
+
+
 class ElementwiseLogAddExp2Module(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -3333,6 +3631,67 @@ class ElementwiseLogAddExp2BroadcastModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: ElementwiseLogAddExp2BroadcastModule())
 def ElementwiseLogAddExp2BroadcastModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(3, 2, 4), tu.rand(3, 1, 4))
+
+
+# ==============================================================================
+
+
+class ElementwiseLogAddExp2LargeMagnitudeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ops.aten.logaddexp2(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseLogAddExp2LargeMagnitudeModule())
+def ElementwiseLogAddExp2LargeMagnitudeModule_basic(module, tu: TestUtils):
+    # Base-2 analogue: inputs beyond the fp32 exp2 overflow threshold (~127).
+    # The naive log2(2^a + 2^b) form overflows to +inf; the stable
+    # max + log2(1 + 2^(-|a - b|)) form stays finite and matches eager.
+    module.forward(
+        torch.tensor([[130.0, 120.0, -60.0], [150.0, 127.0, 240.0]]),
+        torch.tensor([[125.0, 118.0, 240.0], [149.0, 120.0, 239.0]]),
+    )
+
+
+# ==============================================================================
+
+
+class ElementwiseLogAddExp2InfModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+            ([-1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.ops.aten.logaddexp2(x, y)
+
+
+@register_test_case(module_factory=lambda: ElementwiseLogAddExp2InfModule())
+def ElementwiseLogAddExp2InfModule_basic(module, tu: TestUtils):
+    # Base-2 analogue of the shared-infinity guard: matching +/-inf inputs must
+    # return that infinity rather than NaN, while mixed and finite columns keep
+    # the inf-mask inactive.
+    inf = float("inf")
+    module.forward(
+        torch.tensor([[inf, -inf, inf, 2.0], [inf, -inf, -inf, inf]]),
+        torch.tensor([[inf, -inf, -inf, 3.0], [1.0, 2.0, inf, -inf]]),
+    )
 
 
 # ==============================================================================
@@ -5001,6 +5360,79 @@ def ElementwiseRemainderTensorModule_Int_basic(module, tu: TestUtils):
     )
 
 
+# Remainder of uint8 tensors with values of 128 and above. The RefBackend
+# returns integer results as signed, so the results are returned as int64.
+
+
+class ElementwiseRemainderScalarUInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.remainder(a, 7).to(torch.int64)
+
+
+@register_test_case(module_factory=lambda: ElementwiseRemainderScalarUInt8Module())
+def ElementwiseRemainderScalarUInt8Module_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([0, 5, 127, 128, 200, 255], dtype=torch.uint8))
+
+
+class ElementwiseRemainderScalarUInt8NegativeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        # PyTorch converts the divisor to uint8, so -3 divides as 253.
+        return torch.remainder(a, -3).to(torch.int64)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseRemainderScalarUInt8NegativeModule()
+)
+def ElementwiseRemainderScalarUInt8NegativeModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([0, 5, 127, 128, 200, 252, 253, 255], dtype=torch.uint8)
+    )
+
+
+class ElementwiseRemainderTensorUInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a, b):
+        return torch.remainder(a, b).to(torch.int64)
+
+
+@register_test_case(module_factory=lambda: ElementwiseRemainderTensorUInt8Module())
+def ElementwiseRemainderTensorUInt8Module_basic(module, tu: TestUtils):
+    module.forward(
+        tu.randint(3, 4, low=0, high=256).to(torch.uint8),
+        tu.randint(3, 4, low=1, high=256).to(torch.uint8),
+    )
+
+
 # ==============================================================================
 
 
@@ -5132,8 +5564,8 @@ class ElementwiseDivTensorUnsignedIntegerModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: ElementwiseDivTensorUnsignedIntegerModule())
 def ElementwiseDivTensorUnsignedIntegerModule_basic(module, tu: TestUtils):
     module.forward(
-        tu.randint(3, 4, low=0, high=10).to(torch.uint8),
-        tu.randint(3, 4, low=0, high=10).type(torch.uint8),
+        tu.randint(3, 4, low=0, high=256).to(torch.uint8),
+        tu.randint(3, 4, low=1, high=256).type(torch.uint8),
     )
 
 
@@ -5478,6 +5910,178 @@ def ElementwiseDivTensorRoundingModeFloorIntStaticModule_basic(module, tu: TestU
         tu.randint(3, 4, low=-10, high=10).type(torch.int32),
         tu.randint(3, 4, low=1, high=10).type(torch.int64),
     )
+
+
+# Integer division of uint8 tensors. The dividends and some of the divisors are
+# above 127, where signed division gives different results. The RefBackend
+# returns integer results as signed, so the results are returned as int64.
+
+
+class ElementwiseDivTensorRoundingModeTruncUnsignedModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a, b):
+        return torch.div(a, b, rounding_mode="trunc").to(torch.int64)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseDivTensorRoundingModeTruncUnsignedModule()
+)
+def ElementwiseDivTensorRoundingModeTruncUnsignedModule_basic(module, tu: TestUtils):
+    module.forward(
+        tu.randint(3, 4, low=128, high=256).type(torch.uint8),
+        tu.randint(3, 4, low=1, high=256).type(torch.uint8),
+    )
+
+
+class ElementwiseDivTensorRoundingModeFloorUnsignedModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a, b):
+        return torch.div(a, b, rounding_mode="floor").to(torch.int64)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseDivTensorRoundingModeFloorUnsignedModule()
+)
+def ElementwiseDivTensorRoundingModeFloorUnsignedModule_basic(module, tu: TestUtils):
+    module.forward(
+        tu.randint(3, 4, low=128, high=256).type(torch.uint8),
+        tu.randint(3, 4, low=1, high=256).type(torch.uint8),
+    )
+
+
+class ElementwiseDivScalarRoundingModeFloorUnsignedModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.div(a, 3, rounding_mode="floor").to(torch.int64)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseDivScalarRoundingModeFloorUnsignedModule()
+)
+def ElementwiseDivScalarRoundingModeFloorUnsignedModule_basic(module, tu: TestUtils):
+    module.forward(tu.randint(3, 4, low=128, high=256).type(torch.uint8))
+
+
+class ElementwiseDivTensorRoundingModeTruncMixedSignModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+            ([3, 4], torch.int32, True),
+        ]
+    )
+    def forward(self, a, b):
+        return torch.div(a, b, rounding_mode="trunc").to(torch.int64)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseDivTensorRoundingModeTruncMixedSignModule()
+)
+def ElementwiseDivTensorRoundingModeTruncMixedSignModule_basic(module, tu: TestUtils):
+    module.forward(
+        tu.randint(3, 4, low=128, high=256).type(torch.uint8),
+        tu.randint(3, 4, low=1, high=128).type(torch.int32),
+    )
+
+
+class ElementwiseDivScalarRoundingModeFloorUnsignedNegativeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        # PyTorch converts the divisor to uint8, so -3 divides as 253.
+        return torch.div(a, -3, rounding_mode="floor").to(torch.int64)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseDivScalarRoundingModeFloorUnsignedNegativeModule()
+)
+def ElementwiseDivScalarRoundingModeFloorUnsignedNegativeModule_basic(
+    module, tu: TestUtils
+):
+    module.forward(tu.randint(3, 4, low=0, high=256).type(torch.uint8))
+
+
+class ElementwiseDivScalarRoundingModeFloorInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.int8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.div(a, -3, rounding_mode="floor").to(torch.int64)
+
+
+@register_test_case(
+    module_factory=lambda: ElementwiseDivScalarRoundingModeFloorInt8Module()
+)
+def ElementwiseDivScalarRoundingModeFloorInt8Module_basic(module, tu: TestUtils):
+    module.forward(tu.randint(3, 4, low=-128, high=128).type(torch.int8))
+
+
+class ElementwiseDivScalarUnsignedModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.div(a, -3)
+
+
+@register_test_case(module_factory=lambda: ElementwiseDivScalarUnsignedModule())
+def ElementwiseDivScalarUnsignedModule_basic(module, tu: TestUtils):
+    module.forward(tu.randint(3, 4, low=0, high=256).type(torch.uint8))
 
 
 # ==============================================================================

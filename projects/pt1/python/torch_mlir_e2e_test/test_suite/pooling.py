@@ -796,6 +796,33 @@ def MaxPool3dCeilModeTrueModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(1, 1, 20, 20, 20, low=0.5, high=1.0))
 
 
+class MaxPool3dStaticCeilModeUnitKernelDimModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mp3d = torch.nn.MaxPool3d(
+            kernel_size=[7, 5, 1],
+            stride=[1, 1, 1],
+            padding=[0, 0, 0],
+            dilation=[1, 1, 1],
+            ceil_mode=True,
+        )
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 3, 64, 33, 56], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return self.mp3d(x)
+
+
+@register_test_case(module_factory=lambda: MaxPool3dStaticCeilModeUnitKernelDimModule())
+def MaxPool3dStaticCeilModeUnitKernelDimModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 3, 64, 33, 56, low=0.5, high=1.0))
+
+
 class MaxPool3dSingleIntTupleDilationModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -1054,6 +1081,36 @@ class MaxPool2dWithIndicesCeilModeTrueModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: MaxPool2dWithIndicesCeilModeTrueModule())
 def MaxPool2dWithIndicesCeilModeTrueModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(1, 1, 8, 8, low=0.5, high=1.0))
+
+
+class MaxPool2dWithIndicesUnpaddedModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 2, 3, 6], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.max_pool2d_with_indices(
+            x,
+            kernel_size=[3, 3],
+            stride=[2, 2],
+            padding=[0, 0],
+            dilation=[1, 1],
+            ceil_mode=True,
+        )
+
+
+@register_test_case(module_factory=lambda: MaxPool2dWithIndicesUnpaddedModule())
+def MaxPool2dWithIndicesUnpaddedModule_basic(module, tu: TestUtils):
+    # Opposing channels select different maxima and original spatial indices.
+    # The last horizontal ceil-mode window is partial.
+    plane = torch.arange(18, dtype=torch.float32)
+    module.forward(torch.stack((plane, 100 - plane)).reshape(1, 2, 3, 6))
 
 
 # ==============================================================================
@@ -1571,6 +1628,7 @@ class AvgPool2dDivisorOverrideModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: AvgPool2dDivisorOverrideModule())
 def AvgPool2dDivisorOverrideModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(4, 4, 20, 20, low=-1))
+    module.forward(torch.ones(4, 4, 20, 20))
 
 
 class AvgPool2dCeilModeTrueModule(torch.nn.Module):
@@ -1848,6 +1906,61 @@ class AvgPool3dStaticModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: AvgPool3dStaticModule())
 def AvgPool3dStaticModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(2, 2, 4, 4, 4, low=-1))
+
+
+class AvgPool3dFp32Cancellation(torch.nn.Module):
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 1, 2, 2, 2], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.nn.functional.avg_pool3d(x, 2)
+
+
+@register_test_case(module_factory=lambda: AvgPool3dFp32Cancellation())
+def AvgPool3dFp32Cancellation_basic(module, tu: TestUtils):
+    # Averaging the two depth planes separately loses all six small values
+    # and returns 0. A single FP32 accumulator retains the final three ones,
+    # giving 3 / 8 = 0.375.
+    module.forward(
+        torch.tensor([1e8, 1, 1, 1, -1e8, 1, 1, 1], dtype=torch.float32).reshape(
+            1, 1, 2, 2, 2
+        )
+    )
+
+
+class AvgPool3dSignedZero(torch.nn.Module):
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 4, 2, 2, 2], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        result = torch.nn.functional.avg_pool3d(x, 2, divisor_override=-2)
+        # Reciprocals expose zero signs as infinities to the numerical comparator.
+        return result, torch.ones_like(result) / result
+
+
+@register_test_case(module_factory=lambda: AvgPool3dSignedZero())
+def AvgPool3dSignedZero_basic(module, tu: TestUtils):
+    # CPU eager produces +0 for zero sums even with a negative divisor.
+    # Cover both input zero signs, cancellation, and an ordinary nonzero sum.
+    module.forward(
+        torch.tensor(
+            [
+                [0.0] * 8,
+                [-0.0] * 8,
+                [1.0, -1.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0],
+                [1.0] * 8,
+            ],
+            dtype=torch.float32,
+        ).reshape(1, 4, 2, 2, 2)
+    )
 
 
 class AvgPool3dCountIncludePadFalse(torch.nn.Module):
@@ -2753,6 +2866,39 @@ class AvgPool2dCeilPadNonUnitaryStrides(torch.nn.Module):
 @register_test_case(module_factory=lambda: AvgPool2dCeilPadNonUnitaryStrides())
 def AvgPool2dCeilPadNonUnitaryStrides_basic(module, tu: TestUtils):
     module.forward(tu.rand(1, 1, 4, 4, low=-1))
+
+
+class AvgPool2dCeilScalarKernelStride(torch.nn.Module):
+    # The kernel and stride are given as scalars, which PyTorch expands to
+    # per-dimension lists before the op reaches the torch dialect. With extent
+    # 6, kernel 3 and stride 2, (6 - 3) % 2 is 1, so the trailing ceil_mode
+    # window reads one element past the input on both spatial dims.
+
+    def __init__(self):
+        super().__init__()
+        self.ap2d = torch.nn.AvgPool2d(
+            kernel_size=3,
+            stride=2,
+            padding=0,
+            ceil_mode=True,
+            count_include_pad=False,
+            divisor_override=None,
+        )
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 1, 6, 6], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return self.ap2d(x)
+
+
+@register_test_case(module_factory=lambda: AvgPool2dCeilScalarKernelStride())
+def AvgPool2dCeilScalarKernelStride_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 1, 6, 6, low=-1))
 
 
 class AvgPool2dCeilNoPadStridedIncludePadding(torch.nn.Module):

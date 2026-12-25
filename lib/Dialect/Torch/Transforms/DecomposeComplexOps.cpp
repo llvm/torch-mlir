@@ -8,13 +8,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Traits.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-#include "torch-mlir/Dialect/Torch/IR/TorchDialect.h"
+#include "torch-mlir/Conversion/Utils/Utils.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
 #include "torch-mlir/Dialect/Torch/Transforms/Passes.h"
@@ -23,7 +23,6 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
-#include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <set>
 using namespace mlir;
@@ -1424,6 +1423,50 @@ public:
 } // namespace
 
 namespace {
+class DecomposeAtenGatherOp : public OpRewritePattern<AtenGatherOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(AtenGatherOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = dyn_cast<ValueTensorType>(op.getSelf().getType());
+    auto indexType = dyn_cast<ValueTensorType>(op.getIndex().getType());
+    if (!inputType || !indexType || !inputType.hasSizes() ||
+        !indexType.hasSizes() || !inputType.getSizes().empty() ||
+        !indexType.getSizes().empty())
+      return rewriter.notifyMatchFailure(op, "expected scalar input and index");
+    if (op.getType() != inputType)
+      return rewriter.notifyMatchFailure(
+          op, "expected matching scalar input and result types");
+
+    int64_t dim;
+    if (!matchPattern(op.getDim(), m_TorchConstantInt(&dim)) ||
+        (dim != 0 && dim != -1))
+      return rewriter.notifyMatchFailure(
+          op, "expected scalar gather dimension 0 or -1");
+
+    // Keep the runtime index in a rank-one gather, then restore scalar shape.
+    Location loc = op.getLoc();
+    Value zero =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(0));
+    SmallVector<int64_t> shape{1};
+    Type input1DType =
+        inputType.getWithSizesAndDtype(shape, inputType.getOptionalDtype());
+    Type index1DType =
+        indexType.getWithSizesAndDtype(shape, indexType.getOptionalDtype());
+    Value input =
+        AtenUnsqueezeOp::create(rewriter, loc, input1DType, op.getSelf(), zero);
+    Value index = AtenUnsqueezeOp::create(rewriter, loc, index1DType,
+                                          op.getIndex(), zero);
+    Value gathered = AtenGatherOp::create(rewriter, loc, input1DType, input,
+                                          zero, index, op.getSparseGrad());
+    rewriter.replaceOpWithNewOp<AtenSqueezeDimOp>(op, op.getType(), gathered,
+                                                  zero);
+    return success();
+  }
+};
+} // namespace
+
+namespace {
 class DecomposeAtenSelectIntOp : public OpRewritePattern<AtenSelectIntOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
@@ -1536,6 +1579,12 @@ class DecomposeAtenSplitWithSizesOp
     if (splitSizes.empty())
       return rewriter.notifyMatchFailure(op, "No split sizes");
 
+    for (Value size : splitSizes) {
+      int64_t sizeInt;
+      if (matchPattern(size, m_TorchConstantInt(&sizeInt)) && sizeInt < 0)
+        return rewriter.notifyMatchFailure(op, "Negative split size");
+    }
+
     auto selfTy = dyn_cast<BaseTensorType>(self.getType());
     if (!selfTy || !selfTy.hasSizes())
       return rewriter.notifyMatchFailure(op, "Self shape unknown");
@@ -1545,15 +1594,26 @@ class DecomposeAtenSplitWithSizesOp
     if (!resultTy)
       return rewriter.notifyMatchFailure(op, "Result type not a list");
 
-    auto sliceTy =
-        dyn_cast_or_null<Torch::BaseTensorType>(resultTy.getContainedType());
-    if (!sliceTy || !sliceTy.hasSizes())
-      return rewriter.notifyMatchFailure(op, "Slice type is unknown");
-
     int64_t dimInt = 0;
     bool hasDim = matchPattern(op.getDim(), m_TorchConstantInt(&dimInt));
-    if (dimInt < 0)
-      dimInt += rank;
+    if (hasDim) {
+      dimInt = toPositiveDim(dimInt, rank);
+      if (!isValidDim(dimInt, rank))
+        return rewriter.notifyMatchFailure(op, "Invalid dim");
+    }
+
+    // Derive the slice type from `self` when the list element type has no
+    // sizes, as in the `!torch.list<vtensor>` of the FX importer.
+    auto sliceTy =
+        dyn_cast_or_null<Torch::BaseTensorType>(resultTy.getContainedType());
+    if (!sliceTy || !sliceTy.hasSizes()) {
+      if (!hasDim)
+        return rewriter.notifyMatchFailure(op, "Slice type is unknown");
+      SmallVector<int64_t> sliceSizesFromSelf(selfTy.getSizes());
+      sliceSizesFromSelf[dimInt] = Torch::kUnknownSize;
+      sliceTy = cast<BaseTensorType>(selfTy.getWithSizesAndDtype(
+          sliceSizesFromSelf, selfTy.getOptionalDtype()));
+    }
 
     auto intTy = rewriter.getType<Torch::IntType>();
     Value one =
@@ -1582,6 +1642,14 @@ class DecomposeAtenSplitWithSizesOp
       slices.push_back(slice);
       begin = end;
     }
+
+    // Keep the split's check that the sizes add up to the size of `dim`.
+    // `begin` is now the end of the last slice.
+    Value dimSize = AtenSizeIntOp::create(rewriter, loc, self, op.getDim());
+    Value sizesMatch = AtenEqIntOp::create(rewriter, loc, begin, dimSize);
+    RuntimeAssertOp::create(
+        rewriter, loc, sizesMatch,
+        rewriter.getStringAttr("split dim must be sum of split_sizes"));
 
     rewriter.replaceOpWithNewOp<PrimListConstructOp>(op, resultTy, slices);
     return success();
@@ -2175,6 +2243,10 @@ public:
           createSumAlongDimension(rewriter, loc, op, result, dimValue, false);
     }
 
+    // The broadcast sizes can be more static than the declared type.
+    if (result.getType() != op.getType())
+      result =
+          TensorStaticInfoCastOp::create(rewriter, loc, op.getType(), result);
     rewriter.replaceOp(op, result);
     return success();
   }
@@ -2826,6 +2898,18 @@ public:
     }
 
     int64_t inputRank = inputTy.getSizes().size();
+    if (inputRank == 0) {
+      // Scalar reductions accept dimension 0 or -1 without changing shape.
+      if (dims.size() > 1 || (!dims.empty() && dims[0] != 0 && dims[0] != -1))
+        return rewriter.notifyMatchFailure(
+            op, "invalid scalar reduction dimensions");
+      if (input.getType() != op.getType())
+        return rewriter.notifyMatchFailure(
+            op, "scalar reduction requires matching input and result types");
+      rewriter.replaceOp(op, input);
+      return success();
+    }
+
     llvm::for_each(dims, [&](int64_t &d) { d = toPositiveDim(d, inputRank); });
 
     // For every dimension included in `dim` of the op, iterated over in
@@ -2847,6 +2931,44 @@ public:
       }
     }
     rewriter.replaceOp(op, input);
+    return success();
+  }
+};
+} // namespace
+
+namespace {
+class DecomposeAtenMaxDimOp : public OpRewritePattern<AtenMaxDimOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(AtenMaxDimOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = dyn_cast<ValueTensorType>(op.getSelf().getType());
+    auto indicesType = dyn_cast<ValueTensorType>(op.getIndices().getType());
+    if (!inputType || !inputType.hasSizes() || !inputType.getSizes().empty() ||
+        inputType.getOptionalSparsity() ||
+        !isa_and_nonnull<mlir::FloatType, IntegerType>(
+            inputType.getOptionalDtype()) ||
+        op.getValues().getType() != inputType || !indicesType ||
+        !indicesType.hasSizes() || !indicesType.getSizes().empty() ||
+        indicesType.getOptionalSparsity() || !indicesType.hasDtype() ||
+        !indicesType.getDtype().isSignedInteger(64))
+      return rewriter.notifyMatchFailure(op, "expected a scalar maximum");
+
+    int64_t dim;
+    bool keepDim;
+    if (!matchPattern(op.getDim(), m_TorchConstantInt(&dim)) ||
+        (dim != 0 && dim != -1) ||
+        !matchPattern(op.getKeepdim(), m_TorchConstantBool(&keepDim)))
+      return rewriter.notifyMatchFailure(op,
+                                         "expected a valid constant dimension");
+
+    // Scalar max accepts dim 0 and -1. Both results stay scalar even with
+    // keepdim; forwarding the input also preserves NaNs and signed zero.
+    Value index = ValueTensorLiteralOp::create(
+        rewriter, op.getLoc(), indicesType,
+        DenseIntElementsAttr::get(indicesType.toBuiltinTensor(),
+                                  ArrayRef<int64_t>{0}));
+    rewriter.replaceOp(op, {op.getSelf(), index});
     return success();
   }
 };
@@ -3242,25 +3364,70 @@ public:
 };
 } // namespace
 
+// Numerically stable decomposition of logaddexp / logaddexp2.
+//   logaddexp(a, b)  = log (exp (a) + exp (b))  = m + log1p(exp (-|a - b|))
+//   logaddexp2(a, b) = log2(exp2(a) + exp2(b))  = m + log2(1 + exp2(-|a - b|))
+// where m = max(a, b). Carrying `m` outside the exponential and only ever
+// exponentiating the non-positive value -|a - b| avoids the +inf overflow of
+// the naive `log(exp(a) + exp(b))` form when a or b exceeds ~88 in float32.
+// `useBase2` selects the base-2 variant (exp2/log2); base-e uses log1p
+// directly.
+template <typename OpTy>
+static LogicalResult decomposeLogAddExp(OpTy op, PatternRewriter &rewriter,
+                                        bool useBase2) {
+  Location loc = op.getLoc();
+  Value self = op.getSelf();
+  Value other = op.getOther();
+  auto outTy = cast<BaseTensorType>(op.getType());
+
+  // diff = a - b; |diff|; -|diff|  (broadcast to the result type).
+  Value diff = createTensorSub(rewriter, loc, outTy, self, other);
+  Value absDiff = AtenAbsOp::create(rewriter, loc, outTy, diff);
+  Value negAbsDiff = AtenNegOp::create(rewriter, loc, outTy, absDiff);
+
+  // m = max(a, b).
+  Value maxAB = AtenMaximumOp::create(rewriter, loc, outTy, self, other);
+
+  Value logTerm;
+  if (useBase2) {
+    // log2(1 + exp2(-|a - b|)) -- no log2p1 op, so form 1 + ... explicitly.
+    Value expTerm = AtenExp2Op::create(rewriter, loc, outTy, negAbsDiff);
+    Value one =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(1));
+    Value onePlus = AtenAddScalarOp::create(rewriter, loc, outTy, expTerm,
+                                            /*other=*/one, /*alpha=*/one);
+    logTerm = AtenLog2Op::create(rewriter, loc, outTy, onePlus);
+  } else {
+    // log1p(exp(-|a - b|)).
+    Value expTerm = AtenExpOp::create(rewriter, loc, outTy, negAbsDiff);
+    logTerm = AtenLog1pOp::create(rewriter, loc, outTy, expTerm);
+  }
+
+  Value alpha =
+      ConstantFloatOp::create(rewriter, loc, rewriter.getF64FloatAttr(1));
+  Value stable =
+      AtenAddTensorOp::create(rewriter, loc, outTy, maxAB, logTerm, alpha);
+
+  // When both inputs are the same infinity (a == b == +/-inf) the diff a - b
+  // is NaN, which poisons `stable` into NaN. PyTorch instead returns that
+  // shared infinity. Guard on the already-computed max: whenever m = max(a, b)
+  // is infinite, m is itself the correct answer, so select it over `stable`:
+  //   result = where(isinf(m), m, stable)
+  Type boolTy = outTy.getWithSizesAndDtype(outTy.getOptionalSizes(),
+                                           rewriter.getI1Type());
+  Value maxIsInf = AtenIsinfOp::create(rewriter, loc, boolTy, maxAB);
+  rewriter.replaceOpWithNewOp<AtenWhereSelfOp>(op, outTy, maxIsInf, maxAB,
+                                               stable);
+  return success();
+}
+
 namespace {
 class DecomposeAtenLogAddExpOp : public OpRewritePattern<AtenLogaddexpOp> {
 public:
   using OpRewritePattern<AtenLogaddexpOp>::OpRewritePattern;
   LogicalResult matchAndRewrite(AtenLogaddexpOp op,
                                 PatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    Value self = op.getSelf();
-    Value other = op.getOther();
-    auto outTy = op.getType();
-
-    Value constantOne =
-        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(1));
-    Value expSelf = AtenExpOp::create(rewriter, loc, self.getType(), self);
-    Value expOther = AtenExpOp::create(rewriter, loc, other.getType(), other);
-    Value addValue = AtenAddTensorOp::create(rewriter, loc, outTy, expSelf,
-                                             expOther, constantOne);
-    rewriter.replaceOpWithNewOp<AtenLogOp>(op, outTy, addValue);
-    return success();
+    return decomposeLogAddExp(op, rewriter, /*useBase2=*/false);
   }
 };
 } // namespace
@@ -3271,19 +3438,7 @@ public:
   using OpRewritePattern<AtenLogaddexp2Op>::OpRewritePattern;
   LogicalResult matchAndRewrite(AtenLogaddexp2Op op,
                                 PatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    Value self = op.getSelf();
-    Value other = op.getOther();
-    auto outTy = op.getType();
-
-    Value constantOne =
-        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(1));
-    Value expSelf = AtenExp2Op::create(rewriter, loc, self.getType(), self);
-    Value expOther = AtenExp2Op::create(rewriter, loc, other.getType(), other);
-    Value addValue = AtenAddTensorOp::create(rewriter, loc, outTy, expSelf,
-                                             expOther, constantOne);
-    rewriter.replaceOpWithNewOp<AtenLog2Op>(op, outTy, addValue);
-    return success();
+    return decomposeLogAddExp(op, rewriter, /*useBase2=*/true);
   }
 };
 } // namespace
@@ -5758,15 +5913,13 @@ public:
 };
 } // namespace
 
-// Decompose aten.masked_scatter:
-// def masked_scatter(self: Tensor, mask: Tensor, source: Tensor) -> Tensor:
-//     mask_int = mask + torch.zeros_like(self)
-//     prefix_sum = torch.cumsum(mask_int.flatten(), dim=0)
-//     mask_prefix = torch.clamp(prefix_sum - 1, min=0)
-//     mask = mask.to(torch.bool)
-//     source = source.flatten()[mask_prefix].reshape(mask.shape)
-//     return torch.where(mask, source, self)
 namespace {
+/// Decomposes `aten.masked_scatter` into a gather from the flattened source:
+///   index = clamp(cumsum(flatten(mask + zeros_like(self))) - 1, min=0)
+///   result = where(mask, flatten(source)[index].view(shape), self)
+/// where `shape` is the broadcast shape of self and mask. An empty source
+/// yields `self` broadcast to that shape, and a source of unknown size is
+/// padded by one element before the gather.
 class DecomposeAtenMaskedScatterOp
     : public OpRewritePattern<AtenMaskedScatterOp> {
 public:
@@ -5774,83 +5927,108 @@ public:
   LogicalResult matchAndRewrite(AtenMaskedScatterOp op,
                                 PatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
-    auto context = op.getContext();
+    MLIRContext *context = op.getContext();
     Value mask = op.getMask();
     Value source = op.getSource();
     Value self = op.getSelf();
 
     auto selfTy = cast<BaseTensorType>(self.getType());
+    auto maskTy = cast<BaseTensorType>(mask.getType());
     auto resTy = cast<BaseTensorType>(op.getType());
     auto sourceTy = cast<BaseTensorType>(source.getType());
 
-    if (!resTy || !resTy.hasDtype()) {
-      return rewriter.notifyMatchFailure(op, "result should have dtype");
-    }
-    if (!selfTy || !selfTy.areAllSizesKnown())
+    if (!resTy.hasDtype())
+      return rewriter.notifyMatchFailure(op,
+                                         "expected result with known dtype");
+    if (!selfTy.hasSizes() || !maskTy.hasSizes())
       return rewriter.notifyMatchFailure(
-          op, "Unimplemented: no implementation for rankless tensor");
-    if (!sourceTy || !sourceTy.areAllSizesKnown() || !sourceTy.hasDtype())
+          op, "expected self and mask with known rank");
+    if (!sourceTy.hasSizes() || !sourceTy.hasDtype())
       return rewriter.notifyMatchFailure(
-          op, "Unimplemented: no implementation for rankless tensor");
+          op, "expected source with known rank and dtype");
 
-    int64_t selfNumel = getTensorNumel(self).value(); // as selfTy has sizes
-    int64_t sourceNumel =
-        getTensorNumel(source).value(); // as sourceTy has sizes
-    int64_t selfRank = selfTy.getSizes().size();
-    int64_t sourceRank = sourceTy.getSizes().size();
+    SmallVector<int64_t> broadcastShape;
+    if (!mlir::OpTrait::util::getBroadcastedShape(
+            makeShapeLLVMCompatible(selfTy.getSizes()),
+            makeShapeLLVMCompatible(maskTy.getSizes()), broadcastShape))
+      return rewriter.notifyMatchFailure(
+          op, "expected self and mask with broadcast-compatible shapes");
+    broadcastShape = makeShapeTorchCompatible(broadcastShape);
+    Type broadcastTy =
+        selfTy.getWithSizesAndDtype(broadcastShape, selfTy.getOptionalDtype());
+    int64_t sourceNumel = *getTensorNumel(source);
 
-    Value constZero = Torch::ConstantIntOp::create(
-        rewriter, loc, rewriter.getI64IntegerAttr(0));
-    Value constOne = Torch::ConstantIntOp::create(
-        rewriter, loc, rewriter.getI64IntegerAttr(1));
+    Value constZero =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(0));
+    Value constOne =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(1));
     Value constNone = ConstantNoneOp::create(rewriter, loc);
-    Value selfLastDim = Torch::ConstantIntOp::create(
-        rewriter, loc, rewriter.getI64IntegerAttr(selfRank - 1));
-    Value sourceLastDim = Torch::ConstantIntOp::create(
-        rewriter, loc, rewriter.getI64IntegerAttr(sourceRank - 1));
 
     auto si64Type = IntegerType::get(context, 64, IntegerType::Signed);
-    auto int64Dtype = getDtypeIntValueForType(
-        rewriter, loc,
-        rewriter.getIntegerType(/*width=*/64, /*isSigned=*/true));
-    auto selfIntType = selfTy.getWithSizesAndDtype(selfTy.getSizes(), si64Type);
+    Type intListType = ListType::get(IntType::get(context));
+    Value int64Dtype = getDtypeIntValueForType(rewriter, loc, si64Type);
+    Type selfIntType = selfTy.getWithSizesAndDtype(selfTy.getSizes(), si64Type);
 
-    Value zerosLike = Torch::AtenZerosLikeOp::create(
-        rewriter, loc, selfIntType, self, int64Dtype, constNone, constNone,
-        constNone, constNone);
-    Value maskInt = Torch::AtenAddTensorOp::create(rewriter, loc, selfIntType,
-                                                   mask, zerosLike, constOne);
+    Value zerosLike =
+        AtenZerosLikeOp::create(rewriter, loc, selfIntType, self, int64Dtype,
+                                constNone, constNone, constNone, constNone);
+    Type maskIntType = selfTy.getWithSizesAndDtype(broadcastShape, si64Type);
+    Value maskInt = AtenAddTensorOp::create(rewriter, loc, maskIntType, mask,
+                                            zerosLike, constOne);
+    Value broadcastSizes =
+        AtenSizeOp::create(rewriter, loc, intListType, maskInt);
 
-    auto flattenMaskedType = selfTy.getWithSizesAndDtype(
-        /*optionalSizes=*/{selfNumel}, si64Type);
-    Value maskIntFlatten = Torch::AtenFlattenUsingIntsOp::create(
-        rewriter, loc, flattenMaskedType, maskInt, constZero, selfLastDim);
-    Value prefixSum = Torch::AtenCumsumOp::create(
-        rewriter, loc, flattenMaskedType, maskIntFlatten,
-        /*dim=*/constZero, constNone);
-    Value prefixSumMinusOne = Torch::AtenSubScalarOp::create(
+    if (sourceNumel == 0) {
+      rewriter.replaceOpWithNewOp<AtenBroadcastToOp>(op, resTy, self,
+                                                     broadcastSizes);
+      return success();
+    }
+
+    int64_t broadcastNumel = *getTensorNumel(maskInt);
+    int64_t broadcastRank = broadcastShape.size();
+    int64_t sourceRank = sourceTy.getSizes().size();
+    Value broadcastLastDim = ConstantIntOp::create(
+        rewriter, loc, rewriter.getI64IntegerAttr(broadcastRank - 1));
+    Value sourceLastDim = ConstantIntOp::create(
+        rewriter, loc, rewriter.getI64IntegerAttr(sourceRank - 1));
+
+    Type flattenMaskedType = selfTy.getWithSizesAndDtype(
+        /*optionalSizes=*/{broadcastNumel}, si64Type);
+    Value maskIntFlatten = AtenFlattenUsingIntsOp::create(
+        rewriter, loc, flattenMaskedType, maskInt, constZero, broadcastLastDim);
+    Value prefixSum =
+        AtenCumsumOp::create(rewriter, loc, flattenMaskedType, maskIntFlatten,
+                             /*dim=*/constZero, constNone);
+    Value prefixSumMinusOne = AtenSubScalarOp::create(
         rewriter, loc, flattenMaskedType, prefixSum, constOne, constOne);
-    Value maskPrefix = Torch::AtenClampOp::create(
-        rewriter, loc, flattenMaskedType, prefixSumMinusOne, /*min=*/constZero,
-        /*max=*/constNone);
+    Value maskPrefix = AtenClampOp::create(rewriter, loc, flattenMaskedType,
+                                           prefixSumMinusOne, /*min=*/constZero,
+                                           /*max=*/constNone);
 
-    auto sourceFlattenType = sourceTy.getWithSizesAndDtype(
+    Type sourceFlattenType = sourceTy.getWithSizesAndDtype(
         /*optionalSizes=*/{sourceNumel}, sourceTy.getDtype());
-    Value sourceFlatten = Torch::AtenFlattenUsingIntsOp::create(
+    Value sourceFlatten = AtenFlattenUsingIntsOp::create(
         rewriter, loc, sourceFlattenType, source, constZero, sourceLastDim);
 
-    auto selectSourceType = sourceTy.getWithSizesAndDtype(
-        /*optionalSizes=*/{selfNumel}, sourceTy.getDtype());
-    Value selectSource = Torch::AtenIndexSelectOp::create(
+    // A source of unknown size may be empty at runtime, where even the clamped
+    // index 0 is out of bounds. Pad it by one element, which `where` never
+    // selects, so that the gather stays in bounds.
+    if (sourceNumel == kUnknownSize) {
+      Value padding = PrimListConstructOp::create(
+          rewriter, loc, intListType, ValueRange{constZero, constOne});
+      sourceFlatten = AtenConstantPadNdOp::create(
+          rewriter, loc, sourceFlattenType, sourceFlatten, padding, constZero);
+    }
+
+    Type selectSourceType = sourceTy.getWithSizesAndDtype(
+        /*optionalSizes=*/{broadcastNumel}, sourceTy.getDtype());
+    Value selectSource = AtenIndexSelectOp::create(
         rewriter, loc, selectSourceType, sourceFlatten, constZero, maskPrefix);
 
-    // Reshape normalized output back to the original input shape
-    auto selfShape = AtenSizeOp::create(
-        rewriter, loc, Torch::ListType::get(IntType::get(context)), self);
-    Value sourceReshape = Torch::AtenViewOp::create(rewriter, loc, selfTy,
-                                                    selectSource, selfShape);
-    rewriter.replaceOpWithNewOp<Torch::AtenWhereSelfOp>(op, resTy, mask,
-                                                        sourceReshape, self);
+    Value sourceReshape = AtenViewOp::create(rewriter, loc, broadcastTy,
+                                             selectSource, broadcastSizes);
+    rewriter.replaceOpWithNewOp<AtenWhereSelfOp>(op, resTy, mask, sourceReshape,
+                                                 self);
     return success();
   }
 };
@@ -7393,13 +7571,24 @@ public:
     Value inputTimesBeta =
         AtenMulScalarOp::create(rewriter, loc, inputType, input, op.getBeta());
 
-    // out = log1p(exp(input * beta)) / beta
-    Value exp = AtenExpOp::create(rewriter, loc, inputType, inputTimesBeta);
-    Value log1p = AtenLog1pOp::create(rewriter, loc, inputType, exp);
-    Value out =
-        AtenDivScalarOp::create(rewriter, loc, inputType, log1p, op.getBeta());
+    // out = log1p(exp(z)) / beta, with z = input * beta, computed in the
+    // numerically stable form (max(z, 0) + log1p(exp(-|z|))) / beta. Only ever
+    // exponentiating -|z| <= 0 keeps exp in (0, 1], so the arm stays finite for
+    // all inputs.
+    Value absZ = AtenAbsOp::create(rewriter, loc, inputType, inputTimesBeta);
+    Value negAbsZ = AtenNegOp::create(rewriter, loc, inputType, absZ);
+    Value expNegAbsZ = AtenExpOp::create(rewriter, loc, inputType, negAbsZ);
+    Value log1p = AtenLog1pOp::create(rewriter, loc, inputType, expNegAbsZ);
+    Value reluZ = AtenReluOp::create(rewriter, loc, inputType, inputTimesBeta);
+    Value one =
+        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(1));
+    Value stableSum = AtenAddTensorOp::create(rewriter, loc, inputType, reluZ,
+                                              log1p, /*alpha=*/one);
+    Value out = AtenDivScalarOp::create(rewriter, loc, inputType, stableSum,
+                                        op.getBeta());
 
-    // Select where x * beta > threshold
+    // Select where x * beta > threshold. The threshold arm returns x directly
+    // (matching eager); the stable arm above is finite for all inputs.
     auto boolResType = inputType.getWithSizesAndDtype(inputType.getSizes(),
                                                       rewriter.getI1Type());
     Value condition = AtenGtScalarOp::create(rewriter, loc, boolResType,
@@ -7961,28 +8150,61 @@ class DecomposeAtenLayerNormOp : public OpRewritePattern<AtenLayerNormOp> {
 namespace {
 class DecomposeAtenInstanceNormOp
     : public OpRewritePattern<AtenInstanceNormOp> {
+public:
   using OpRewritePattern<AtenInstanceNormOp>::OpRewritePattern;
   LogicalResult matchAndRewrite(AtenInstanceNormOp op,
                                 PatternRewriter &rewriter) const override {
-
     Location loc = op.getLoc();
-    auto context = op.getContext();
+    MLIRContext *context = op.getContext();
 
     auto inputTy = cast<BaseTensorType>(op.getInput().getType());
+    if (!inputTy.hasSizes() ||
+        !isa_and_nonnull<mlir::FloatType>(inputTy.getOptionalDtype()))
+      return rewriter.notifyMatchFailure(
+          op, "expected input with sizes and a float dtype");
+    bool useInputStats;
+    if (!matchPattern(op.getUseInputStats(),
+                      m_TorchConstantBool(&useInputStats)))
+      return rewriter.notifyMatchFailure(
+          op, "use_input_stats must be a constant bool");
+    auto isNoneOrRank1 = [](Value v) {
+      return isa<Torch::NoneType>(v.getType()) ||
+             (isa<BaseTensorType>(v.getType()) && getTensorRank(v) == 1);
+    };
+    if (!isNoneOrRank1(op.getWeight()) || !isNoneOrRank1(op.getBias()))
+      return rewriter.notifyMatchFailure(
+          op, "expected weight and bias to be None or rank-1 tensors");
+
+    // With the running stats, instance_norm is batch_norm in inference mode.
+    if (!useInputStats) {
+      auto hasSizes = [](Value v) {
+        auto tensorTy = dyn_cast<BaseTensorType>(v.getType());
+        return tensorTy && tensorTy.hasSizes();
+      };
+      if (!hasSizes(op.getRunningMean()) || !hasSizes(op.getRunningVar()))
+        return rewriter.notifyMatchFailure(
+            op, "expected running stats to be tensors with sizes");
+      rewriter.replaceOpWithNewOp<AtenBatchNormOp>(
+          op, op.getType(), op.getInput(), op.getWeight(), op.getBias(),
+          op.getRunningMean(), op.getRunningVar(),
+          /*training=*/op.getUseInputStats(), op.getMomentum(), op.getEps(),
+          op.getCudnnEnabled());
+      return success();
+    }
+
     int64_t inputRank = inputTy.getSizes().size();
     SmallVector<int64_t> reducedShape(inputTy.getSizes());
-    SmallVector<int64_t> reduceDimInts;
     SmallVector<Value> reduceDimVals;
-    for (int i = 2; i < inputRank; ++i) {
+    for (int64_t i = 2; i < inputRank; ++i) {
       reducedShape[i] = 1;
       reduceDimVals.push_back(Torch::ConstantIntOp::create(
           rewriter, loc, rewriter.getI64IntegerAttr(i)));
     }
 
-    Type origDtype = inputTy.getOptionalDtype();
+    Type origDtype = inputTy.getDtype();
     Type accDtype = getDefaultAccType(rewriter, origDtype);
-    auto sizesOpt = std::optional<ArrayRef<int64_t>>(inputTy.getSizes());
-    Type inputAccTy = inputTy.getWithSizesAndDtype(sizesOpt, accDtype);
+    Type inputAccTy =
+        inputTy.getWithSizesAndDtype(inputTy.getOptionalSizes(), accDtype);
     Type reducedAccTy =
         ValueTensorType::get(context, llvm::ArrayRef(reducedShape), accDtype);
 
@@ -8024,18 +8246,11 @@ class DecomposeAtenInstanceNormOp
     Value inputSubMeanSquare = AtenMulTensorOp::create(
         rewriter, loc, inputAccTy, inputSubMean, inputSubMean);
 
-    Value variancesum = AtenSumDimIntListOp::create(
-        rewriter, loc, reducedAccTy, inputSubMeanSquare, reduceDimList, cstTrue,
-        /*dtype=*/none);
-
-    int64_t elemCount = 1;
-    for (int i = 2; i < inputRank; ++i)
-      elemCount *= inputTy.getSizes()[i];
-
-    Value hw = Torch::ConstantIntOp::create(
-        rewriter, loc, rewriter.getI64IntegerAttr(elemCount));
+    // var(x) = mean((x - mean(x))^2). aten.mean.dim counts the elements at
+    // runtime, so dynamic spatial dims work.
     Value inputVar =
-        AtenDivScalarOp::create(rewriter, loc, reducedAccTy, variancesum, hw);
+        AtenMeanDimOp::create(rewriter, loc, reducedAccTy, inputSubMeanSquare,
+                              reduceDimList, cstTrue, none);
 
     // rsqrt(var(x) + eps)
     Value inputVarPlusEps = AtenAddScalarOp::create(rewriter, loc, reducedAccTy,
@@ -8049,56 +8264,30 @@ class DecomposeAtenInstanceNormOp
     Value inputNormalized = AtenMulTensorOp::create(
         rewriter, loc, inputAccTy, inputSubMean, inputRsqrtVarExpanded);
 
-    auto weightTy = cast<BaseTensorType>(weight.getType());
-    SmallVector<int64_t> weightShape(weightTy.getSizes());
-    SmallVector<int64_t> newWeightShape;
-    newWeightShape.push_back(1);
-    newWeightShape.append(weightShape);
-
     Value zero = Torch::ConstantIntOp::create(rewriter, loc,
                                               rewriter.getI64IntegerAttr(0));
-    Type newWeightTy = ValueTensorType::get(
-        op.getContext(), llvm::ArrayRef(newWeightShape), accDtype);
-    weight = AtenUnsqueezeOp::create(rewriter, loc, newWeightTy, weight, zero);
 
-    while (static_cast<int64_t>(newWeightShape.size()) < inputRank) {
-      Value i = Torch::ConstantIntOp::create(
-          rewriter, loc, rewriter.getI64IntegerAttr(newWeightShape.size()));
-      newWeightShape.push_back(1);
-      newWeightTy = ValueTensorType::get(
-          op.getContext(), llvm::ArrayRef(newWeightShape), accDtype);
-      weight = AtenUnsqueezeOp::create(rewriter, loc, newWeightTy, weight, i);
-    }
+    // Reshapes a per-channel tensor from (C) to (1, C, 1, ..., 1) and expands
+    // it to the input shape. A None tensor stays null.
+    auto expandPerChannel = [&](Value param) -> Value {
+      if (isa<Torch::NoneType>(param.getType()))
+        return nullptr;
+      param = *unsqueezeTensor(rewriter, op, param, zero);
+      for (Value dim : reduceDimVals)
+        param = *unsqueezeTensor(rewriter, op, param, dim);
+      return AtenExpandAsOp::create(rewriter, loc, inputAccTy, param, input);
+    };
 
-    Value weightExpanded =
-        AtenExpandAsOp::create(rewriter, loc, inputAccTy, weight, input);
+    Value weightExpanded = expandPerChannel(weight);
+    Value biasExpanded = expandPerChannel(bias);
 
-    auto biasTy = cast<BaseTensorType>(bias.getType());
-    SmallVector<int64_t> biasShape(biasTy.getSizes());
-    SmallVector<int64_t> newBiasShape;
-    newBiasShape.push_back(1);
-    newBiasShape.append(biasShape);
-
-    Type newBiasTy = ValueTensorType::get(
-        op.getContext(), llvm::ArrayRef(newBiasShape), accDtype);
-    bias = AtenUnsqueezeOp::create(rewriter, loc, newBiasTy, bias, zero);
-
-    while (static_cast<int64_t>(newBiasShape.size()) < inputRank) {
-      Value i = Torch::ConstantIntOp::create(
-          rewriter, loc, rewriter.getI64IntegerAttr(newBiasShape.size()));
-      newBiasShape.push_back(1);
-      newBiasTy = ValueTensorType::get(op.getContext(),
-                                       llvm::ArrayRef(newBiasShape), accDtype);
-      bias = AtenUnsqueezeOp::create(rewriter, loc, newBiasTy, bias, i);
-    }
-
-    Value biasExpanded =
-        AtenExpandAsOp::create(rewriter, loc, inputAccTy, bias, input);
-
-    Value out = AtenMulTensorOp::create(rewriter, loc, inputAccTy,
-                                        inputNormalized, weightExpanded);
-    out = AtenAddTensorOp::create(rewriter, loc, inputAccTy, out, biasExpanded,
-                                  one);
+    Value out = inputNormalized;
+    if (weightExpanded)
+      out = AtenMulTensorOp::create(rewriter, loc, inputAccTy, out,
+                                    weightExpanded);
+    if (biasExpanded)
+      out = AtenAddTensorOp::create(rewriter, loc, inputAccTy, out,
+                                    biasExpanded, one);
 
     if (origDtype != accDtype)
       out = convertTensorToDtype(rewriter, loc, out, origDtype);
@@ -9348,7 +9537,48 @@ class DecomposeAtenNewEmptyOp : public OpRewritePattern<AtenNewEmptyOp> {
 } // namespace
 
 namespace {
-// Decompose `aten.pad` op into `aten.constantPadNd` op.
+// Returns the pads of the circular pad `op` if it can be decomposed into
+// slices and a concatenation, and failure otherwise.
+FailureOr<SmallVector<int64_t>> getCircularPads(AtenPadOp op,
+                                                PatternRewriter &rewriter) {
+  SmallVector<int64_t> padInts;
+  if (!matchPattern(op.getPad(), m_TorchListOfConstantInts(padInts)))
+    return rewriter.notifyMatchFailure(op,
+                                       "circular mode requires constant pads");
+  auto selfTy = cast<BaseTensorType>(op.getSelf().getType());
+  if (!selfTy.hasSizes())
+    return rewriter.notifyMatchFailure(op, "expected a ranked input");
+  ArrayRef<int64_t> sizes = selfTy.getSizes();
+  int64_t rank = sizes.size();
+  int64_t numPadDims = padInts.size() / 2;
+  if (numPadDims > rank)
+    return rewriter.notifyMatchFailure(op, "more padded dims than input dims");
+  for (int64_t i = 0; i < numPadDims; ++i) {
+    int64_t left = padInts[2 * i];
+    int64_t right = padInts[2 * i + 1];
+    if (left == 0 && right == 0)
+      continue;
+    // A dynamic dim size cannot be checked, so the pads are assumed valid.
+    int64_t size = sizes[rank - 1 - i];
+    if (size == kUnknownSize)
+      continue;
+    // Negative pads crop the dim, and positive pads then wrap the cropped dim
+    // at most once.
+    int64_t croppedSize =
+        size - std::max<int64_t>(-left, 0) - std::max<int64_t>(-right, 0);
+    if (croppedSize < 0)
+      return rewriter.notifyMatchFailure(
+          op, "negative pads must not crop more than the dim size");
+    if (left > croppedSize || right > croppedSize)
+      return rewriter.notifyMatchFailure(
+          op, "circular pads must not exceed the cropped dim size");
+  }
+  return padInts;
+}
+
+// Decompose `aten.pad` by mode: `constant` into `aten.constant_pad_nd`,
+// `reflect` and `replicate` into the matching 1d/2d/3d pad op, and
+// `circular` into `aten.slice` and `aten.cat` along each padded dim.
 class DecomposeAtenPadOp : public OpRewritePattern<AtenPadOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(AtenPadOp op,
@@ -9383,16 +9613,108 @@ class DecomposeAtenPadOp : public OpRewritePattern<AtenPadOp> {
         return rewriter.notifyMatchFailure(op,
                                            "expected an even number of pads");
 
-      for (uint64_t i = padInts.size() - 1; i > 0; i -= 2) {
-        if (padInts[i] != 0 || padInts[i - 1] != 0)
-          break;
-        usefulPadIndexEnd = i - 1;
-      }
+      // The pads are (start, end) pairs, last dim first, so a trailing (0, 0)
+      // pair leaves a leading dim unpadded. Drop those pairs. When every pair
+      // is (0, 0), no dim is padded and the pad is removed.
+      while (usefulPadIndexEnd >= 2 && padInts[usefulPadIndexEnd - 1] == 0 &&
+             padInts[usefulPadIndexEnd - 2] == 0)
+        usefulPadIndexEnd -= 2;
       if (usefulPadIndexEnd == 0) {
-        rewriter.replaceOp(op, op.getSelf());
+        rewriter.replaceOpWithNewOp<Torch::TensorStaticInfoCastOp>(
+            op, op.getType(), op.getSelf());
         return success();
       }
     }
+
+    uint64_t numPadDims = usefulPadIndexEnd / 2;
+
+    // Decompose circular padding of each padded dim d into
+    //   cat([x[n-left:n], x, x[0:right]], d)
+    // where n is the size of d, and left and right are the pads added at the
+    // start and end of d. A negative pad first crops x along d, and the
+    // positive pads then wrap the cropped x.
+    if (mode == "circular") {
+      FailureOr<SmallVector<int64_t>> circularPads =
+          getCircularPads(op, rewriter);
+      if (failed(circularPads))
+        return failure();
+      auto selfTy = cast<BaseTensorType>(op.getSelf().getType());
+      SmallVector<int64_t> sizes(selfTy.getSizes());
+      int64_t rank = sizes.size();
+
+      Location loc = op.getLoc();
+      auto getTypeWithDimSize = [&](int64_t dim, int64_t size) {
+        SmallVector<int64_t> newSizes(sizes);
+        newSizes[dim] = size;
+        return selfTy.getWithSizesAndDtype(newSizes, selfTy.getOptionalDtype());
+      };
+      auto getConstantInt = [&](int64_t value) -> Value {
+        return ConstantIntOp::create(rewriter, loc,
+                                     rewriter.getI64IntegerAttr(value));
+      };
+      Value none = ConstantNoneOp::create(rewriter, loc);
+      Value one = getConstantInt(1);
+      Value result = op.getSelf();
+      for (uint64_t i = 0; i < numPadDims; ++i) {
+        const int64_t left = (*circularPads)[2 * i];
+        const int64_t right = (*circularPads)[2 * i + 1];
+        if (left == 0 && right == 0)
+          continue;
+        int64_t dim = rank - 1 - i;
+        Value dimValue = getConstantInt(dim);
+        // The trimmed pad list ends with a nonzero pair, so the last iteration
+        // always runs, and its last op produces the op's result type.
+        bool isLastDim = i + 1 == numPadDims;
+        auto addToDimSize = [&](int64_t delta) {
+          if (sizes[dim] != kUnknownSize)
+            sizes[dim] += delta;
+        };
+
+        int64_t cropStart = std::max<int64_t>(-left, 0);
+        int64_t cropEnd = std::max<int64_t>(-right, 0);
+        int64_t wrapLeft = std::max<int64_t>(left, 0);
+        int64_t wrapRight = std::max<int64_t>(right, 0);
+        if (cropStart > 0 || cropEnd > 0) {
+          addToDimSize(-cropStart - cropEnd);
+          Type cropType = isLastDim && wrapLeft == 0 && wrapRight == 0
+                              ? op.getType()
+                              : getTypeWithDimSize(dim, sizes[dim]);
+          Value cropEndValue = cropEnd > 0 ? getConstantInt(-cropEnd) : none;
+          result = AtenSliceTensorOp::create(
+              rewriter, loc, cropType, result, dimValue,
+              getConstantInt(cropStart), cropEndValue, one);
+        }
+        if (wrapLeft == 0 && wrapRight == 0)
+          continue;
+
+        SmallVector<Value> parts;
+        if (wrapLeft > 0)
+          parts.push_back(AtenSliceTensorOp::create(
+              rewriter, loc, getTypeWithDimSize(dim, wrapLeft), result,
+              dimValue, getConstantInt(-wrapLeft), none, one));
+        parts.push_back(result);
+        if (wrapRight > 0)
+          parts.push_back(AtenSliceTensorOp::create(
+              rewriter, loc, getTypeWithDimSize(dim, wrapRight), result,
+              dimValue, getConstantInt(0), getConstantInt(wrapRight), one));
+        Value list = PrimListConstructOp::create(
+            rewriter, loc,
+            Torch::ListType::get(getTypeWithDimSize(dim, kUnknownSize)), parts);
+        addToDimSize(wrapLeft + wrapRight);
+        Type catType =
+            isLastDim ? op.getType() : getTypeWithDimSize(dim, sizes[dim]);
+        result = AtenCatOp::create(rewriter, loc, catType, list, dimValue);
+      }
+      rewriter.replaceOp(op, result);
+      return success();
+    }
+
+    if (mode != "reflect" && mode != "replicate")
+      return rewriter.notifyMatchFailure(op, "unsupported mode: " + mode);
+    if (numPadDims < 1 || numPadDims > 3)
+      return rewriter.notifyMatchFailure(
+          op, "unsupported number of dims for '" + mode +
+                  "' mode: " + std::to_string(numPadDims));
 
     // make a new list of padding ints if dimensionality reduction can be
     // performed
@@ -9405,8 +9727,6 @@ class DecomposeAtenPadOp : public OpRewritePattern<AtenPadOp> {
           usefulPadValues);
     }
 
-    uint64_t numPadDims = usefulPadIndexEnd / 2;
-
     if (mode == "reflect") {
       // only support for relectionpad 1d and 2d
       switch (numPadDims) {
@@ -9418,41 +9738,28 @@ class DecomposeAtenPadOp : public OpRewritePattern<AtenPadOp> {
         rewriter.replaceOpWithNewOp<AtenReflectionPad2dOp>(
             op, op.getType(), op.getSelf(), usefulPads);
         break;
-      case 3:
+      default: // numPadDims is 3
         rewriter.replaceOpWithNewOp<AtenReflectionPad3dOp>(
             op, op.getType(), op.getSelf(), usefulPads);
-        break;
-      default:
-        return rewriter.notifyMatchFailure(
-            op, "unsupported number of dims for 'reflect' mode: " +
-                    std::to_string(numPadDims));
       }
       return success();
     }
 
-    if (mode == "replicate") {
-      switch (numPadDims) {
-      case 1:
-        rewriter.replaceOpWithNewOp<AtenReplicationPad1dOp>(
-            op, op.getType(), op.getSelf(), usefulPads);
-        break;
-      case 2:
-        rewriter.replaceOpWithNewOp<AtenReplicationPad2dOp>(
-            op, op.getType(), op.getSelf(), usefulPads);
-        break;
-      case 3:
-        rewriter.replaceOpWithNewOp<AtenReplicationPad3dOp>(
-            op, op.getType(), op.getSelf(), usefulPads);
-        break;
-      default:
-        return rewriter.notifyMatchFailure(
-            op, "unsupported number of dims for 'replicate' mode: " +
-                    std::to_string(numPadDims));
-      }
-      return success();
+    // mode is "replicate"
+    switch (numPadDims) {
+    case 1:
+      rewriter.replaceOpWithNewOp<AtenReplicationPad1dOp>(
+          op, op.getType(), op.getSelf(), usefulPads);
+      break;
+    case 2:
+      rewriter.replaceOpWithNewOp<AtenReplicationPad2dOp>(
+          op, op.getType(), op.getSelf(), usefulPads);
+      break;
+    default: // numPadDims is 3
+      rewriter.replaceOpWithNewOp<AtenReplicationPad3dOp>(
+          op, op.getType(), op.getSelf(), usefulPads);
     }
-
-    return rewriter.notifyMatchFailure(op, "unsupported mode: " + mode);
+    return success();
   }
 };
 } // namespace
@@ -10554,6 +10861,16 @@ public:
     Value perSampleWeights = op.getPerSampleWeights();
     Value includeLastOffset = op.getIncludeLastOffset();
     Value paddingIdx = op.getPaddingIdx();
+
+    // _embedding_bag takes padding_idx already wrapped into
+    // [0, num_embeddings) and marks "no padding" with a negative value, while
+    // embedding_bag.padding_idx takes None for that and wraps negative values.
+    int64_t paddingIdxInt;
+    if (!matchPattern(paddingIdx, m_TorchConstantInt(&paddingIdxInt)))
+      return rewriter.notifyMatchFailure(
+          op, "padding_idx is expected to be a constant integer value.");
+    if (paddingIdxInt < 0)
+      paddingIdx = ConstantNoneOp::create(rewriter, op.getLoc());
 
     auto resultType0 = op->getResult(0).getType();
     auto resultType1 = op->getResult(1).getType();
@@ -13113,6 +13430,95 @@ public:
 } // namespace
 
 namespace {
+// Decompose the quantized_decomposed.quantize_per_tensor.{tensor,tensor2} and
+// dequantize_per_tensor.{tensor,tensor2} into the scalar-qparam
+// quantized_decomposed.quantize_per_tensor / dequantize_per_tensor ops.
+
+static Value extractScalarItem(PatternRewriter &rewriter, Location loc,
+                               Value tensor, Type scalarTy) {
+  return Torch::AtenItemOp::create(rewriter, loc, scalarTy, tensor);
+}
+
+class DecomposeQuantizedDecomposedQuantizePerTensorTensorOp
+    : public OpRewritePattern<QuantizedDecomposedQuantizePerTensorTensorOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(QuantizedDecomposedQuantizePerTensorTensorOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type floatTy = rewriter.getType<Torch::FloatType>();
+    Type intTy = rewriter.getType<Torch::IntType>();
+    Value scale = extractScalarItem(rewriter, loc, op.getScale(), floatTy);
+    Value zp = extractScalarItem(rewriter, loc, op.getZeroPoint(), intTy);
+    rewriter.replaceOpWithNewOp<QuantizedDecomposedQuantizePerTensorOp>(
+        op, op.getType(), op.getInput(), scale, zp, op.getQuantMin(),
+        op.getQuantMax(), op.getDtype());
+    return success();
+  }
+};
+
+class DecomposeQuantizedDecomposedQuantizePerTensorTensor2Op
+    : public OpRewritePattern<QuantizedDecomposedQuantizePerTensorTensor2Op> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedQuantizePerTensorTensor2Op op,
+                  PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type floatTy = rewriter.getType<Torch::FloatType>();
+    Type intTy = rewriter.getType<Torch::IntType>();
+    Value scale = extractScalarItem(rewriter, loc, op.getScale(), floatTy);
+    Value zp = extractScalarItem(rewriter, loc, op.getZeroPoint(), intTy);
+    Value qmin = extractScalarItem(rewriter, loc, op.getQuantMin(), intTy);
+    Value qmax = extractScalarItem(rewriter, loc, op.getQuantMax(), intTy);
+    rewriter.replaceOpWithNewOp<QuantizedDecomposedQuantizePerTensorOp>(
+        op, op.getType(), op.getInput(), scale, zp, qmin, qmax, op.getDtype());
+    return success();
+  }
+};
+
+class DecomposeQuantizedDecomposedDequantizePerTensorTensorOp
+    : public OpRewritePattern<QuantizedDecomposedDequantizePerTensorTensorOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedDequantizePerTensorTensorOp op,
+                  PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type floatTy = rewriter.getType<Torch::FloatType>();
+    Type intTy = rewriter.getType<Torch::IntType>();
+    Value scale = extractScalarItem(rewriter, loc, op.getScale(), floatTy);
+    Value zp = extractScalarItem(rewriter, loc, op.getZeroPoint(), intTy);
+    rewriter.replaceOpWithNewOp<QuantizedDecomposedDequantizePerTensorOp>(
+        op, op.getType(), op.getInput(), scale, zp, op.getQuantMin(),
+        op.getQuantMax(), op.getDtype(), op.getOutDtype());
+    return success();
+  }
+};
+
+class DecomposeQuantizedDecomposedDequantizePerTensorTensor2Op
+    : public OpRewritePattern<QuantizedDecomposedDequantizePerTensorTensor2Op> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedDequantizePerTensorTensor2Op op,
+                  PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type floatTy = rewriter.getType<Torch::FloatType>();
+    Type intTy = rewriter.getType<Torch::IntType>();
+    Value scale = extractScalarItem(rewriter, loc, op.getScale(), floatTy);
+    Value zp = extractScalarItem(rewriter, loc, op.getZeroPoint(), intTy);
+    Value qmin = extractScalarItem(rewriter, loc, op.getQuantMin(), intTy);
+    Value qmax = extractScalarItem(rewriter, loc, op.getQuantMax(), intTy);
+    rewriter.replaceOpWithNewOp<QuantizedDecomposedDequantizePerTensorOp>(
+        op, op.getType(), op.getInput(), scale, zp, qmin, qmax, op.getDtype(),
+        op.getOutDtype());
+    return success();
+  }
+};
+} // namespace
+
+namespace {
 // Decompose aten.fake_quantize_per_channel_affine_cachemask
 // into aten.fake_quantize_per_channel_affine
 // when the second result is unused.
@@ -13685,16 +14091,22 @@ public:
         Torch::ListType::get(Torch::IntType::get(op.getContext())),
         broadcastShapeValue);
 
+    auto listType = cast<Torch::ListType>(op.getType());
+    Type declaredType = listType.getContainedType();
     SmallVector<Value> broadcastedValues;
     for (int64_t i = 0; i < numTensors; i++) {
       auto inputTensor = tensors[i];
-      auto broadcastedVal = AtenBroadcastToOp::create(
+      Value broadcastedVal = AtenBroadcastToOp::create(
           rewriter, loc, broadcastType, inputTensor, broadcastShapeTorchList);
+      // The broadcast sizes can be more static than the declared type.
+      if (broadcastedVal.getType() != declaredType)
+        broadcastedVal = TensorStaticInfoCastOp::create(
+            rewriter, loc, declaredType, broadcastedVal);
       broadcastedValues.push_back(broadcastedVal);
     }
 
     auto broadcastedValuesList = Torch::PrimListConstructOp::create(
-        rewriter, loc, Torch::ListType::get(broadcastType), broadcastedValues);
+        rewriter, loc, listType, broadcastedValues);
 
     rewriter.replaceOp(op, broadcastedValuesList);
     return success();
@@ -13819,6 +14231,7 @@ public:
     addPatternIfTargetOpIsIllegal<DecomposeAtenMeanOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenMeanDimOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenStftCenterOp>(patterns);
+    addPatternIfTargetOpIsIllegal<DecomposeAtenGatherOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenSelectIntOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenMatmulOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenMvOp>(patterns);
@@ -13859,6 +14272,7 @@ public:
         DecomposeAtenAminAmaxOp<AtenAmaxOp, AtenMaxDimOp>>(patterns);
     addPatternIfTargetOpIsIllegal<
         DecomposeAtenAminAmaxOp<AtenAminOp, AtenMinDimOp>>(patterns);
+    addPatternIfTargetOpIsIllegal<DecomposeAtenMaxDimOp>(patterns);
     addPatternIfTargetOpIsIllegal<
         DecomposeAtenArgMinMaxOp<AtenArgmaxOp, AtenMaxDimOp>>(patterns);
     addPatternIfTargetOpIsIllegal<
@@ -14040,6 +14454,14 @@ public:
         patterns);
     addPatternIfTargetOpIsIllegal<
         DecomposeAtenFakeQuantizePerChannelAffineCachemaskOp>(patterns);
+    addPatternIfTargetOpIsIllegal<
+        DecomposeQuantizedDecomposedQuantizePerTensorTensorOp>(patterns);
+    addPatternIfTargetOpIsIllegal<
+        DecomposeQuantizedDecomposedQuantizePerTensorTensor2Op>(patterns);
+    addPatternIfTargetOpIsIllegal<
+        DecomposeQuantizedDecomposedDequantizePerTensorTensorOp>(patterns);
+    addPatternIfTargetOpIsIllegal<
+        DecomposeQuantizedDecomposedDequantizePerTensorTensor2Op>(patterns);
     // More specific conv ops
     addPatternIfTargetOpIsIllegal<DecomposeAtenConvTbcOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenConv1dOp>(patterns);
@@ -14070,9 +14492,16 @@ public:
     addPatternIfTargetOpIsIllegal<DecomposeAtenRoundDecimalsOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenAbsoluteOp>(patterns);
 
+    // Wrap patterns to forward user-discardable attributes (mlir.user.*)
+    // from source operations to newly created operations during decomposition.
+    wrapPatternsWithForwarding(patterns);
+
+    static std::unique_ptr<RewriterBase::Listener> listener =
+        createConversionForwardingListener();
     GreedyRewriteConfig config;
     config.setUseTopDownTraversal(true);
     config.setMaxIterations(GreedyRewriteConfig::kNoLimit);
+    config.setListener(listener.get());
 
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
                                      config))) {

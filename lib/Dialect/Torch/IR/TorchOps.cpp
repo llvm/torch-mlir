@@ -408,6 +408,58 @@ LogicalResult HigherOrderFlexAttentionOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// QuantizedDecomposedChooseQparams{,Symmetric}TensorOp
+//===----------------------------------------------------------------------===//
+
+template <typename OpTy> static LogicalResult verifyChooseQparamsOp(OpTy op) {
+  // Input dtype must be float32, float16, or bfloat16 (matches the Python
+  // reference's AssertionError on input.dtype).
+  auto inputType = dyn_cast<ValueTensorType>(op.getInput().getType());
+  if (inputType && inputType.hasDtype()) {
+    Type dtype = inputType.getDtype();
+    if (!isa<mlir::Float32Type, mlir::Float16Type, mlir::BFloat16Type>(dtype))
+      return op.emitOpError()
+             << "expected input dtype to be float32, float16, or bfloat16";
+  }
+
+  // The torch.dtype operand must be a constant and must resolve to an
+  // integer builtin type (i.e. a quantized integer dtype).
+  int64_t dtypeInt;
+  if (!matchPattern(op.getDtype(), m_TorchConstantInt(&dtypeInt)))
+    return op.emitOpError() << "expected dtype to be a constant integer";
+  FailureOr<Type> maybeDType = Torch::getTypeForScalarType(
+      op->getContext(), static_cast<torch_upstream::ScalarType>(dtypeInt));
+  if (failed(maybeDType) || !isa<IntegerType>(*maybeDType))
+    return op.emitOpError() << "expected dtype to be a quantized integer dtype";
+
+  // validate_qmin_qmax: quant_min/quant_max must be constants, 0 must lie in
+  // [quant_min, quant_max], and quant_min must be strictly less than
+  // quant_max.
+  int64_t qminInt, qmaxInt;
+  if (!matchPattern(op.getQuantMin(), m_TorchConstantInt(&qminInt)) ||
+      !matchPattern(op.getQuantMax(), m_TorchConstantInt(&qmaxInt)))
+    return op.emitOpError()
+           << "expected quant_min and quant_max to be constants";
+  if (!(qminInt <= 0 && 0 <= qmaxInt))
+    return op.emitOpError() << "quantization range must include 0 (got ["
+                            << qminInt << ", " << qmaxInt << "])";
+  if (qminInt >= qmaxInt)
+    return op.emitOpError()
+           << "quant_min must be strictly less than quant_max (got " << qminInt
+           << " and " << qmaxInt << ")";
+
+  return success();
+}
+
+LogicalResult QuantizedDecomposedChooseQparamsTensorOp::verify() {
+  return verifyChooseQparamsOp(*this);
+}
+
+LogicalResult QuantizedDecomposedChooseQparamsSymmetricTensorOp::verify() {
+  return verifyChooseQparamsOp(*this);
+}
+
+//===----------------------------------------------------------------------===//
 // MethodOp
 //===----------------------------------------------------------------------===//
 
@@ -571,7 +623,12 @@ ValueRange PrimLoopOp::getSuccessorInputs(RegionSuccessor successor) {
 
 bool PrimLoopOp::isForLike() {
   bool b;
-  return matchPattern(getInitialCondition(), m_TorchConstantBool(&b)) && b;
+  if (!matchPattern(getInitialCondition(), m_TorchConstantBool(&b)) || !b)
+    return false;
+  auto condition =
+      cast<PrimLoopConditionOp>(getRegion().front().getTerminator());
+  return matchPattern(condition.getShouldContinue(), m_TorchConstantBool(&b)) &&
+         b;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1441,7 +1498,8 @@ OpFoldResult AtenAnyDimsOp::fold(FoldAdaptor adaptor) {
   auto resultShape = resultType.toBuiltinTensor().getShape();
   auto inputType = dyn_cast<ValueTensorType>(getOperand(0).getType());
   auto inputShape = inputType.toBuiltinTensor().getShape();
-  if ((inputType.getDtype() == resultType.getDtype()) &&
+  if (inputType.getDtype().isInteger(1) &&
+      (inputType.getDtype() == resultType.getDtype()) &&
       (inputShape == resultShape)) {
     return getSelf();
   }
@@ -1651,11 +1709,6 @@ static bool checkAllSplats(llvm::ArrayRef<Attribute> attrs) {
 llvm::SmallVector<double> getFoldValueAtIndexFp(llvm::ArrayRef<Attribute> attrs,
                                                 int64_t idx = 0) {
   llvm::SmallVector<double> splattrs;
-
-  // Note that i1 is neither signed nor unsigned.
-  // But we should trait i1 as unsigned, otherwise that
-  // APInt(1,1).getSExtValue() return allOnes 64-bit integer.
-  // So here only distinguish signed integer.
   auto convertAPIntToDouble = [](APInt value, bool isSigned) -> double {
     if (isSigned)
       return static_cast<double>(value.getSExtValue());
@@ -1671,7 +1724,8 @@ llvm::SmallVector<double> getFoldValueAtIndexFp(llvm::ArrayRef<Attribute> attrs,
         splattrs.push_back(dense.getValues<APFloat>()[idx].convertToDouble());
       }
     } else if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
-      bool isSigned = cast<IntegerType>(dense.getElementType()).isSigned();
+      bool isSigned = !useUnsignedIntegerSemantics(
+          cast<IntegerType>(dense.getElementType()));
       if (dense.isSplat()) {
         splattrs.push_back(
             convertAPIntToDouble(dense.getSplatValue<APInt>(), isSigned));
@@ -1682,7 +1736,8 @@ llvm::SmallVector<double> getFoldValueAtIndexFp(llvm::ArrayRef<Attribute> attrs,
     } else if (auto fpattr = dyn_cast<FloatAttr>(attr)) {
       splattrs.push_back(fpattr.getValueAsDouble());
     } else if (auto intattr = dyn_cast<IntegerAttr>(attr)) {
-      bool isSigned = cast<IntegerType>(intattr.getType()).isSigned();
+      bool isSigned =
+          !useUnsignedIntegerSemantics(cast<IntegerType>(intattr.getType()));
       splattrs.push_back(convertAPIntToDouble(intattr.getValue(), isSigned));
     } else {
       return {};
@@ -1700,30 +1755,28 @@ llvm::SmallVector<APInt> getFoldValueAtIndexInt(llvm::ArrayRef<Attribute> attrs,
   for (auto attr : attrs) {
     bool isSigned = false;
     if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
-      isSigned = cast<IntegerType>(dense.getElementType()).isSigned();
+      isSigned = !useUnsignedIntegerSemantics(
+          cast<IntegerType>(dense.getElementType()));
       if (dense.isSplat()) {
         splattrs.push_back(dense.getSplatValue<APInt>());
       } else {
         splattrs.push_back(dense.getValues<APInt>()[idx]);
       }
     } else if (auto intattr = dyn_cast<IntegerAttr>(attr)) {
-      isSigned = cast<IntegerType>(intattr.getType()).isSigned();
+      isSigned =
+          !useUnsignedIntegerSemantics(cast<IntegerType>(intattr.getType()));
       splattrs.push_back(intattr.getValue());
     } else {
       return {};
     }
 
-    // Note that i1 is neither signed nor unsigned.
-    // But we should trait i1 as unsigned, otherwise that
-    // APInt(1,1).getSExtValue() return allOnes 64-bit integer.
-    // So here only distinguish signed integer.
+    // PyTorch casts each operand to the result dtype, wrapping on overflow,
+    // before computing, so resize to the result width (e.g. i64 300 -> si8 44).
     auto &apint = splattrs.back();
-    if (apint.getBitWidth() < bitwidth) {
-      if (isSigned) {
-        apint = apint.sextOrTrunc(bitwidth);
-      } else {
-        apint = apint.zextOrTrunc(bitwidth);
-      }
+    if (isSigned) {
+      apint = apint.sextOrTrunc(bitwidth);
+    } else {
+      apint = apint.zextOrTrunc(bitwidth);
     }
   }
 
@@ -1828,6 +1881,13 @@ void AtenAddTensorOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
 }
 
 OpFoldResult AtenAddTensorOp::fold(FoldAdaptor adaptor) {
+  // PyTorch adds bool tensors as a logical or, so true + true is true. The
+  // integer fold below would add them as 1-bit integers, where true + true
+  // wraps to false, so bool results are not folded.
+  auto resultTy = dyn_cast<ValueTensorType>(getType());
+  if (resultTy && resultTy.hasDtype() && resultTy.getDtype().isInteger(1))
+    return nullptr;
+
   auto fpFold = [](llvm::ArrayRef<double> inputs) {
     assert(inputs.size() == 3);
     return inputs[0] + (inputs[1] * inputs[2]);
@@ -1859,10 +1919,7 @@ OpFoldResult AtenAddScalarOp::fold(FoldAdaptor adaptor) {
 
   auto intFold = [](llvm::ArrayRef<APInt> inputs) {
     assert(inputs.size() == 3);
-    int64_t bits = inputs[0].getBitWidth();
-    APInt other(bits, inputs[1].getLimitedValue());
-    APInt alpha(bits, inputs[2].getLimitedValue());
-    return inputs[0] + (other * alpha);
+    return inputs[0] + (inputs[1] * inputs[2]);
   };
 
   return naryFolderHelper(adaptor.getOperands(), getType(), fpFold, intFold);
@@ -1910,10 +1967,7 @@ OpFoldResult AtenSubScalarOp::fold(FoldAdaptor adaptor) {
 
   auto intFold = [](llvm::ArrayRef<APInt> inputs) {
     assert(inputs.size() == 3);
-    int64_t bits = inputs[0].getBitWidth();
-    APInt other(bits, inputs[1].getLimitedValue());
-    APInt alpha(bits, inputs[2].getLimitedValue());
-    return inputs[0] - (other * alpha);
+    return inputs[0] - (inputs[1] * inputs[2]);
   };
 
   return naryFolderHelper(adaptor.getOperands(), getType(), fpFold, intFold);
@@ -1965,9 +2019,7 @@ OpFoldResult AtenMulTensorOp::fold(FoldAdaptor adaptor) {
 
   auto intFold = [](llvm::ArrayRef<APInt> inputs) {
     assert(inputs.size() == 2);
-    int64_t bits = inputs[0].getBitWidth();
-    APInt other(bits, inputs[1].getLimitedValue());
-    return inputs[0] * other;
+    return inputs[0] * inputs[1];
   };
 
   return naryFolderHelper(adaptor.getOperands(), getType(), fpFold, intFold);
@@ -3265,6 +3317,37 @@ void AtenMaskedFillTensorOp::getCanonicalizationPatterns(
 }
 
 //===----------------------------------------------------------------------===//
+// AtenCumsumOp
+//===----------------------------------------------------------------------===//
+
+OpFoldResult AtenCumsumOp::fold(FoldAdaptor adaptor) {
+  auto inputType = dyn_cast<ValueTensorType>(getSelf().getType());
+  if (!inputType || inputType != getType() || !inputType.hasSizes() ||
+      !inputType.getSizes().empty() || !inputType.hasDtype())
+    return {};
+
+  // Floating-point scalar cumsum is an identity unless dtype changes.
+  // Integer inputs can be promoted even when dtype is None.
+  if (!isa<Float16Type, BFloat16Type, Float32Type, Float64Type>(
+          inputType.getDtype()))
+    return {};
+
+  int64_t dim;
+  if (!matchPattern(getDim(), m_TorchConstantInt(&dim)) ||
+      (dim != 0 && dim != -1))
+    return {};
+
+  if (!isa<Torch::NoneType>(getDtype().getType())) {
+    int64_t dtype;
+    if (!matchPattern(getDtype(), m_TorchConstantInt(&dtype)) ||
+        dtype !=
+            static_cast<int64_t>(getScalarTypeForType(inputType.getDtype())))
+      return {};
+  }
+  return getSelf();
+}
+
+//===----------------------------------------------------------------------===//
 // AtenCloneOp
 //===----------------------------------------------------------------------===//
 
@@ -3708,7 +3791,33 @@ void Aten__Getitem__TOp::getCanonicalizationPatterns(
     if (!indexOpt)
       return rewriter.notifyMatchFailure(op, "statically invalid index");
 
-    rewriter.replaceOp(op, {listConstruct.getOperand(*indexOpt)});
+    Value element = listConstruct.getOperand(*indexOpt);
+    Type resultTy = op.getType();
+    if (element.getType() == resultTy || !isa<BaseTensorType>(resultTy)) {
+      rewriter.replaceOp(op, element);
+      return success();
+    }
+
+    // A tensor element can have more or less static information than the
+    // result. Users that allow type refinement take a more precise element
+    // directly. The other users get a cast to the result type.
+    auto elementTy = dyn_cast<BaseTensorType>(element.getType());
+    if (!elementTy ||
+        !TensorStaticInfoCastOp::areCastCompatible(elementTy, resultTy))
+      return rewriter.notifyMatchFailure(op, [&](Diagnostic &diag) {
+        diag << "element type " << element.getType()
+             << " is not cast compatible with the result type " << resultTy;
+      });
+    if (isValidSubtype(elementTy, resultTy)) {
+      rewriter.replaceUsesWithIf(op.getResult(), element, [](OpOperand &use) {
+        return use.getOwner()->hasTrait<OpTrait::AllowsTypeRefinement>();
+      });
+      if (op->use_empty()) {
+        rewriter.eraseOp(op);
+        return success();
+      }
+    }
+    rewriter.replaceOpWithNewOp<TensorStaticInfoCastOp>(op, resultTy, element);
     return success();
   });
   patterns.add(+[](Aten__Getitem__TOp op, PatternRewriter &rewriter) {
@@ -4206,8 +4315,16 @@ void AtenFloordivIntOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
 //===----------------------------------------------------------------------===//
 
 OpFoldResult AtenRemainderIntOp::fold(FoldAdaptor adaptor) {
-  return atenBinaryIntOperatorFoldHelper(
-      adaptor.getOperands(), [](int64_t a, int64_t b) { return a % b; });
+  auto lhs = dyn_cast_if_present<IntegerAttr>(adaptor.getA());
+  auto rhs = dyn_cast_if_present<IntegerAttr>(adaptor.getB());
+  if (!lhs || !rhs || rhs.getValue().isZero())
+    return nullptr;
+  // A non-zero result takes the sign of the divisor, as in `torch.remainder`.
+  APInt remainder = lhs.getValue().srem(rhs.getValue());
+  if (!remainder.isZero() &&
+      remainder.isNegative() != rhs.getValue().isNegative())
+    remainder += rhs.getValue();
+  return IntegerAttr::get(lhs.getType(), remainder);
 }
 
 // ===----------------------------------------------------------------------===//
@@ -4223,15 +4340,36 @@ OpFoldResult AtenRemainderScalarOp::fold(FoldAdaptor adaptor) {
   auto unsign = false;
   if (isa<mlir::IntegerType>(resultTy.getDtype())) {
     unsign = cast<IntegerType>(resultTy.getDtype()).isUnsigned();
+    // Integer remainder by zero is an error in PyTorch. The divisor is checked
+    // at the result width, since the fold truncates it (256 is 0 in si8).
+    auto other = dyn_cast_if_present<IntegerAttr>(adaptor.getOther());
+    unsigned width = resultTy.getDtype().getIntOrFloatBitWidth();
+    if (other && other.getValue().zextOrTrunc(width).isZero())
+      return nullptr;
   }
+
+  // `torch.remainder` rounds the quotient toward -inf, so a non-zero result
+  // takes the sign of the divisor. fmod and srem round toward zero, so their
+  // result takes the sign of the dividend. The two differ only when the
+  // quotient is negative and the remainder is non-zero, and adding the divisor
+  // once turns the truncated remainder into the floored one, e.g. -7 rem 3 =
+  // -1 + 3 = 2.
   auto fpFold = [](llvm::ArrayRef<double> inputs) {
     assert(inputs.size() == 2);
-    return std::fmod(inputs[0], inputs[1]);
+    double ret = std::fmod(inputs[0], inputs[1]);
+    if (ret != 0.0 && (ret < 0.0) != (inputs[1] < 0.0))
+      ret += inputs[1];
+    return ret;
   };
 
   auto intFold = [unsign](llvm::ArrayRef<APInt> inputs) {
     assert(inputs.size() == 2);
-    auto ret = unsign ? inputs[0].urem(inputs[1]) : inputs[0].srem(inputs[1]);
+    if (unsign)
+      return inputs[0].urem(inputs[1]);
+    // The sum cannot overflow because the two values have opposite signs.
+    APInt ret = inputs[0].srem(inputs[1]);
+    if (!ret.isZero() && ret.isNegative() != inputs[1].isNegative())
+      ret += inputs[1];
     return ret;
   };
 
@@ -7459,16 +7597,34 @@ LogicalResult GlobalSlotModuleInitializerOp::verify() {
       return op.emitError("there must be only one global slot initializer");
   }
 
+  // The body is required to be non-empty (SizedRegion<1>), but its terminator
+  // is only guaranteed to be well-formed once SingleBlockImplicitTerminator's
+  // trait verifier runs, which happens after this verify(). getTerminator()
+  // itself asserts that the last op is a terminator, so check the last op
+  // ourselves (without that assertion) before relying on its type, so
+  // malformed IR (missing or mismatched terminator) is reported as a normal
+  // diagnostic instead of crashing.
+  Block *body = getBody();
+  Operation *last = body->empty() ? nullptr : &body->back();
+  auto initialize = dyn_cast_or_null<InitializeGlobalSlotsOp>(last);
+  if (!initialize)
+    return emitOpError("expected body to be terminated by "
+                       "'torch.initialize.global_slots'");
+
   // Collect the relevant symbol names we will verify.
   DenseSet</*StringAttr*/ Attribute> knownGlobalSlots;
   for (auto op : module.getOps<GlobalSlotOp>())
     knownGlobalSlots.insert(op.getSymNameAttr());
   DenseSet</*StringAttr*/ Attribute> initializedGlobalSlots;
-  auto initialize = cast<InitializeGlobalSlotsOp>(getBody()->getTerminator());
   for (Attribute symName : initialize.getSlotSymNames()) {
-    auto wasInserted = initializedGlobalSlots
-                           .insert(cast<FlatSymbolRefAttr>(symName).getAttr())
-                           .second;
+    auto flatSymName = dyn_cast<FlatSymbolRefAttr>(symName);
+    if (!flatSymName)
+      return initialize.emitOpError(
+                 "expected each element of slotSymNames to be a symbol "
+                 "reference, got ")
+             << symName;
+    auto wasInserted =
+        initializedGlobalSlots.insert(flatSymName.getAttr()).second;
     if (!wasInserted)
       return initialize.emitError("duplicate initialization of global slot: ")
              << symName;
@@ -7843,32 +7999,324 @@ LogicalResult AtenCountNonzeroDimIntListOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
-// OnnxVariantRotaryEmbeddingOp
+// QuantizedDecomposedQuantizePerTokenOp
 //===----------------------------------------------------------------------===//
 
-ParseResult OnnxVariantRotaryEmbeddingOp::parse(OpAsmParser &parser,
-                                                OperationState &result) {
-  SmallVector<OpAsmParser::UnresolvedOperand> operands;
-  SmallVector<Type> operandTypes;
+static LogicalResult verifyPerTokenQuantShapes(Operation *op,
+                                               BaseTensorType inputType,
+                                               BaseTensorType scalesType,
+                                               BaseTensorType zpType) {
+  if (!inputType.hasSizes() || !scalesType.hasSizes() || !zpType.hasSizes())
+    return success();
 
-  if (parser.parseOperandList(operands, /*requiredOperandCount=*/9) ||
-      parser.parseColonTypeList(operandTypes)) {
-    return failure();
+  ArrayRef<int64_t> inputShape = inputType.getSizes();
+  ArrayRef<int64_t> scalesShape = scalesType.getSizes();
+  ArrayRef<int64_t> zpShape = zpType.getSizes();
+  int64_t inputRank = static_cast<int64_t>(inputShape.size());
+
+  if (inputRank < 1)
+    return op->emitOpError("input must have at least 1 dimension");
+
+  if (static_cast<int64_t>(scalesShape.size()) != inputRank)
+    return op->emitOpError("scales must have the same rank as input");
+
+  if (static_cast<int64_t>(zpShape.size()) != inputRank)
+    return op->emitOpError("zero_points must have the same rank as input");
+
+  if (zpShape[inputRank - 1] != ShapedType::kDynamic &&
+      zpShape[inputRank - 1] != 1)
+    return op->emitOpError(
+        "zero_points last dimension must be 1 for per-token quantization");
+
+  if (zpShape != scalesShape)
+    return op->emitOpError("zero_points shape must match scales shape");
+
+  for (int64_t i = 0; i < inputRank - 1; ++i) {
+    if (inputShape[i] != ShapedType::kDynamic &&
+        scalesShape[i] != ShapedType::kDynamic &&
+        inputShape[i] != scalesShape[i])
+      return op->emitOpError(
+          "scales leading dimensions must match input dimensions");
   }
-
-  if (parser.resolveOperands(operands, operandTypes,
-                             parser.getCurrentLocation(), result.operands)) {
-    return failure();
-  }
-
-  // Parse result type list.
-  if (parser.parseArrowTypeList(result.types))
-    return failure();
 
   return success();
 }
 
-void OnnxVariantRotaryEmbeddingOp::print(OpAsmPrinter &p) {
-  p << " " << getOperands() << " : " << getOperandTypes() << " -> "
-    << getResult().getType();
+LogicalResult QuantizedDecomposedQuantizePerTokenOp::verify() {
+  return verifyPerTokenQuantShapes(
+      *this, cast<BaseTensorType>(getInput().getType()),
+      cast<BaseTensorType>(getScales().getType()),
+      cast<BaseTensorType>(getZeroPoints().getType()));
+}
+
+//===----------------------------------------------------------------------===//
+// QuantizedDecomposedDequantizePerTokenOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult QuantizedDecomposedDequantizePerTokenOp::verify() {
+  return verifyPerTokenQuantShapes(
+      *this, cast<BaseTensorType>(getInput().getType()),
+      cast<BaseTensorType>(getScales().getType()),
+      cast<BaseTensorType>(getZeroPoints().getType()));
+}
+
+//===----------------------------------------------------------------------===//
+// TorchaoQuantizeAffineOp
+//===----------------------------------------------------------------------===//
+
+// Checks the dtypes of the quantization parameters `scale` and `zeroPoint`.
+static LogicalResult verifyPerBlockQparamDtypes(Operation *op, Value scale,
+                                                Value zeroPoint) {
+  auto scaleType = cast<BaseTensorType>(scale.getType());
+  if (scaleType.hasDtype() &&
+      !isa<mlir::Float16Type, mlir::BFloat16Type, mlir::Float32Type,
+           mlir::Float64Type>(scaleType.getDtype()))
+    return op->emitOpError("scale must have an f16, bf16, f32 or f64 dtype");
+  auto zeroPointType = dyn_cast<BaseTensorType>(zeroPoint.getType());
+  if (zeroPointType && zeroPointType.hasDtype() &&
+      !isa<mlir::IntegerType, mlir::Float16Type, mlir::BFloat16Type,
+           mlir::Float32Type, mlir::Float64Type>(zeroPointType.getDtype()))
+    return op->emitOpError(
+        "zero_point must have an integer, f16, bf16, f32 or f64 dtype");
+  return success();
+}
+
+// Checks `block_size` against the shape of `input`. On success, `blocks` holds
+// one entry per input dimension, with kUnknownSize for non-constant entries,
+// or is empty if `block_size` or the shape of `input` is unknown.
+static LogicalResult verifyPerBlockBlockSize(Operation *op, Value input,
+                                             Value blockSize,
+                                             SmallVectorImpl<int64_t> &blocks) {
+  SmallVector<Value> entries;
+  auto inputType = cast<BaseTensorType>(input.getType());
+  if (!getListConstructElements(blockSize, entries) || !inputType.hasSizes())
+    return success();
+
+  ArrayRef<int64_t> inputShape = inputType.getSizes();
+  if (entries.size() != inputShape.size())
+    return op->emitOpError(
+        "block_size must have one entry per input dimension");
+
+  for (auto [entry, size] : llvm::zip_equal(entries, inputShape)) {
+    int64_t block;
+    if (!matchPattern(entry, m_TorchConstantInt(&block))) {
+      blocks.push_back(kUnknownSize);
+      continue;
+    }
+    // Entries below 1, which torchao's quantize_ API never produces, are
+    // rejected.
+    if (block < 1 || (size != kUnknownSize && size % block != 0))
+      return op->emitOpError(
+          "block_size entries must be positive divisors of the input sizes");
+    blocks.push_back(block);
+  }
+  return success();
+}
+
+static LogicalResult verifyPerBlockQuantShapes(Operation *op, Value input,
+                                               Value blockSize, Value scale,
+                                               Value zeroPoint) {
+  if (failed(verifyPerBlockQparamDtypes(op, scale, zeroPoint)))
+    return failure();
+
+  // torchao reshapes `scale` and `zero_point` to the blocks, so only their
+  // element counts are checked.
+  auto scaleType = cast<BaseTensorType>(scale.getType());
+  auto zeroPointType = dyn_cast<BaseTensorType>(zeroPoint.getType());
+  int64_t scaleNumel =
+      scaleType.hasSizes() ? getNumel(scaleType.getSizes()) : kUnknownSize;
+  if (zeroPointType && zeroPointType.hasSizes()) {
+    int64_t zeroPointNumel = getNumel(zeroPointType.getSizes());
+    if (scaleNumel != kUnknownSize && zeroPointNumel != kUnknownSize &&
+        zeroPointNumel != scaleNumel)
+      return op->emitOpError("zero_point must have as many elements as scale");
+  }
+
+  SmallVector<int64_t> blocks;
+  if (failed(verifyPerBlockBlockSize(op, input, blockSize, blocks)))
+    return failure();
+  if (blocks.empty())
+    return success();
+
+  SmallVector<int64_t> numBlocksPerDim;
+  for (auto [block, size] : llvm::zip_equal(
+           blocks, cast<BaseTensorType>(input.getType()).getSizes()))
+    numBlocksPerDim.push_back(block == kUnknownSize || size == kUnknownSize
+                                  ? kUnknownSize
+                                  : size / block);
+
+  int64_t numBlocks = getNumel(numBlocksPerDim);
+  if (scaleNumel != kUnknownSize && numBlocks != kUnknownSize &&
+      scaleNumel != numBlocks)
+    return op->emitOpError("scale must have one element per block");
+  return success();
+}
+
+// Checks that the real tensor `real` has an f16, bf16 or f32 dtype.
+static LogicalResult verifyPerBlockRealDtype(Operation *op, StringRef name,
+                                             Value real) {
+  auto realType = cast<BaseTensorType>(real.getType());
+  if (realType.hasDtype() &&
+      !isa<mlir::Float16Type, mlir::BFloat16Type, mlir::Float32Type>(
+          realType.getDtype()))
+    return op->emitOpError() << name << " must have an f16, bf16 or f32 dtype";
+  return success();
+}
+
+// Checks that `dtype` is a torchao storage dtype, is the dtype of `quantized`
+// if given, and bounds `quant_min` and `quant_max`.
+static LogicalResult verifyPerBlockQuantDtype(Operation *op, StringRef name,
+                                              Value dtype, Value quantized,
+                                              Value quantMin, Value quantMax) {
+  int64_t dtypeInt;
+  if (!matchPattern(dtype, m_TorchConstantInt(&dtypeInt)))
+    return success();
+  using torch_upstream::ScalarType;
+  auto scalarType = static_cast<ScalarType>(dtypeInt);
+  std::optional<std::pair<double, double>> dtypeBounds =
+      getTorchaoDtypeBounds(dtypeInt);
+  if (!dtypeBounds &&
+      !llvm::is_contained({ScalarType::Float8_e4m3fn, ScalarType::Float8_e5m2,
+                           ScalarType::Float8_e4m3fnuz,
+                           ScalarType::Float8_e5m2fnuz},
+                          scalarType))
+    return op->emitOpError()
+           << name << " must be uint8, int8, int16, int32 or a float8 dtype";
+  if (quantized) {
+    auto quantizedType = cast<BaseTensorType>(quantized.getType());
+    if (quantizedType.hasDtype() &&
+        quantizedType.getDtype() !=
+            *getTypeForScalarType(op->getContext(), scalarType))
+      return op->emitOpError()
+             << name << " must be the dtype of the quantized tensor";
+  }
+  FailureOr<std::pair<double, double>> bounds =
+      getTorchaoQuantBounds(quantMin, quantMax, dtype);
+  if (succeeded(bounds) && (bounds->first < dtypeBounds->first ||
+                            bounds->second > dtypeBounds->second))
+    return op->emitOpError()
+           << "quant_min and quant_max must lie within the bounds of " << name;
+  return success();
+}
+
+LogicalResult TorchaoQuantizeAffineOp::verify() {
+  if (failed(verifyPerBlockQuantShapes(*this, getInput(), getBlockSize(),
+                                       getScale(), getZeroPoint())) ||
+      failed(verifyPerBlockRealDtype(*this, "input", getInput())))
+    return failure();
+  return verifyPerBlockQuantDtype(*this, "output_dtype", getOutputDtype(),
+                                  getResult(), getQuantMin(), getQuantMax());
+}
+
+//===----------------------------------------------------------------------===//
+// TorchaoDequantizeAffineOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult TorchaoDequantizeAffineOp::verify() {
+  if (failed(verifyPerBlockQuantShapes(*this, getInput(), getBlockSize(),
+                                       getScale(), getZeroPoint())) ||
+      failed(verifyPerBlockRealDtype(*this, "result", getResult())))
+    return failure();
+  return verifyPerBlockQuantDtype(*this, "input_dtype", getInputDtype(),
+                                  getInput(), getQuantMin(), getQuantMax());
+}
+
+//===----------------------------------------------------------------------===//
+// TorchaoChooseQparamsAffineOp
+//===----------------------------------------------------------------------===//
+
+// Returns the dtype that the optional `dtype` resolves to, `defaultDtype` if
+// it is None, or a null type if it is unknown or not a uint8, int8, int16,
+// int32, int64, f16, bf16, f32 or f64 dtype.
+static Type getTorchaoOptionalDtype(MLIRContext *context, Value dtype,
+                                    Type defaultDtype) {
+  if (isa<Torch::NoneType>(dtype.getType()))
+    return defaultDtype;
+  int64_t dtypeInt;
+  if (!matchPattern(dtype, m_TorchConstantInt(&dtypeInt)))
+    return Type();
+  using torch_upstream::ScalarType;
+  auto scalarType = static_cast<ScalarType>(dtypeInt);
+  if (!llvm::is_contained({ScalarType::Byte, ScalarType::Char,
+                           ScalarType::Short, ScalarType::Int, ScalarType::Long,
+                           ScalarType::Half, ScalarType::BFloat16,
+                           ScalarType::Float, ScalarType::Double},
+                          scalarType))
+    return Type();
+  return *getTypeForScalarType(context, scalarType);
+}
+
+LogicalResult TorchaoChooseQparamsAffineOp::verify() {
+  if (failed(verifyPerBlockRealDtype(*this, "input", getInput())) ||
+      failed(verifyPerBlockQparamDtypes(*this, getScale(), getZeroPoint())) ||
+      failed(verifyPerBlockQuantDtype(*this, "target_dtype", getTargetDtype(),
+                                      /*quantized=*/nullptr, getQuantMin(),
+                                      getQuantMax())))
+    return failure();
+
+  auto inputType = cast<BaseTensorType>(getInput().getType());
+  auto scaleType = cast<BaseTensorType>(getScale().getType());
+  auto zeroPointType = cast<BaseTensorType>(getZeroPoint().getType());
+  Type inputDtype = inputType.hasDtype() ? inputType.getDtype() : Type();
+
+  std::string mappingType;
+  Type defaultZeroPointDtype;
+  if (matchPattern(getMappingType(), m_TorchConstantStr(mappingType))) {
+    std::optional<TorchaoMappingType> mapping =
+        getTorchaoMappingType(mappingType);
+    if (!mapping)
+      return emitOpError("mapping_type must be ASYMMETRIC, SYMMETRIC or "
+                         "SYMMETRIC_NO_CLIPPING_ERR");
+    defaultZeroPointDtype =
+        *mapping == TorchaoMappingType::Asymmetric
+            ? IntegerType::get(getContext(), 32, IntegerType::Signed)
+            : inputDtype;
+  }
+
+  Type scaleDtype =
+      getTorchaoOptionalDtype(getContext(), getScaleDtype(), inputDtype);
+  if (scaleDtype && scaleType.hasDtype() && scaleType.getDtype() != scaleDtype)
+    return emitOpError("scale must have the dtype given by scale_dtype");
+  Type zeroPointDtype = getTorchaoOptionalDtype(
+      getContext(), getZeroPointDtype(), defaultZeroPointDtype);
+  if (zeroPointDtype && zeroPointType.hasDtype() &&
+      zeroPointType.getDtype() != zeroPointDtype)
+    return emitOpError(
+        "zero_point must have the dtype given by zero_point_dtype");
+
+  if (scaleType.hasSizes() && zeroPointType.hasSizes() &&
+      failed(verifyCompatibleShape(
+          makeShapeLLVMCompatible(scaleType.getSizes()),
+          makeShapeLLVMCompatible(zeroPointType.getSizes()))))
+    return emitOpError("scale and zero_point must have the same shape");
+
+  SmallVector<int64_t> blocks;
+  if (failed(
+          verifyPerBlockBlockSize(*this, getInput(), getBlockSize(), blocks)))
+    return failure();
+  bool keepdim;
+  if (blocks.empty() || llvm::is_contained(blocks, kUnknownSize) ||
+      !matchPattern(getKeepdim(), m_TorchConstantBool(&keepdim)) ||
+      !scaleType.hasSizes())
+    return success();
+
+  ArrayRef<int64_t> inputShape = inputType.getSizes();
+  SmallVector<bool> reduced, spans;
+  if (!getTorchaoReducedDims(inputShape, blocks, reduced, spans) && keepdim)
+    return success();
+  // Without `keepdim`, a block may span a dynamic dimension and drop it.
+  if (!keepdim &&
+      llvm::any_of(llvm::zip_equal(blocks, inputShape), [](auto blockAndSize) {
+        auto [block, size] = blockAndSize;
+        return size == kUnknownSize && block > 1;
+      }))
+    return success();
+  SmallVector<int64_t> expectedShape =
+      getTorchaoQparamsShape(inputShape, blocks, spans, keepdim);
+  if (failed(
+          verifyCompatibleShape(makeShapeLLVMCompatible(scaleType.getSizes()),
+                                makeShapeLLVMCompatible(expectedShape))))
+    return emitOpError("scale and zero_point must have one element per block, "
+                       "in the shape given by block_size and keepdim");
+  return success();
 }

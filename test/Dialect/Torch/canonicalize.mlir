@@ -812,6 +812,42 @@ func.func @torch.aten.__getitem__.t$no_change_test1(%arg0: !torch.list<int>) -> 
   return %0 : !torch.int
 }
 
+// CHECK-LABEL:   func.func @torch.aten.__getitem__.t$tensor_static_info_cast(
+// CHECK-SAME:                                                   %[[FIRST:.*]]: !torch.vtensor<[2,4],f32>,
+// CHECK:           %[[CAST:.*]] = torch.tensor_static_info_cast %[[FIRST]] : !torch.vtensor<[2,4],f32> to !torch.vtensor<[?,4],f32>
+// CHECK:           return %[[CAST]] : !torch.vtensor<[?,4],f32>
+func.func @torch.aten.__getitem__.t$tensor_static_info_cast(%arg0: !torch.vtensor<[2,4],f32>, %arg1: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[?,4],f32> {
+  %int0 = torch.constant.int 0
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[2,4],f32>, !torch.vtensor<[3,4],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.__getitem__.t %0, %int0 : !torch.list<vtensor>, !torch.int -> !torch.vtensor<[?,4],f32>
+  return %1 : !torch.vtensor<[?,4],f32>
+}
+
+// Not canonicalized because the element can't be cast to the result type
+// CHECK-LABEL:   func.func @torch.aten.__getitem__.t$no_change_incompatible_tensor(
+// CHECK:           %[[LIST:.*]] = torch.prim.ListConstruct
+// CHECK:           %[[ITEM:.*]] = torch.aten.__getitem__.t %[[LIST]], %{{.*}} : !torch.list<vtensor>, !torch.int -> !torch.vtensor<[?,4],si64>
+// CHECK:           return %[[ITEM]] : !torch.vtensor<[?,4],si64>
+func.func @torch.aten.__getitem__.t$no_change_incompatible_tensor(%arg0: !torch.vtensor<[2,4],f32>) -> !torch.vtensor<[?,4],si64> {
+  %int0 = torch.constant.int 0
+  %0 = torch.prim.ListConstruct %arg0 : (!torch.vtensor<[2,4],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.__getitem__.t %0, %int0 : !torch.list<vtensor>, !torch.int -> !torch.vtensor<[?,4],si64>
+  return %1 : !torch.vtensor<[?,4],si64>
+}
+
+// Not canonicalized because the element is not a tensor
+// CHECK-LABEL:   func.func @torch.aten.__getitem__.t$no_change_non_tensor_element(
+// CHECK:           %[[LIST:.*]] = torch.prim.ListConstruct
+// CHECK:           %[[ITEM:.*]] = torch.aten.__getitem__.t %[[LIST]], %{{.*}} : !torch.list<optional<vtensor>>, !torch.int -> !torch.vtensor
+// CHECK:           return %[[ITEM]] : !torch.vtensor
+func.func @torch.aten.__getitem__.t$no_change_non_tensor_element() -> !torch.vtensor {
+  %int0 = torch.constant.int 0
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %none : (!torch.none) -> !torch.list<optional<vtensor>>
+  %1 = torch.aten.__getitem__.t %0, %int0 : !torch.list<optional<vtensor>>, !torch.int -> !torch.vtensor
+  return %1 : !torch.vtensor
+}
+
 // CHECK-LABEL:   func.func @torch.aten.__getitem__.t$getitem_of_size(
 // CHECK-SAME:                                                   %[[TENSOR:.*]]: !torch.tensor,
 // CHECK-SAME:                                                   %[[INDEX:.*]]: !torch.int) -> !torch.int {
@@ -1333,6 +1369,28 @@ func.func @torch.aten.remainder.int() -> !torch.int {
     %cst18 = torch.constant.int 18
     %cst5 = torch.constant.int 5
     %ret = torch.aten.remainder.int %cst18, %cst5: !torch.int, !torch.int -> !torch.int
+    return %ret : !torch.int
+}
+
+// CHECK-LABEL:   func.func @torch.aten.remainder.int$negative_dividend() -> !torch.int {
+// CHECK:           %[[CST7:.*]] = torch.constant.int 7
+// CHECK:           return %[[CST7]] : !torch.int
+func.func @torch.aten.remainder.int$negative_dividend() -> !torch.int {
+    %cst-33 = torch.constant.int -33
+    %cst8 = torch.constant.int 8
+    %ret = torch.aten.remainder.int %cst-33, %cst8: !torch.int, !torch.int -> !torch.int
+    return %ret : !torch.int
+}
+
+// CHECK-LABEL:   func.func @torch.aten.remainder.int$no_fold_zero_divisor() -> !torch.int {
+// CHECK-DAG:       %[[CST18:.*]] = torch.constant.int 18
+// CHECK-DAG:       %[[CST0:.*]] = torch.constant.int 0
+// CHECK:           %[[RET:.*]] = torch.aten.remainder.int %[[CST18]], %[[CST0]] : !torch.int, !torch.int -> !torch.int
+// CHECK:           return %[[RET]] : !torch.int
+func.func @torch.aten.remainder.int$no_fold_zero_divisor() -> !torch.int {
+    %cst18 = torch.constant.int 18
+    %cst0 = torch.constant.int 0
+    %ret = torch.aten.remainder.int %cst18, %cst0: !torch.int, !torch.int -> !torch.int
     return %ret : !torch.int
 }
 
@@ -2472,6 +2530,222 @@ func.func @torch.aten.mul.Scalar$canonicalize_numtotensor_0d() -> !torch.vtensor
     %2 = torch.aten.mul.Scalar %0, %int3 : !torch.vtensor<[],si64>, !torch.int -> !torch.vtensor<[],si64>
     return %2 : !torch.vtensor<[],si64>
 }
+
+// CHECK-LABEL:   func.func @torch.aten.mul.Scalar$fold_fp_tensor_signless_int_neg1() -> !torch.vtensor<[1],f32> {
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<1.76582587> : tensor<1xf32>) : !torch.vtensor<[1],f32>
+// CHECK:             return %[[CST]] : !torch.vtensor<[1],f32>
+func.func @torch.aten.mul.Scalar$fold_fp_tensor_signless_int_neg1() -> !torch.vtensor<[1],f32> {
+    %0 = torch.vtensor.literal(dense<-1.76582587> : tensor<1xf32>) : !torch.vtensor<[1],f32>
+    %int-1 = torch.constant.int -1
+    %1 = torch.aten.mul.Scalar %0, %int-1 : !torch.vtensor<[1],f32>, !torch.int -> !torch.vtensor<[1],f32>
+    return %1 : !torch.vtensor<[1],f32>
+}
+
+// -----
+
+// The i64 scalar (-1) is truncated to the si32 result width before folding.
+// CHECK-LABEL:   func.func @torch.aten.mul.Scalar$fold_si32_tensor_signless_int_neg1
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[-1, -2, -3, 4]> : tensor<4xsi32>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.mul.Scalar$fold_si32_tensor_signless_int_neg1() -> !torch.vtensor<[4],si32> {
+    %0 = torch.vtensor.literal(dense<[1, 2, 3, -4]> : tensor<4xsi32>) : !torch.vtensor<[4],si32>
+    %int-1 = torch.constant.int -1
+    %1 = torch.aten.mul.Scalar %0, %int-1 : !torch.vtensor<[4],si32>, !torch.int -> !torch.vtensor<[4],si32>
+    return %1 : !torch.vtensor<[4],si32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.mul.Scalar$fold_si8_tensor_signless_int_neg1
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[-1, -2, -3, 4]> : tensor<4xsi8>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.mul.Scalar$fold_si8_tensor_signless_int_neg1() -> !torch.vtensor<[4],si8> {
+    %0 = torch.vtensor.literal(dense<[1, 2, 3, -4]> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
+    %int-1 = torch.constant.int -1
+    %1 = torch.aten.mul.Scalar %0, %int-1 : !torch.vtensor<[4],si8>, !torch.int -> !torch.vtensor<[4],si8>
+    return %1 : !torch.vtensor<[4],si8>
+}
+
+// -----
+
+// Widening a bool to si64 zero-extends, so true stays 1 instead of -1.
+// CHECK-LABEL:   func.func @torch.aten.mul.Scalar$fold_i1_tensor_to_si64
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[2, 0]> : tensor<2xsi64>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.mul.Scalar$fold_i1_tensor_to_si64() -> !torch.vtensor<[2],si64> {
+    %0 = torch.vtensor.literal(dense<[true, false]> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+    %int2 = torch.constant.int 2
+    %1 = torch.aten.mul.Scalar %0, %int2 : !torch.vtensor<[2],i1>, !torch.int -> !torch.vtensor<[2],si64>
+    return %1 : !torch.vtensor<[2],si64>
+}
+
+// -----
+
+// Widening ui8 to si32 zero-extends, so values >= 128 stay positive.
+// CHECK-LABEL:   func.func @torch.aten.add.Tensor$fold_ui8_tensor_to_si32
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[201, 145]> : tensor<2xsi32>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.add.Tensor$fold_ui8_tensor_to_si32() -> !torch.vtensor<[2],si32> {
+    %0 = torch.vtensor.literal(dense<[200, 144]> : tensor<2xui8>) : !torch.vtensor<[2],ui8>
+    %1 = torch.vtensor.literal(dense<1> : tensor<2xsi32>) : !torch.vtensor<[2],si32>
+    %int1 = torch.constant.int 1
+    %2 = torch.aten.add.Tensor %0, %1, %int1 : !torch.vtensor<[2],ui8>, !torch.vtensor<[2],si32>, !torch.int -> !torch.vtensor<[2],si32>
+    return %2 : !torch.vtensor<[2],si32>
+}
+
+// -----
+
+// Converting ui8 values >= 128 to float keeps them positive.
+// CHECK-LABEL:   func.func @torch.aten.mul.Scalar$fold_ui8_tensor_to_f32
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[2.000000e+02, 1.440000e+02]> : tensor<2xf32>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.mul.Scalar$fold_ui8_tensor_to_f32() -> !torch.vtensor<[2],f32> {
+    %0 = torch.vtensor.literal(dense<[200, 144]> : tensor<2xui8>) : !torch.vtensor<[2],ui8>
+    %float1 = torch.constant.float 1.0
+    %1 = torch.aten.mul.Scalar %0, %float1 : !torch.vtensor<[2],ui8>, !torch.float -> !torch.vtensor<[2],f32>
+    return %1 : !torch.vtensor<[2],f32>
+}
+
+// -----
+
+// Bool addition is a logical or, so it is not folded as 1-bit arithmetic.
+// CHECK-LABEL:   func.func @torch.aten.add.Tensor$no_fold_bool
+// CHECK:             torch.aten.add.Tensor
+func.func @torch.aten.add.Tensor$no_fold_bool() -> !torch.vtensor<[2],i1> {
+    %0 = torch.vtensor.literal(dense<[true, false]> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+    %1 = torch.vtensor.literal(dense<true> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+    %int1 = torch.constant.int 1
+    %2 = torch.aten.add.Tensor %0, %1, %int1 : !torch.vtensor<[2],i1>, !torch.vtensor<[2],i1>, !torch.int -> !torch.vtensor<[2],i1>
+    return %2 : !torch.vtensor<[2],i1>
+}
+
+// -----
+
+// A non-zero remainder takes the sign of the divisor.
+// CHECK-LABEL:   func.func @torch.aten.remainder.Scalar$fold_si32_negative_divisor
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[-2, -1, 0, -1]> : tensor<4xsi32>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.remainder.Scalar$fold_si32_negative_divisor() -> !torch.vtensor<[4],si32> {
+    %0 = torch.vtensor.literal(dense<[1, 2, 3, -4]> : tensor<4xsi32>) : !torch.vtensor<[4],si32>
+    %int-3 = torch.constant.int -3
+    %1 = torch.aten.remainder.Scalar %0, %int-3 : !torch.vtensor<[4],si32>, !torch.int -> !torch.vtensor<[4],si32>
+    return %1 : !torch.vtensor<[4],si32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.remainder.Scalar$fold_si8_negative_dividend
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<1> : tensor<2xsi8>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.remainder.Scalar$fold_si8_negative_dividend() -> !torch.vtensor<[2],si8> {
+    %0 = torch.vtensor.literal(dense<[-3, 7]> : tensor<2xsi8>) : !torch.vtensor<[2],si8>
+    %int2 = torch.constant.int 2
+    %1 = torch.aten.remainder.Scalar %0, %int2 : !torch.vtensor<[2],si8>, !torch.int -> !torch.vtensor<[2],si8>
+    return %1 : !torch.vtensor<[2],si8>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.remainder.Scalar$fold_f32_negative_divisor
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[-2.500000e+00, 0.000000e+00, -1.000000e+00]> : tensor<3xf32>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.remainder.Scalar$fold_f32_negative_divisor() -> !torch.vtensor<[3],f32> {
+    %0 = torch.vtensor.literal(dense<[0.5, 3.0, -4.0]> : tensor<3xf32>) : !torch.vtensor<[3],f32>
+    %int-3 = torch.constant.int -3
+    %1 = torch.aten.remainder.Scalar %0, %int-3 : !torch.vtensor<[3],f32>, !torch.int -> !torch.vtensor<[3],f32>
+    return %1 : !torch.vtensor<[3],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.remainder.Scalar$no_fold_int_zero_divisor
+// CHECK:             torch.aten.remainder.Scalar
+func.func @torch.aten.remainder.Scalar$no_fold_int_zero_divisor() -> !torch.vtensor<[2],si64> {
+    %0 = torch.vtensor.literal(dense<[1, 2]> : tensor<2xsi64>) : !torch.vtensor<[2],si64>
+    %int0 = torch.constant.int 0
+    %1 = torch.aten.remainder.Scalar %0, %int0 : !torch.vtensor<[2],si64>, !torch.int -> !torch.vtensor<[2],si64>
+    return %1 : !torch.vtensor<[2],si64>
+}
+
+// -----
+
+// 256 wraps to 0 in si8.
+// CHECK-LABEL:   func.func @torch.aten.remainder.Scalar$no_fold_si8_divisor_wraps_to_zero
+// CHECK:             torch.aten.remainder.Scalar
+func.func @torch.aten.remainder.Scalar$no_fold_si8_divisor_wraps_to_zero() -> !torch.vtensor<[2],si8> {
+    %0 = torch.vtensor.literal(dense<[5, -5]> : tensor<2xsi8>) : !torch.vtensor<[2],si8>
+    %int256 = torch.constant.int 256
+    %1 = torch.aten.remainder.Scalar %0, %int256 : !torch.vtensor<[2],si8>, !torch.int -> !torch.vtensor<[2],si8>
+    return %1 : !torch.vtensor<[2],si8>
+}
+
+// -----
+
+// The i64 alpha is truncated to si8, and the difference wraps as in PyTorch.
+// CHECK-LABEL:   func.func @torch.aten.sub.Tensor$fold_si8_wrap
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[-10, 56]> : tensor<2xsi8>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.sub.Tensor$fold_si8_wrap() -> !torch.vtensor<[2],si8> {
+    %0 = torch.vtensor.literal(dense<[10, -100]> : tensor<2xsi8>) : !torch.vtensor<[2],si8>
+    %1 = torch.vtensor.literal(dense<[20, 100]> : tensor<2xsi8>) : !torch.vtensor<[2],si8>
+    %int1 = torch.constant.int 1
+    %2 = torch.aten.sub.Tensor %0, %1, %int1 : !torch.vtensor<[2],si8>, !torch.vtensor<[2],si8>, !torch.int -> !torch.vtensor<[2],si8>
+    return %2 : !torch.vtensor<[2],si8>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.rsub.Scalar$fold_si8_wrap
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[0, -56]> : tensor<2xsi8>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.rsub.Scalar$fold_si8_wrap() -> !torch.vtensor<[2],si8> {
+    %0 = torch.vtensor.literal(dense<[100, -100]> : tensor<2xsi8>) : !torch.vtensor<[2],si8>
+    %int100 = torch.constant.int 100
+    %int1 = torch.constant.int 1
+    %1 = torch.aten.rsub.Scalar %0, %int100, %int1 : !torch.vtensor<[2],si8>, !torch.int, !torch.int -> !torch.vtensor<[2],si8>
+    return %1 : !torch.vtensor<[2],si8>
+}
+
+// -----
+
+// An i64 scalar that does not fit in si8 is truncated: 300 becomes 44.
+// CHECK-LABEL:   func.func @torch.aten.mul.Scalar$fold_si8_truncate_scalar
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[44, 88]> : tensor<2xsi8>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.mul.Scalar$fold_si8_truncate_scalar() -> !torch.vtensor<[2],si8> {
+    %0 = torch.vtensor.literal(dense<[1, 2]> : tensor<2xsi8>) : !torch.vtensor<[2],si8>
+    %int300 = torch.constant.int 300
+    %1 = torch.aten.mul.Scalar %0, %int300 : !torch.vtensor<[2],si8>, !torch.int -> !torch.vtensor<[2],si8>
+    return %1 : !torch.vtensor<[2],si8>
+}
+
+// -----
+
+// i1 reads as unsigned on the fp path, so true is 1.0 and not -1.0.
+// CHECK-LABEL:   func.func @torch.aten.mul.Scalar$fold_i1_tensor_to_f32
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[2.500000e+00, 0.000000e+00]> : tensor<2xf32>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.mul.Scalar$fold_i1_tensor_to_f32() -> !torch.vtensor<[2],f32> {
+    %0 = torch.vtensor.literal(dense<[true, false]> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+    %float2.5 = torch.constant.float 2.500000e+00
+    %1 = torch.aten.mul.Scalar %0, %float2.5 : !torch.vtensor<[2],i1>, !torch.float -> !torch.vtensor<[2],f32>
+    return %1 : !torch.vtensor<[2],f32>
+}
+
+// -----
+
+// Multi-element fp tensor exercises the element-iteration path (not splat).
+// CHECK-LABEL:   func.func @torch.aten.mul.Scalar$fold_fp_tensor_multi_element
+// CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<[-1.000000e+00, -2.000000e+00, -3.000000e+00]> : tensor<3xf32>)
+// CHECK:             return %[[CST]]
+func.func @torch.aten.mul.Scalar$fold_fp_tensor_multi_element() -> !torch.vtensor<[3],f32> {
+    %0 = torch.vtensor.literal(dense<[1.0, 2.0, 3.0]> : tensor<3xf32>) : !torch.vtensor<[3],f32>
+    %int-1 = torch.constant.int -1
+    %1 = torch.aten.mul.Scalar %0, %int-1 : !torch.vtensor<[3],f32>, !torch.int -> !torch.vtensor<[3],f32>
+    return %1 : !torch.vtensor<[3],f32>
+}
+
+// -----
 
 // CHECK-LABEL:   func.func @torch.aten.mul.Tensor$canonicalize_literal_0d() -> !torch.vtensor<[],si64> {
 // CHECK:             %[[CST:.+]] = torch.vtensor.literal(dense<6> : tensor<si64>) : !torch.vtensor<[],si64>
@@ -3959,4 +4233,173 @@ func.func @torch.aten.convolution.single_int_tuple(%arg0: !torch.vtensor<[1,1,5,
 func.func @torch.aten._int_mm(%arg0: !torch.vtensor<[3,4],si8>, %arg1: !torch.vtensor<[4,3],si8>) -> !torch.vtensor<[3,3],si32> {
   %0 = torch.aten._int_mm %arg0, %arg1 : !torch.vtensor<[3,4],si8>, !torch.vtensor<[4,3],si8> -> !torch.vtensor<[3,3],si32>
   return %0 : !torch.vtensor<[3,3],si32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_scalar_floating_types(
+// CHECK-SAME: %[[F32:.*]]: !torch.vtensor<[],f32>, %[[F16:.*]]: !torch.vtensor<[],f16>, %[[BF16:.*]]: !torch.vtensor<[],bf16>, %[[F64:.*]]: !torch.vtensor<[],f64>)
+// CHECK-NEXT: return %[[F32]], %[[F16]], %[[BF16]], %[[F64]] : !torch.vtensor<[],f32>, !torch.vtensor<[],f16>, !torch.vtensor<[],bf16>, !torch.vtensor<[],f64>
+func.func @cumsum_scalar_floating_types(%f32: !torch.vtensor<[],f32>, %f16: !torch.vtensor<[],f16>, %bf16: !torch.vtensor<[],bf16>, %f64: !torch.vtensor<[],f64>) -> (!torch.vtensor<[],f32>, !torch.vtensor<[],f16>, !torch.vtensor<[],bf16>, !torch.vtensor<[],f64>) {
+  %zero = torch.constant.int 0
+  %negative_one = torch.constant.int -1
+  %bfloat16 = torch.constant.int 15
+  %none = torch.constant.none
+  %0 = torch.aten.cumsum %f32, %zero, %none : !torch.vtensor<[],f32>, !torch.int, !torch.none -> !torch.vtensor<[],f32>
+  %1 = torch.aten.cumsum %f16, %negative_one, %none : !torch.vtensor<[],f16>, !torch.int, !torch.none -> !torch.vtensor<[],f16>
+  %2 = torch.aten.cumsum %bf16, %zero, %bfloat16 : !torch.vtensor<[],bf16>, !torch.int, !torch.int -> !torch.vtensor<[],bf16>
+  %3 = torch.aten.cumsum %f64, %negative_one, %none : !torch.vtensor<[],f64>, !torch.int, !torch.none -> !torch.vtensor<[],f64>
+  return %0, %1, %2, %3 : !torch.vtensor<[],f32>, !torch.vtensor<[],f16>, !torch.vtensor<[],bf16>, !torch.vtensor<[],f64>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_integer_promotion(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.vtensor<[],si32>)
+// CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0{{$}}
+// CHECK-DAG: %[[NONE:.*]] = torch.constant.none
+// CHECK: %[[RESULT:.*]] = torch.aten.cumsum %[[INPUT]], %[[ZERO]], %[[NONE]] : !torch.vtensor<[],si32>, !torch.int, !torch.none -> !torch.vtensor<[],si64>
+// CHECK-NEXT: return %[[RESULT]] : !torch.vtensor<[],si64>
+func.func @cumsum_integer_promotion(%input: !torch.vtensor<[],si32>) -> !torch.vtensor<[],si64> {
+  %zero = torch.constant.int 0
+  %none = torch.constant.none
+  %0 = torch.aten.cumsum %input, %zero, %none : !torch.vtensor<[],si32>, !torch.int, !torch.none -> !torch.vtensor<[],si64>
+  return %0 : !torch.vtensor<[],si64>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_changed_dtype(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.vtensor<[],f32>)
+// CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0{{$}}
+// CHECK-DAG: %[[FLOAT64:.*]] = torch.constant.int 7{{$}}
+// CHECK: %[[RESULT:.*]] = torch.aten.cumsum %[[INPUT]], %[[ZERO]], %[[FLOAT64]] : !torch.vtensor<[],f32>, !torch.int, !torch.int -> !torch.vtensor<[],f64>
+// CHECK-NEXT: return %[[RESULT]] : !torch.vtensor<[],f64>
+func.func @cumsum_changed_dtype(%input: !torch.vtensor<[],f32>) -> !torch.vtensor<[],f64> {
+  %zero = torch.constant.int 0
+  %float64 = torch.constant.int 7
+  %0 = torch.aten.cumsum %input, %zero, %float64 : !torch.vtensor<[],f32>, !torch.int, !torch.int -> !torch.vtensor<[],f64>
+  return %0 : !torch.vtensor<[],f64>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_runtime_dtype(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.vtensor<[],f32>, %[[DTYPE:.*]]: !torch.optional<int>)
+// CHECK: %[[ZERO:.*]] = torch.constant.int 0{{$}}
+// CHECK: %[[RESULT:.*]] = torch.aten.cumsum %[[INPUT]], %[[ZERO]], %[[DTYPE]] : !torch.vtensor<[],f32>, !torch.int, !torch.optional<int> -> !torch.vtensor<[],f32>
+// CHECK-NEXT: return %[[RESULT]] : !torch.vtensor<[],f32>
+func.func @cumsum_runtime_dtype(%input: !torch.vtensor<[],f32>, %dtype: !torch.optional<int>) -> !torch.vtensor<[],f32> {
+  %zero = torch.constant.int 0
+  %0 = torch.aten.cumsum %input, %zero, %dtype : !torch.vtensor<[],f32>, !torch.int, !torch.optional<int> -> !torch.vtensor<[],f32>
+  return %0 : !torch.vtensor<[],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_unknown_element_type(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.vtensor<[],unk>)
+// CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0{{$}}
+// CHECK-DAG: %[[NONE:.*]] = torch.constant.none
+// CHECK: %[[RESULT:.*]] = torch.aten.cumsum %[[INPUT]], %[[ZERO]], %[[NONE]] : !torch.vtensor<[],unk>, !torch.int, !torch.none -> !torch.vtensor<[],unk>
+// CHECK-NEXT: return %[[RESULT]] : !torch.vtensor<[],unk>
+func.func @cumsum_unknown_element_type(%input: !torch.vtensor<[],unk>) -> !torch.vtensor<[],unk> {
+  %zero = torch.constant.int 0
+  %none = torch.constant.none
+  %0 = torch.aten.cumsum %input, %zero, %none : !torch.vtensor<[],unk>, !torch.int, !torch.none -> !torch.vtensor<[],unk>
+  return %0 : !torch.vtensor<[],unk>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_invalid_dimensions(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.vtensor<[],f32>)
+// CHECK-DAG: %[[ONE:.*]] = torch.constant.int 1{{$}}
+// CHECK-DAG: %[[NEGATIVE_TWO:.*]] = torch.constant.int -2{{$}}
+// CHECK-DAG: %[[NONE:.*]] = torch.constant.none
+// CHECK: %[[POSITIVE:.*]] = torch.aten.cumsum %[[INPUT]], %[[ONE]], %[[NONE]] : !torch.vtensor<[],f32>, !torch.int, !torch.none -> !torch.vtensor<[],f32>
+// CHECK-NEXT: %[[NEGATIVE:.*]] = torch.aten.cumsum %[[INPUT]], %[[NEGATIVE_TWO]], %[[NONE]] : !torch.vtensor<[],f32>, !torch.int, !torch.none -> !torch.vtensor<[],f32>
+// CHECK-NEXT: return %[[POSITIVE]], %[[NEGATIVE]] : !torch.vtensor<[],f32>, !torch.vtensor<[],f32>
+func.func @cumsum_invalid_dimensions(%input: !torch.vtensor<[],f32>) -> (!torch.vtensor<[],f32>, !torch.vtensor<[],f32>) {
+  %one = torch.constant.int 1
+  %negative_two = torch.constant.int -2
+  %none = torch.constant.none
+  %0 = torch.aten.cumsum %input, %one, %none : !torch.vtensor<[],f32>, !torch.int, !torch.none -> !torch.vtensor<[],f32>
+  %1 = torch.aten.cumsum %input, %negative_two, %none : !torch.vtensor<[],f32>, !torch.int, !torch.none -> !torch.vtensor<[],f32>
+  return %0, %1 : !torch.vtensor<[],f32>, !torch.vtensor<[],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_runtime_dimension(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.vtensor<[],f32>, %[[DIM:.*]]: !torch.int)
+// CHECK: %[[NONE:.*]] = torch.constant.none
+// CHECK: %[[RESULT:.*]] = torch.aten.cumsum %[[INPUT]], %[[DIM]], %[[NONE]] : !torch.vtensor<[],f32>, !torch.int, !torch.none -> !torch.vtensor<[],f32>
+// CHECK-NEXT: return %[[RESULT]] : !torch.vtensor<[],f32>
+func.func @cumsum_runtime_dimension(%input: !torch.vtensor<[],f32>, %dim: !torch.int) -> !torch.vtensor<[],f32> {
+  %none = torch.constant.none
+  %0 = torch.aten.cumsum %input, %dim, %none : !torch.vtensor<[],f32>, !torch.int, !torch.none -> !torch.vtensor<[],f32>
+  return %0 : !torch.vtensor<[],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_nonvalue_tensor(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.tensor<[],f32>)
+// CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0{{$}}
+// CHECK-DAG: %[[NONE:.*]] = torch.constant.none
+// CHECK: %[[RESULT:.*]] = torch.aten.cumsum %[[INPUT]], %[[ZERO]], %[[NONE]] : !torch.tensor<[],f32>, !torch.int, !torch.none -> !torch.tensor<[],f32>
+// CHECK-NEXT: return %[[RESULT]] : !torch.tensor<[],f32>
+func.func @cumsum_nonvalue_tensor(%input: !torch.tensor<[],f32>) -> !torch.tensor<[],f32> {
+  %zero = torch.constant.int 0
+  %none = torch.constant.none
+  %0 = torch.aten.cumsum %input, %zero, %none : !torch.tensor<[],f32>, !torch.int, !torch.none -> !torch.tensor<[],f32>
+  return %0 : !torch.tensor<[],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_nonscalar_tensor(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.vtensor<[1],f32>)
+// CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0{{$}}
+// CHECK-DAG: %[[NONE:.*]] = torch.constant.none
+// CHECK: %[[RESULT:.*]] = torch.aten.cumsum %[[INPUT]], %[[ZERO]], %[[NONE]] : !torch.vtensor<[1],f32>, !torch.int, !torch.none -> !torch.vtensor<[1],f32>
+// CHECK-NEXT: return %[[RESULT]] : !torch.vtensor<[1],f32>
+func.func @cumsum_nonscalar_tensor(%input: !torch.vtensor<[1],f32>) -> !torch.vtensor<[1],f32> {
+  %zero = torch.constant.int 0
+  %none = torch.constant.none
+  %0 = torch.aten.cumsum %input, %zero, %none : !torch.vtensor<[1],f32>, !torch.int, !torch.none -> !torch.vtensor<[1],f32>
+  return %0 : !torch.vtensor<[1],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @cumsum_unknown_rank(
+// CHECK-SAME: %[[INPUT:.*]]: !torch.vtensor<*,f32>)
+// CHECK-DAG: %[[ZERO:.*]] = torch.constant.int 0{{$}}
+// CHECK-DAG: %[[NONE:.*]] = torch.constant.none
+// CHECK: %[[RESULT:.*]] = torch.aten.cumsum %[[INPUT]], %[[ZERO]], %[[NONE]] : !torch.vtensor<*,f32>, !torch.int, !torch.none -> !torch.vtensor<*,f32>
+// CHECK-NEXT: return %[[RESULT]] : !torch.vtensor<*,f32>
+func.func @cumsum_unknown_rank(%input: !torch.vtensor<*,f32>) -> !torch.vtensor<*,f32> {
+  %zero = torch.constant.int 0
+  %none = torch.constant.none
+  %0 = torch.aten.cumsum %input, %zero, %none : !torch.vtensor<*,f32>, !torch.int, !torch.none -> !torch.vtensor<*,f32>
+  return %0 : !torch.vtensor<*,f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.torchao.choose_qparams_affine$refine_dynamic_input(
+// CHECK-SAME:                                               %[[ARG:.*]]: !torch.vtensor<[4,32],f32>)
+// CHECK:           torch.torchao.choose_qparams_affine %[[ARG]], {{.*}} : !torch.vtensor<[4,32],f32>, {{.*}} -> !torch.vtensor<[?,4],f32>, !torch.vtensor<[?,4],si32>
+func.func @torch.torchao.choose_qparams_affine$refine_dynamic_input(%arg0: !torch.vtensor<[4,32],f32>) -> (!torch.vtensor<[?,4],f32>, !torch.vtensor<[?,4],si32>) {
+  %0 = torch.tensor_static_info_cast %arg0 : !torch.vtensor<[4,32],f32> to !torch.vtensor<[?,32],f32>
+  %int1 = torch.constant.int 1
+  %int8 = torch.constant.int 8
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %str = torch.constant.str "ASYMMETRIC"
+  %block_size = torch.prim.ListConstruct %int1, %int8 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1:2 = torch.torchao.choose_qparams_affine %0, %str, %block_size, %int1, %none, %none, %none, %none, %none, %true : !torch.vtensor<[?,32],f32>, !torch.str, !torch.list<int>, !torch.int, !torch.none, !torch.none, !torch.none, !torch.none, !torch.none, !torch.bool -> !torch.vtensor<[?,4],f32>, !torch.vtensor<[?,4],si32>
+  return %1#0, %1#1 : !torch.vtensor<[?,4],f32>, !torch.vtensor<[?,4],si32>
 }

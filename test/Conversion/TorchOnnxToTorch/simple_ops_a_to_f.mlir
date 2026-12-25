@@ -748,14 +748,46 @@ func.func @test_deform_conv(%arg0: !torch.vtensor<[1,1,7,6],f32>, %arg1: !torch.
 
 // -----
 
+// CHECK-LABEL: @test_dequantizelinear_missing_zp
+func.func @test_dequantizelinear_missing_zp(%arg0: !torch.vtensor<[6],si8>, %arg1: !torch.vtensor<[],f32>) -> !torch.vtensor<[6],f32> attributes {torch.onnx_meta.opset_version = 19 : si64} {
+  // CHECK-NOT: torch.aten.zeros_like
+  // CHECK: %[[SCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-NEXT: %[[ZP:.+]] = torch.constant.int 0
+  // CHECK-NOT: torch.aten.zeros_like
+  // CHECK-NOT: torch.aten.item
+  // CHECK: %[[DEQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[ZP]],
+  // CHECK-NEXT: return %[[DEQ]]
+  %0 = torch.operator "onnx.DequantizeLinear"(%arg0, %arg1) : (!torch.vtensor<[6],si8>, !torch.vtensor<[],f32>) -> !torch.vtensor<[6],f32>
+  return %0 : !torch.vtensor<[6],f32>
+}
+
+// -----
+
+// CHECK-LABEL: @test_dequantizelinear_per_channel_missing_zp
+func.func @test_dequantizelinear_per_channel_missing_zp(%arg0: !torch.vtensor<[2,3],si8>, %arg1: !torch.vtensor<[3],f32>) -> !torch.vtensor<[2,3],f32> attributes {torch.onnx_meta.opset_version = 19 : si64} {
+  // CHECK-NOT: torch.aten.zeros_like
+  // CHECK: %[[ZP:.+]] = torch.constant.none
+  // CHECK-NOT: torch.aten.zeros_like
+  // CHECK: %[[DEQ:.+]] = torch.quantized_decomposed.dequantize_per_channel %arg0, %arg1, %[[ZP]],
+  // CHECK-SAME: : !torch.vtensor<[2,3],si8>, !torch.vtensor<[3],f32>, !torch.none,
+  // CHECK-NEXT: return %[[DEQ]]
+  %0 = torch.operator "onnx.DequantizeLinear"(%arg0, %arg1) {torch.onnx.axis = 1 : si64} : (!torch.vtensor<[2,3],si8>, !torch.vtensor<[3],f32>) -> !torch.vtensor<[2,3],f32>
+  return %0 : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
 // CHECK-LABEL: @test_dequantizelinear_si8
 func.func @test_dequantizelinear_si8(%arg0: !torch.vtensor<[6],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>) -> !torch.vtensor<[6],f32> attributes {torch.onnx_meta.ir_version = 9 : si64, torch.onnx_meta.opset_version = 19 : si64} {
   %0 = torch.operator "onnx.DequantizeLinear"(%arg0, %arg1, %arg2) : (!torch.vtensor<[6],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>) -> !torch.vtensor<[6],f32>
   // CHECK: %[[SCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
   // CHECK: %[[ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si8> -> !torch.int
-  // CHECK: %[[MAKE:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[SCALE]], %[[ZP]]
-  // CHECK: %[[DEQ:.+]] = torch.aten.dequantize.self %[[MAKE]]
-  // CHECK: return %[[DEQ]]
+  // CHECK: %[[OUT_DTYPE:.+]] = torch.constant.int 6
+  // CHECK: %[[DTYPE:.+]] = torch.constant.int 1
+  // CHECK: %[[SI8_MIN:.+]] = torch.constant.int -128
+  // CHECK: %[[SI8_MAX:.+]] = torch.constant.int 127
+  // CHECK: %[[DEQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[ZP]], %[[SI8_MIN]], %[[SI8_MAX]], %[[DTYPE]], %[[OUT_DTYPE]] : !torch.vtensor<[6],si8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[6],f32>
+  // CHECK: return %[[DEQ]] : !torch.vtensor<[6],f32>
   return %0 : !torch.vtensor<[6],f32>
 }
 
@@ -766,9 +798,12 @@ func.func @test_dequantizelinear_si16(%arg0: !torch.vtensor<[6],si16>, %arg1: !t
   %0 = torch.operator "onnx.DequantizeLinear"(%arg0, %arg1, %arg2) : (!torch.vtensor<[6],si16>, !torch.vtensor<[],f32>, !torch.vtensor<[],si16>) -> !torch.vtensor<[6],f32>
   // CHECK: %[[SCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
   // CHECK: %[[ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si16> -> !torch.int
-  // CHECK: %[[MAKE:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[SCALE]], %[[ZP]]
-  // CHECK: %[[DEQ:.+]] = torch.aten.dequantize.self %[[MAKE]]
-  // CHECK: return %[[DEQ]]
+  // CHECK: %[[OUT_DTYPE:.+]] = torch.constant.int 6
+  // CHECK: %[[DTYPE:.+]] = torch.constant.int 2
+  // CHECK: %[[SI16_MIN:.+]] = torch.constant.int -32768
+  // CHECK: %[[SI16_MAX:.+]] = torch.constant.int 32767
+  // CHECK: %[[DEQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[ZP]], %[[SI16_MIN]], %[[SI16_MAX]], %[[DTYPE]], %[[OUT_DTYPE]] : !torch.vtensor<[6],si16>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[6],f32>
+  // CHECK: return %[[DEQ]] : !torch.vtensor<[6],f32>
   return %0 : !torch.vtensor<[6],f32>
 }
 
@@ -779,9 +814,12 @@ func.func @test_dequantizelinear_ui8(%arg0: !torch.vtensor<[6],ui8>, %arg1: !tor
   %0 = torch.operator "onnx.DequantizeLinear"(%arg0, %arg1, %arg2) : (!torch.vtensor<[6],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[6],f32>
   // CHECK: %[[SCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
   // CHECK: %[[ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
-  // CHECK: %[[MAKE:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[SCALE]], %[[ZP]]
-  // CHECK: %[[DEQ:.+]] = torch.aten.dequantize.self %[[MAKE]]
-  // CHECK: return %[[DEQ]]
+  // CHECK: %[[OUT_DTYPE:.+]] = torch.constant.int 6
+  // CHECK: %[[DTYPE:.+]] = torch.constant.int 0
+  // CHECK: %[[UI8_MIN:.+]] = torch.constant.int 0
+  // CHECK: %[[UI8_MAX:.+]] = torch.constant.int 255
+  // CHECK: %[[DEQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[ZP]], %[[UI8_MIN]], %[[UI8_MAX]], %[[DTYPE]], %[[OUT_DTYPE]] : !torch.vtensor<[6],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[6],f32>
+  // CHECK: return %[[DEQ]] : !torch.vtensor<[6],f32>
   return %0 : !torch.vtensor<[6],f32>
 }
 
@@ -792,9 +830,12 @@ func.func @test_dequantizelinear_i32(%arg0: !torch.vtensor<[6],si32>, %arg1: !to
   %0 = torch.operator "onnx.DequantizeLinear"(%arg0, %arg1, %arg2) : (!torch.vtensor<[6],si32>, !torch.vtensor<[],f32>, !torch.vtensor<[],si32>) -> !torch.vtensor<[6],f32>
   // CHECK: %[[SCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
   // CHECK: %[[ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si32> -> !torch.int
-  // CHECK: %[[MAKE:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[SCALE]], %[[ZP]]
-  // CHECK: %[[DEQ:.+]] = torch.aten.dequantize.self %[[MAKE]]
-  // CHECK: return %[[DEQ]]
+  // CHECK: %[[OUT_DTYPE:.+]] = torch.constant.int 6
+  // CHECK: %[[DTYPE:.+]] = torch.constant.int 3
+  // CHECK: %[[SI32_MIN:.+]] = torch.constant.int -2147483648
+  // CHECK: %[[SI32_MAX:.+]] = torch.constant.int 2147483647
+  // CHECK: %[[DEQ:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[ZP]], %[[SI32_MIN]], %[[SI32_MAX]], %[[DTYPE]], %[[OUT_DTYPE]] : !torch.vtensor<[6],si32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[6],f32>
+  // CHECK: return %[[DEQ]] : !torch.vtensor<[6],f32>
   return %0 : !torch.vtensor<[6],f32>
 }
 
@@ -820,10 +861,13 @@ func.func @test_dequantizelinear_fp8(%arg0: !torch.vtensor<[6],f8E4M3FN>, %arg1:
 // CHECK-LABEL: @test_dequantizelinear_per_channel_si8
 func.func @test_dequantizelinear_per_channel_si8(%arg0: !torch.vtensor<[64,3,3,3],si8>, %arg1: !torch.vtensor<[64],f32>, %arg2: !torch.vtensor<[64],si8>) -> !torch.vtensor<[64,3,3,3],f32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64} {
   %0 = torch.operator "onnx.DequantizeLinear"(%arg0, %arg1, %arg2) {torch.onnx.axis = 0 : si64} : (!torch.vtensor<[64,3,3,3],si8>, !torch.vtensor<[64],f32>, !torch.vtensor<[64],si8>) -> !torch.vtensor<[64,3,3,3],f32>
+  // CHECK: %[[OUT_DTYPE:.+]] = torch.constant.int 6
+  // CHECK: %[[DTYPE:.+]] = torch.constant.int 1
+  // CHECK: %[[SI8_MIN:.+]] = torch.constant.int -128
+  // CHECK: %[[SI8_MAX:.+]] = torch.constant.int 127
   // CHECK: %[[AXIS:.+]] = torch.constant.int 0
-  // CHECK: %[[MAKE:.+]] = torch.aten._make_per_channel_quantized_tensor %arg0, %arg1, %arg2,
-  // CHECK: %[[DEQ:.+]] = torch.aten.dequantize.self %[[MAKE]]
-  // CHECK: return %[[DEQ]]
+  // CHECK: %[[DEQ:.+]] = torch.quantized_decomposed.dequantize_per_channel %arg0, %arg1, %arg2, %[[AXIS]], %[[SI8_MIN]], %[[SI8_MAX]], %[[DTYPE]], %[[OUT_DTYPE]] : !torch.vtensor<[64,3,3,3],si8>, !torch.vtensor<[64],f32>, !torch.vtensor<[64],si8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[64,3,3,3],f32>
+  // CHECK: return %[[DEQ]] : !torch.vtensor<[64,3,3,3],f32>
   return %0 : !torch.vtensor<[64,3,3,3],f32>
 }
 
@@ -897,16 +941,18 @@ func.func @test_dynamicquantizelinear(%arg0: !torch.vtensor<[3,4,5],f32>) -> (!t
   // CHECK: %[[PZP_1:.*]] = torch.aten.sub.Tensor %[[CF0_T]], %[[PZP_0]], %[[CI1]] : !torch.vtensor<[],f32>, !torch.vtensor<[],f32>, !torch.int -> !torch.vtensor<[],f32>
   // CHECK: %[[PZP_2:.*]] = torch.aten.clamp %[[PZP_1]], %[[CF0]], %[[CQMAX]] : !torch.vtensor<[],f32>, !torch.float, !torch.float -> !torch.vtensor<[],f32>
   // CHECK: %[[PZP_3:.*]] = torch.aten.round %[[PZP_2]] : !torch.vtensor<[],f32> -> !torch.vtensor<[],f32>
-  // CHECK: %[[CI13:.*]] = torch.constant.int 13
+  // CHECK: %[[DTYPE0:.*]] = torch.constant.int 0
   // CHECK: %[[NONE_2:.*]] = torch.constant.none
   // CHECK: %[[FALSE:.*]] = torch.constant.bool false
-  // CHECK: %[[ZP_T:.*]] = torch.aten.to.dtype %[[PZP_3]], %[[CI13]], %[[FALSE]], %[[FALSE]], %[[NONE_2]] : !torch.vtensor<[],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[],ui8>
+  // CHECK: %[[ZP_T:.*]] = torch.aten.to.dtype %[[PZP_3]], %[[DTYPE0]], %[[FALSE]], %[[FALSE]], %[[NONE_2]] : !torch.vtensor<[],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[],ui8>
   // CHECK: %[[ZP:.*]] = torch.aten.item %[[ZP_T]] : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[SCALE:.*]] = torch.aten.item %[[SCALE_T]] : !torch.vtensor<[],f32> -> !torch.float
-  // CHECK: %[[QUANT:.*]] = torch.aten.quantize_per_tensor %arg0, %[[SCALE]], %[[ZP]], %[[CI13]] : !torch.vtensor<[3,4,5],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[3,4,5],!torch.quint8>
-  // CHECK: %[[INTQUANT:.*]] = torch.aten.int_repr %[[QUANT]] : !torch.vtensor<[3,4,5],!torch.quint8> -> !torch.vtensor<[3,4,5],ui8>
+  // CHECK: %[[DTYPE0_2:.*]] = torch.constant.int 0
+  // CHECK: %[[QMIN:.*]] = torch.constant.int 0
+  // CHECK: %[[QMAX:.*]] = torch.constant.int 255
+  // CHECK: %[[QUANT:.*]] = torch.quantized_decomposed.quantize_per_tensor %arg0, %[[SCALE]], %[[ZP]], %[[QMIN]], %[[QMAX]], %[[DTYPE0_2]] : !torch.vtensor<[3,4,5],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,4,5],ui8>
   %0:3 = torch.operator "onnx.DynamicQuantizeLinear"(%arg0) : (!torch.vtensor<[3,4,5],f32>) -> (!torch.vtensor<[3,4,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>)
-  // CHECK: return %[[INTQUANT]], %[[SCALE_T]], %[[ZP_T]] : !torch.vtensor<[3,4,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>
+  // CHECK: return %[[QUANT]], %[[SCALE_T]], %[[ZP_T]] : !torch.vtensor<[3,4,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>
   return %0#0, %0#1, %0#2 : !torch.vtensor<[3,4,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>
 }
 
@@ -1289,28 +1335,29 @@ func.func @test_conv_dynamic_inputs(%arg0: !torch.vtensor<[1, 1, ?, 4],f32>, %ar
 
 // CHECK-LABEL: @test_convinteger_without_padding
 func.func @test_convinteger_without_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %arg1: !torch.vtensor<[1,1,2,2],ui8>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[1,1,2,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[NONE:.*]] = torch.constant.none
   // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
   // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[WEIGHT_ZP:.*]] = torch.aten.item %arg3 : !torch.vtensor<[1],ui8> -> !torch.int
-  // CHECK: %[[C0:.*]] = torch.constant.int 0
-  // CHECK: %[[C0_0:.*]] = torch.constant.int 0
-  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C1_0:.*]] = torch.constant.int 1
-  // CHECK: %[[C1_1:.*]] = torch.constant.int 1
-  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_0]], %[[C1_1]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C1_2:.*]] = torch.constant.int 1
-  // CHECK: %[[C1_3:.*]] = torch.constant.int 1
-  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C1_2]], %[[C1_3]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C0_1:.*]] = torch.constant.int 0
-  // CHECK: %[[C0_2:.*]] = torch.constant.int 0
-  // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0_1]], %[[C0_2]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[PAD_0:.*]] = torch.constant.int 0
+  // CHECK: %[[PAD_1:.*]] = torch.constant.int 0
+  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PAD_0]], %[[PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[DIL_0:.*]] = torch.constant.int 1
+  // CHECK: %[[DIL_1:.*]] = torch.constant.int 1
+  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[DIL_0]], %[[DIL_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[STRIDE_0:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE_1:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[STRIDE_0]], %[[STRIDE_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[OUT_PAD_0:.*]] = torch.constant.int 0
+  // CHECK: %[[OUT_PAD_1:.*]] = torch.constant.int 0
+  // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OUT_PAD_0]], %[[OUT_PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool false
   // CHECK: %[[BIAS:.*]] = torch.constant.none
   // CHECK: %[[GROUPS:.*]] = torch.constant.int 1
-  // CHECK: %[[INPUT:.*]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]] : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,1,3,3],!torch.quint8>
-  // CHECK: %[[WEIGHT:.*]] = torch.aten._make_per_tensor_quantized_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]] : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,1,2,2],!torch.quint8>
-  // CHECK: torch.aten.convolution %[[INPUT]], %[[WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],!torch.quint8>, !torch.vtensor<[1,1,2,2],!torch.quint8>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,2,2],si32>
+  // CHECK: %[[DEQUANT_INPUT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,3,3],f64>
+  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
+  // CHECK: %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],f64>, !torch.vtensor<[1,1,2,2],f64>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
+  // CHECK: %[[SI32_DTYPE:.*]] = torch.constant.int 3
+  // CHECK: torch.aten.to.dtype %[[CONV]], %[[SI32_DTYPE]], %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],f64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,2,2],si32>
   %none = torch.constant.none
   %0 = torch.operator "onnx.ConvInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[1,1,3,3],ui8>, !torch.vtensor<[1,1,2,2],ui8>, !torch.vtensor<[],ui8>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[1,1,2,2],si32>
   return %0 : !torch.vtensor<[1,1,2,2],si32>
@@ -1320,28 +1367,29 @@ func.func @test_convinteger_without_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>
 
 // CHECK-LABEL: @test_convinteger_with_valid_autopad
 func.func @test_convinteger_with_valid_autopad(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %arg1: !torch.vtensor<[1,1,2,2],ui8>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[1,1,2,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[NONE:.*]] = torch.constant.none
   // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
   // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[WEIGHT_ZP:.*]] = torch.aten.item %arg3 : !torch.vtensor<[1],ui8> -> !torch.int
-  // CHECK: %[[C0:.*]] = torch.constant.int 0
-  // CHECK: %[[C0_0:.*]] = torch.constant.int 0
-  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C1_0:.*]] = torch.constant.int 1
-  // CHECK: %[[C1_1:.*]] = torch.constant.int 1
-  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_0]], %[[C1_1]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C1_2:.*]] = torch.constant.int 1
-  // CHECK: %[[C1_3:.*]] = torch.constant.int 1
-  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C1_2]], %[[C1_3]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C0_1:.*]] = torch.constant.int 0
-  // CHECK: %[[C0_2:.*]] = torch.constant.int 0
-  // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0_1]], %[[C0_2]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[PAD_0:.*]] = torch.constant.int 0
+  // CHECK: %[[PAD_1:.*]] = torch.constant.int 0
+  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PAD_0]], %[[PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[DIL_0:.*]] = torch.constant.int 1
+  // CHECK: %[[DIL_1:.*]] = torch.constant.int 1
+  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[DIL_0]], %[[DIL_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[STRIDE_0:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE_1:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[STRIDE_0]], %[[STRIDE_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[OUT_PAD_0:.*]] = torch.constant.int 0
+  // CHECK: %[[OUT_PAD_1:.*]] = torch.constant.int 0
+  // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OUT_PAD_0]], %[[OUT_PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool false
   // CHECK: %[[BIAS:.*]] = torch.constant.none
   // CHECK: %[[GROUPS:.*]] = torch.constant.int 1
-  // CHECK: %[[INPUT:.*]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]] : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,1,3,3],!torch.quint8>
-  // CHECK: %[[WEIGHT:.*]] = torch.aten._make_per_tensor_quantized_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]] : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,1,2,2],!torch.quint8>
-  // CHECK: torch.aten.convolution %[[INPUT]], %[[WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],!torch.quint8>, !torch.vtensor<[1,1,2,2],!torch.quint8>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,2,2],si32>
+  // CHECK: %[[DEQUANT_INPUT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,3,3],f64>
+  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
+  // CHECK: %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],f64>, !torch.vtensor<[1,1,2,2],f64>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
+  // CHECK: %[[SI32_DTYPE:.*]] = torch.constant.int 3
+  // CHECK: torch.aten.to.dtype %[[CONV]], %[[SI32_DTYPE]], %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],f64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,2,2],si32>
   %none = torch.constant.none
   %0 = torch.operator "onnx.ConvInteger"(%arg0, %arg1, %arg2, %arg3) {torch.onnx.auto_pad = "VALID"} : (!torch.vtensor<[1,1,3,3],ui8>, !torch.vtensor<[1,1,2,2],ui8>, !torch.vtensor<[],ui8>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[1,1,2,2],si32>
   return %0 : !torch.vtensor<[1,1,2,2],si32>
@@ -1351,31 +1399,69 @@ func.func @test_convinteger_with_valid_autopad(%arg0: !torch.vtensor<[1,1,3,3],u
 
 // CHECK-LABEL: @test_convinteger_with_padding
 func.func @test_convinteger_with_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %arg1: !torch.vtensor<[1,1,2,2],ui8>, %arg2: !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,1,4,4],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
-  // CHECK: %[[NONE:.*]] = torch.constant.none
   // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
   // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
   // CHECK: %[[WEIGHT_ZP:.*]] = torch.constant.int 0
-  // CHECK: %[[C1_0:.*]] = torch.constant.int 1
-  // CHECK: %[[C1_1:.*]] = torch.constant.int 1
-  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C1_0]], %[[C1_1]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C1_2:.*]] = torch.constant.int 1
-  // CHECK: %[[C1_3:.*]] = torch.constant.int 1
-  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_2]], %[[C1_3]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C1_4:.*]] = torch.constant.int 1
-  // CHECK: %[[C1_5:.*]] = torch.constant.int 1
-  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C1_4]], %[[C1_5]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[C0:.*]] = torch.constant.int 0
-  // CHECK: %[[C0_0:.*]] = torch.constant.int 0
-  // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[PAD_0:.*]] = torch.constant.int 1
+  // CHECK: %[[PAD_1:.*]] = torch.constant.int 1
+  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PAD_0]], %[[PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[DIL_0:.*]] = torch.constant.int 1
+  // CHECK: %[[DIL_1:.*]] = torch.constant.int 1
+  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[DIL_0]], %[[DIL_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[STRIDE_0:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE_1:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[STRIDE_0]], %[[STRIDE_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[OUT_PAD_0:.*]] = torch.constant.int 0
+  // CHECK: %[[OUT_PAD_1:.*]] = torch.constant.int 0
+  // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OUT_PAD_0]], %[[OUT_PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool false
   // CHECK: %[[BIAS:.*]] = torch.constant.none
   // CHECK: %[[GROUPS:.*]] = torch.constant.int 1
-  // CHECK: %[[INPUT:.*]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]] : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,1,3,3],!torch.quint8>
-  // CHECK: %[[WEIGHT:.*]] = torch.aten._make_per_tensor_quantized_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]] : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,1,2,2],!torch.quint8>
-  // CHECK: torch.aten.convolution %[[INPUT]], %[[WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],!torch.quint8>, !torch.vtensor<[1,1,2,2],!torch.quint8>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,4,4],si32>
+  // CHECK: %[[DEQUANT_INPUT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,3,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,3,3],f64>
+  // CHECK: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg1, %[[SCALE]], %[[WEIGHT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,2,2],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,2,2],f64>
+  // CHECK: %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,1,3,3],f64>, !torch.vtensor<[1,1,2,2],f64>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,1,4,4],f64>
+  // CHECK: %[[SI32_DTYPE:.*]] = torch.constant.int 3
+  // CHECK: torch.aten.to.dtype %[[CONV]], %[[SI32_DTYPE]], %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,1,4,4],f64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,4,4],si32>
   %none = torch.constant.none
   %0 = torch.operator "onnx.ConvInteger"(%arg0, %arg1, %arg2) {torch.onnx.pads = [1 : si64, 1 : si64, 1 : si64, 1 : si64]} : (!torch.vtensor<[1,1,3,3],ui8>, !torch.vtensor<[1,1,2,2],ui8>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,1,4,4],si32>
   return %0 : !torch.vtensor<[1,1,4,4],si32>
+}
+
+// -----
+
+// CHECK-LABEL: @test_convinteger_per_channel_weight_zp
+func.func @test_convinteger_per_channel_weight_zp(%arg0: !torch.vtensor<[1,2,3,3],ui8>, %arg1: !torch.vtensor<[3,2,2,2],ui8>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[3],ui8>) -> !torch.vtensor<[1,3,2,2],si32> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  // CHECK: %[[SCALE:.*]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[INPUT_ZP:.*]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK: %[[PAD_0:.*]] = torch.constant.int 0
+  // CHECK: %[[PAD_1:.*]] = torch.constant.int 0
+  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PAD_0]], %[[PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[DIL_0:.*]] = torch.constant.int 1
+  // CHECK: %[[DIL_1:.*]] = torch.constant.int 1
+  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[DIL_0]], %[[DIL_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[STRIDE_0:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE_1:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[STRIDE_0]], %[[STRIDE_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[OUT_PAD_0:.*]] = torch.constant.int 0
+  // CHECK: %[[OUT_PAD_1:.*]] = torch.constant.int 0
+  // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OUT_PAD_0]], %[[OUT_PAD_1]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool false
+  // CHECK: %[[BIAS:.*]] = torch.constant.none
+  // CHECK: %[[GROUPS:.*]] = torch.constant.int 1
+  // CHECK: %[[DEQUANT_INPUT:.*]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[SCALE]], %[[INPUT_ZP]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,2,3,3],ui8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,2,3,3],f64>
+  // CHECK: %[[WEIGHT_SCALES:.*]] = torch.vtensor.literal(dense<1.000000e+00> : tensor<3xf32>) : !torch.vtensor<[3],f32>
+  // CHECK-NEXT: %[[W_DTYPE:.*]] = torch.constant.int 0
+  // CHECK-NEXT: %[[W_QMIN:.*]] = torch.constant.int 0
+  // CHECK-NEXT: %[[W_QMAX:.*]] = torch.constant.int 255
+  // CHECK-NEXT: %[[W_OUT_DTYPE:.*]] = torch.constant.int 7
+  // CHECK-NEXT: %[[AXIS:.*]] = torch.constant.int 0
+  // CHECK-NEXT: %[[DEQUANT_WEIGHT:.*]] = torch.quantized_decomposed.dequantize_per_channel %arg1, %[[WEIGHT_SCALES]], %arg3, %[[AXIS]], %[[W_QMIN]], %[[W_QMAX]], %[[W_DTYPE]], %[[W_OUT_DTYPE]] : !torch.vtensor<[3,2,2,2],ui8>, !torch.vtensor<[3],f32>, !torch.vtensor<[3],ui8>, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,2,2,2],f64>
+  // CHECK: %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[BIAS]], %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], %[[TRANSPOSED]], %[[OUTPUT_PADDING]], %[[GROUPS]] : !torch.vtensor<[1,2,3,3],f64>, !torch.vtensor<[3,2,2,2],f64>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,3,2,2],f64>
+  // CHECK: %[[SI32_DTYPE:.*]] = torch.constant.int 3
+  // CHECK: torch.aten.to.dtype %[[CONV]], %[[SI32_DTYPE]], %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[1,3,2,2],f64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,3,2,2],si32>
+  %none = torch.constant.none
+  %0 = torch.operator "onnx.ConvInteger"(%arg0, %arg1, %arg2, %arg3) : (!torch.vtensor<[1,2,3,3],ui8>, !torch.vtensor<[3,2,2,2],ui8>, !torch.vtensor<[],ui8>, !torch.vtensor<[3],ui8>) -> !torch.vtensor<[1,3,2,2],si32>
+  return %0 : !torch.vtensor<[1,3,2,2],si32>
 }
 
 // -----
@@ -1384,15 +1470,15 @@ func.func @test_convinteger_with_padding(%arg0: !torch.vtensor<[1,1,3,3],ui8>, %
 func.func @test_convtranspose_dilations(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,1,2,2],f32>) -> !torch.vtensor<[1,1,5,5],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   // CHECK: %[[C0:.*]] = torch.constant.int 0
   // CHECK: %[[C0_0:.*]] = torch.constant.int 0
+  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[C2:.*]] = torch.constant.int 2
   // CHECK: %[[C2_0:.*]] = torch.constant.int 2
+  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_0]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[C1:.*]] = torch.constant.int 1
   // CHECK: %[[C1_0:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[C0_1:.*]] = torch.constant.int 0
   // CHECK: %[[C0_2:.*]] = torch.constant.int 0
-  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0_1]], %[[C0_2]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool true
   // CHECK: %[[BIAS:.*]] = torch.constant.none
@@ -1408,15 +1494,15 @@ func.func @test_convtranspose_dilations(%arg0: !torch.vtensor<[1,1,3,3],f32>, %a
 func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,5,5],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   // CHECK: %[[C0:.*]] = torch.constant.int 0
   // CHECK: %[[C0_0:.*]] = torch.constant.int 0
+  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[C1:.*]] = torch.constant.int 1
   // CHECK: %[[C1_0:.*]] = torch.constant.int 1
+  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[C1_1:.*]] = torch.constant.int 1
   // CHECK: %[[C1_2:.*]] = torch.constant.int 1
+  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[C0_1:.*]] = torch.constant.int 0
   // CHECK: %[[C0_2:.*]] = torch.constant.int 0
-  // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-  // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0_1]], %[[C0_2]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool true
   // CHECK: %[[BIAS:.*]] = torch.constant.none
@@ -1428,19 +1514,32 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
 
 // -----
 
+// An empty bias name is imported as a none value, which the convolution takes
+// as no bias.
+// CHECK-LABEL: @test_convtranspose_empty_bias
+func.func @test_convtranspose_empty_bias(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,5,5],f32> attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  // CHECK: %[[NONE:.*]] = torch.constant.none
+  // CHECK: torch.aten.convolution %arg0, %arg1, %[[NONE]], {{.*}} -> !torch.vtensor<[1,2,5,5],f32>
+  %none = torch.constant.none
+  %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1, %none) : (!torch.vtensor<[1,1,3,3],f32>, !torch.vtensor<[1,2,3,3],f32>, !torch.none) -> !torch.vtensor<[1,2,5,5],f32>
+  return %0 : !torch.vtensor<[1,2,5,5],f32>
+}
+
+// -----
+
 // CHECK-LABEL: @test_convtranspose_output_shape_autopad_valid
   func.func @test_convtranspose_output_shape_autopad_valid(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,4,4],f32>) -> !torch.vtensor<[1,2,9,9],f32> attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[C0:.*]] = torch.constant.int 0
     // CHECK: %[[C0_0:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_0:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C2:.*]] = torch.constant.int 2
     // CHECK: %[[C2_0:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1_1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_2:.*]] = torch.constant.int 1
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: torch.aten.convolution %arg0, %arg1, {{.*}}, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,9,9],f32>
     %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.auto_pad="VALID", torch.onnx.output_shape = [9 : si64, 9 : si64], torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,1,3,3],f32>, !torch.vtensor<[1,2,4,4],f32>) -> !torch.vtensor<[1,2,9,9],f32>
@@ -1453,15 +1552,15 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
   func.func @test_convtranspose_output_shape(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,10,8],f32> attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[C0:.*]] = torch.constant.int 0
     // CHECK: %[[C0_0:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_0:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C3:.*]] = torch.constant.int 3
     // CHECK: %[[C2:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C3]], %[[C2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1_1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_2:.*]] = torch.constant.int 1
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C3]], %[[C2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool true
     // CHECK: %[[BIAS:.*]] = torch.constant.none
@@ -1477,15 +1576,15 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
   func.func @test_convtranspose_output_shape_with_output_padding(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,10,8],f32> attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[PADV0:.*]] = torch.constant.int 0
     // CHECK: %[[PADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[DILV0:.*]] = torch.constant.int 1
     // CHECK: %[[DILV1:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[DILV0]], %[[DILV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[STRV0:.*]] = torch.constant.int 3
     // CHECK: %[[STRV1:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[STRV0]], %[[STRV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OPADV0:.*]] = torch.constant.int 1
     // CHECK: %[[OPADV1:.*]] = torch.constant.int 1
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[DILV0]], %[[DILV1]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[STRV0]], %[[STRV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OPADV0]], %[[OPADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: torch.aten.convolution %arg0, %arg1, {{.*}}, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,10,8],f32>
     %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.output_padding = [1 : si64, 1 : si64], torch.onnx.output_shape = [10 : si64, 8 : si64], torch.onnx.strides = [3 : si64, 2 : si64]} : (!torch.vtensor<[1,1,3,3],f32>, !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,10,8],f32>
@@ -1494,24 +1593,97 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
 
 // -----
 
+// output_shape overrides pads, so padding and output_padding follow from
+// output_shape alone.
 // CHECK-LABEL: @test_convtranspose_output_shape_with_pads
   func.func @test_convtranspose_output_shape_with_pads(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,8,5],f32> attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[PADV0:.*]] = torch.constant.int 1
     // CHECK: %[[PADV1:.*]] = torch.constant.int 1
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[DILV0:.*]] = torch.constant.int 1
     // CHECK: %[[DILV1:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[DILV0]], %[[DILV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[STRV0:.*]] = torch.constant.int 3
     // CHECK: %[[STRV1:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[STRV0]], %[[STRV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OPADV0:.*]] = torch.constant.int 1
     // CHECK: %[[OPADV1:.*]] = torch.constant.int 0
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[DILV0]], %[[DILV1]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[STRV0]], %[[STRV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OPADV0]], %[[OPADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: torch.aten.convolution %arg0, %arg1, {{.*}}, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,8,5],f32>
-    %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.output_shape = [8 : si64, 5 : si64], torch.onnx.pads = [1 : si64, 1 : si64, 1 : si64, 1 : si64], torch.onnx.strides = [3 : si64, 2 : si64]} : (!torch.vtensor<[1,1,3,3],f32>, !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,8,5],f32>
+    %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.output_shape = [8 : si64, 5 : si64], torch.onnx.pads = [2 : si64, 0 : si64, 0 : si64, 2 : si64], torch.onnx.strides = [3 : si64, 2 : si64]} : (!torch.vtensor<[1,1,3,3],f32>, !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,8,5],f32>
     return %0 : !torch.vtensor<[1,2,8,5],f32>
   }
+
+// -----
+
+// kernel_shape gives the kernel size of a dynamic weight, which the padding
+// implied by output_shape and the convolution lowerings need. Each size is
+// asserted at runtime.
+// CHECK-LABEL: @test_convtranspose_kernel_shape_dynamic_weight
+  func.func @test_convtranspose_kernel_shape_dynamic_weight(%arg0: !torch.vtensor<[1,1,4,13],f32>, %arg1: !torch.vtensor<[1,2,?,?],f32>) -> !torch.vtensor<[1,2,8,26],f32> attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+    // CHECK: %[[PADV0:.*]] = torch.constant.int 1
+    // CHECK: %[[PADV1:.*]] = torch.constant.int 1
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[OPADV0:.*]] = torch.constant.int 1
+    // CHECK: %[[OPADV1:.*]] = torch.constant.int 1
+    // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OPADV0]], %[[OPADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[KH_DIM:.*]] = torch.constant.int 2
+    // CHECK: %[[KH:.*]] = torch.aten.size.int %arg1, %[[KH_DIM]]
+    // CHECK: %[[KH_EXPECTED:.*]] = torch.constant.int 3
+    // CHECK: %[[IS_KH:.*]] = torch.aten.eq.int %[[KH]], %[[KH_EXPECTED]]
+    // CHECK: torch.runtime.assert %[[IS_KH]], "onnx.ConvTranspose kernel_shape does not match the weight"
+    // CHECK: %[[KW_DIM:.*]] = torch.constant.int 3
+    // CHECK: %[[KW:.*]] = torch.aten.size.int %arg1, %[[KW_DIM]]
+    // CHECK: %[[KW_EXPECTED:.*]] = torch.constant.int 3
+    // CHECK: %[[IS_KW:.*]] = torch.aten.eq.int %[[KW]], %[[KW_EXPECTED]]
+    // CHECK: torch.runtime.assert %[[IS_KW]], "onnx.ConvTranspose kernel_shape does not match the weight"
+    // CHECK: %[[WEIGHT:.*]] = torch.tensor_static_info_cast %arg1 : !torch.vtensor<[1,2,?,?],f32> to !torch.vtensor<[1,2,3,3],f32>
+    // CHECK: %[[CONV:.*]] = torch.aten.convolution %arg0, %[[WEIGHT]], {{.*}}, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,8,26],f32>
+    // CHECK: return %[[CONV]]
+    %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.kernel_shape = [3 : si64, 3 : si64], torch.onnx.output_shape = [8 : si64, 26 : si64], torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,1,4,13],f32>, !torch.vtensor<[1,2,?,?],f32>) -> !torch.vtensor<[1,2,8,26],f32>
+    return %0 : !torch.vtensor<[1,2,8,26],f32>
+  }
+
+// -----
+
+// The padding of the dynamic axis 2 depends on its runtime size: that axis gets
+// the full convolution plus the largest zero extension output_shape may ask
+// for, which output_padding 1 appends with the bias, and a slice of
+// output_shape elements that has to end inside it.
+// CHECK-LABEL: @test_convtranspose_output_shape_dynamic_spatial_dim
+  func.func @test_convtranspose_output_shape_dynamic_spatial_dim(%arg0: !torch.vtensor<[1,1,?,4],f32>, %arg1: !torch.vtensor<[1,2,4,4],f32>, %arg2: !torch.vtensor<[2],f32>) -> !torch.vtensor<[1,2,8,8],f32> attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+    // CHECK: %[[PADV0:.*]] = torch.constant.int 0
+    // CHECK: %[[PADV1:.*]] = torch.constant.int 1
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[OPADV0:.*]] = torch.constant.int 1
+    // CHECK: %[[OPADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OPADV0]], %[[OPADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[CONV:.*]] = torch.aten.convolution %arg0, %arg1, %arg2, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,?,8],f32>
+    // CHECK: %[[ZERO:.*]] = torch.constant.int 0
+    // CHECK: %[[CONV_DIM:.*]] = torch.constant.int 2
+    // CHECK: %[[CONV_SIZE:.*]] = torch.aten.size.int %[[CONV]], %[[CONV_DIM]]
+    // CHECK: %[[MAX_EXTENSION:.*]] = torch.constant.int 1
+    // CHECK: %[[FULL:.*]] = torch.aten.sub.int %[[CONV_SIZE]], %[[MAX_EXTENSION]]
+    // CHECK: %[[OUT:.*]] = torch.constant.int 8
+    // CHECK: %[[TOTAL:.*]] = torch.aten.sub.int %[[FULL]], %[[OUT]]
+    // CHECK: %[[TWO:.*]] = torch.constant.int 2
+    // CHECK: %[[HALF:.*]] = torch.aten.floordiv.int %[[TOTAL]], %[[TWO]]
+    // CHECK: %[[BEGIN:.*]] = torch.prim.max.int %[[HALF]], %[[ZERO]]
+    // CHECK: %[[END:.*]] = torch.aten.add.int %[[BEGIN]], %[[OUT]]
+    // CHECK: %[[IN_BOUNDS:.*]] = torch.aten.le.int %[[END]], %[[CONV_SIZE]]
+    // CHECK: torch.runtime.assert %[[IN_BOUNDS]], "onnx.ConvTranspose output_shape is too large for the input size"
+    // CHECK: %[[DIM:.*]] = torch.constant.int 2
+    // CHECK: %[[STEP:.*]] = torch.constant.int 1
+    // CHECK: %[[SLICE:.*]] = torch.aten.slice.Tensor %[[CONV]], %[[DIM]], %[[BEGIN]], %[[END]], %[[STEP]] : {{.*}} -> !torch.vtensor<[1,2,8,8],f32>
+    // CHECK: return %[[SLICE]]
+    %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1, %arg2) {torch.onnx.auto_pad = "SAME_UPPER", torch.onnx.output_shape = [8 : si64, 8 : si64], torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,1,?,4],f32>, !torch.vtensor<[1,2,4,4],f32>, !torch.vtensor<[2],f32>) -> !torch.vtensor<[1,2,8,8],f32>
+    return %0 : !torch.vtensor<[1,2,8,8],f32>
+  }
+
 
 // -----
 
@@ -1519,15 +1691,15 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
   func.func @test_convtranspose_pad(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,10,8],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[C0:.*]] = torch.constant.int 0
     // CHECK: %[[C0_0:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_0:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C3:.*]] = torch.constant.int 3
     // CHECK: %[[C2:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C3]], %[[C2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1_1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_2:.*]] = torch.constant.int 1
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C3]], %[[C2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool true
     // CHECK: %[[BIAS:.*]] = torch.constant.none
@@ -1543,15 +1715,15 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
   func.func @test_convtranspose_pads(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,7,3],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[C1:.*]] = torch.constant.int 1
     // CHECK: %[[C2:.*]] = torch.constant.int 2
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C1]], %[[C2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1_0:.*]] = torch.constant.int 1
     // CHECK: %[[C1_1:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_0]], %[[C1_1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C3:.*]] = torch.constant.int 3
     // CHECK: %[[C2_0:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C3]], %[[C2_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C0:.*]] = torch.constant.int 0
     // CHECK: %[[C0_1:.*]] = torch.constant.int 0
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C1]], %[[C2]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_0]], %[[C1_1]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C3]], %[[C2_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool true
     // CHECK: %[[BIAS:.*]] = torch.constant.none
@@ -1563,19 +1735,44 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
 
 // -----
 
+// The larger begin pad of axis 0 becomes output_padding, the larger end pad of
+// axis 1 a slice.
+// CHECK-LABEL: @test_convtranspose_pads_asymmetric
+  func.func @test_convtranspose_pads_asymmetric(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,6,6],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+    // CHECK: %[[PADV0:.*]] = torch.constant.int 1
+    // CHECK: %[[PADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[OPADV0:.*]] = torch.constant.int 1
+    // CHECK: %[[OPADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OPADV0]], %[[OPADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[CONV:.*]] = torch.aten.convolution %arg0, %arg1, {{.*}}, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,6,7],f32>
+    // CHECK: %[[DIM:.*]] = torch.constant.int 3
+    // CHECK: %[[START:.*]] = torch.constant.int 0
+    // CHECK: %[[END:.*]] = torch.constant.int -1
+    // CHECK: %[[STEP:.*]] = torch.constant.int 1
+    // CHECK: %[[SLICE:.*]] = torch.aten.slice.Tensor %[[CONV]], %[[DIM]], %[[START]], %[[END]], %[[STEP]] : {{.*}} -> !torch.vtensor<[1,2,6,6],f32>
+    // CHECK: return %[[SLICE]]
+    %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.pads = [1 : si64, 0 : si64, 0 : si64, 1 : si64], torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,1,3,3],f32>, !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,6,6],f32>
+    return %0 : !torch.vtensor<[1,2,6,6],f32>
+  }
+
+// -----
+
 // CHECK-LABEL: @test_convtranspose_autopad_same_upper
   func.func @test_convtranspose_autopad_same_upper(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,4,4],f32>) -> !torch.vtensor<[1,2,6,6],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "user-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[C1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_0:.*]] = torch.constant.int 1
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1_1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_2:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C2:.*]] = torch.constant.int 2
     // CHECK: %[[C2_3:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_3]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C0:.*]] = torch.constant.int 0
     // CHECK: %[[C0_4:.*]] = torch.constant.int 0
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_3]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_4]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool true
     // CHECK: %[[BIAS:.*]] = torch.constant.none
@@ -1591,15 +1788,15 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
   func.func @test_convtranspose_autopad_same_lower(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,4,4],f32>) -> !torch.vtensor<[1,2,6,6],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "user-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[C1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_0:.*]] = torch.constant.int 1
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1_1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_2:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C2:.*]] = torch.constant.int 2
     // CHECK: %[[C2_3:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_3]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C0:.*]] = torch.constant.int 0
     // CHECK: %[[C0_4:.*]] = torch.constant.int 0
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1_1]], %[[C1_2]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_3]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_4]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool true
     // CHECK: %[[BIAS:.*]] = torch.constant.none
@@ -1611,19 +1808,109 @@ func.func @test_convtranspose(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torc
 
 // -----
 
+// SAME_UPPER with odd total padding: the extra end row and column are sliced off.
+// CHECK-LABEL: @test_convtranspose_autopad_same
+  func.func @test_convtranspose_autopad_same(%arg0: !torch.vtensor<[1,1,3,?],f32>, %arg1: !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,6,?],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+    // CHECK: %[[PADV0:.*]] = torch.constant.int 0
+    // CHECK: %[[PADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[OPADV0:.*]] = torch.constant.int 0
+    // CHECK: %[[OPADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OPADV0]], %[[OPADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[CONV:.*]] = torch.aten.convolution %arg0, %arg1, {{.*}}, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,7,?],f32>
+    // CHECK: %[[DIM_H:.*]] = torch.constant.int 2
+    // CHECK: %[[START_H:.*]] = torch.constant.int 0
+    // CHECK: %[[END_H:.*]] = torch.constant.int -1
+    // CHECK: %[[STEP_H:.*]] = torch.constant.int 1
+    // CHECK: %[[SLICE_H:.*]] = torch.aten.slice.Tensor %[[CONV]], %[[DIM_H]], %[[START_H]], %[[END_H]], %[[STEP_H]] : {{.*}} -> !torch.vtensor<[1,2,6,?],f32>
+    // CHECK: %[[DIM_W:.*]] = torch.constant.int 3
+    // CHECK: %[[START_W:.*]] = torch.constant.int 0
+    // CHECK: %[[END_W:.*]] = torch.constant.int -1
+    // CHECK: %[[STEP_W:.*]] = torch.constant.int 1
+    // CHECK: %[[SLICE_W:.*]] = torch.aten.slice.Tensor %[[SLICE_H]], %[[DIM_W]], %[[START_W]], %[[END_W]], %[[STEP_W]] : {{.*}} -> !torch.vtensor<[1,2,6,?],f32>
+    // CHECK: return %[[SLICE_W]]
+    %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.auto_pad = "SAME_UPPER", torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,1,3,?],f32>, !torch.vtensor<[1,2,3,3],f32>) -> !torch.vtensor<[1,2,6,?],f32>
+    return %0 : !torch.vtensor<[1,2,6,?],f32>
+  }
+
+// -----
+
+// A kernel smaller than the stride gets no SAME padding and keeps the full output.
+// CHECK-LABEL: @test_convtranspose_autopad_same_small_kernel
+  func.func @test_convtranspose_autopad_same_small_kernel(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,1,1],f32>) -> !torch.vtensor<[1,2,5,5],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+    // CHECK: %[[PADV0:.*]] = torch.constant.int 0
+    // CHECK: %[[PADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[OPADV0:.*]] = torch.constant.int 0
+    // CHECK: %[[OPADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OPADV0]], %[[OPADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[CONV:.*]] = torch.aten.convolution %arg0, %arg1, {{.*}}, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,5,5],f32>
+    // CHECK: return %[[CONV]]
+    %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.auto_pad = "SAME_UPPER", torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,1,3,3],f32>, !torch.vtensor<[1,2,1,1],f32>) -> !torch.vtensor<[1,2,5,5],f32>
+    return %0 : !torch.vtensor<[1,2,5,5],f32>
+  }
+
+// -----
+
+// A dynamic kernel makes the SAME_LOWER total of axis 3 a runtime value,
+// full - input * stride clamped at zero, with the odd unit at the begin. The
+// declared size 6 is asserted, since a kernel smaller than the stride gives
+// less.
+// CHECK-LABEL: @test_convtranspose_autopad_same_dynamic_kernel
+  func.func @test_convtranspose_autopad_same_dynamic_kernel(%arg0: !torch.vtensor<[1,1,3,?],f32>, %arg1: !torch.vtensor<[1,2,4,?],f32>) -> !torch.vtensor<[1,2,6,6],f32> attributes {torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+    // CHECK: %[[PADV0:.*]] = torch.constant.int 1
+    // CHECK: %[[PADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[PADV0]], %[[PADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct
+    // CHECK: %[[OPADV0:.*]] = torch.constant.int 0
+    // CHECK: %[[OPADV1:.*]] = torch.constant.int 0
+    // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[OPADV0]], %[[OPADV1]] : (!torch.int, !torch.int) -> !torch.list<int>
+    // CHECK: %[[CONV:.*]] = torch.aten.convolution %arg0, %arg1, {{.*}}, %[[STRIDE]], %[[PADDING]], %[[DILATIONS]], {{.*}}, %[[OUTPUT_PADDING]], {{.*}} -> !torch.vtensor<[1,2,6,?],f32>
+    // CHECK: %[[ZERO:.*]] = torch.constant.int 0
+    // CHECK: %[[FULL_DIM:.*]] = torch.constant.int 3
+    // CHECK: %[[FULL:.*]] = torch.aten.size.int %[[CONV]], %[[FULL_DIM]]
+    // CHECK: %[[IN_DIM:.*]] = torch.constant.int 3
+    // CHECK: %[[IN:.*]] = torch.aten.size.int %arg0, %[[IN_DIM]]
+    // CHECK: %[[AXIS_STRIDE:.*]] = torch.constant.int 2
+    // CHECK: %[[SAME:.*]] = torch.aten.mul.int %[[IN]], %[[AXIS_STRIDE]]
+    // CHECK: %[[DIFF:.*]] = torch.aten.sub.int %[[FULL]], %[[SAME]]
+    // CHECK: %[[TOTAL:.*]] = torch.prim.max.int %[[DIFF]], %[[ZERO]]
+    // CHECK: %[[SIZE:.*]] = torch.aten.sub.int %[[FULL]], %[[TOTAL]]
+    // CHECK: %[[TWO:.*]] = torch.constant.int 2
+    // CHECK: %[[HALF:.*]] = torch.aten.floordiv.int %[[TOTAL]], %[[TWO]]
+    // CHECK: %[[BEGIN:.*]] = torch.aten.sub.int %[[TOTAL]], %[[HALF]]
+    // CHECK: %[[END:.*]] = torch.aten.add.int %[[BEGIN]], %[[SIZE]]
+    // CHECK: %[[DECLARED:.*]] = torch.constant.int 6
+    // CHECK: %[[IS_DECLARED:.*]] = torch.aten.eq.int %[[SIZE]], %[[DECLARED]]
+    // CHECK: torch.runtime.assert %[[IS_DECLARED]], "onnx.ConvTranspose result size does not match the input, weight and attributes"
+    // CHECK: %[[DIM:.*]] = torch.constant.int 3
+    // CHECK: %[[STEP:.*]] = torch.constant.int 1
+    // CHECK: %[[SLICE:.*]] = torch.aten.slice.Tensor %[[CONV]], %[[DIM]], %[[BEGIN]], %[[END]], %[[STEP]] : {{.*}} -> !torch.vtensor<[1,2,6,6],f32>
+    // CHECK: return %[[SLICE]]
+    %0 = torch.operator "onnx.ConvTranspose"(%arg0, %arg1) {torch.onnx.auto_pad = "SAME_LOWER", torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,1,3,?],f32>, !torch.vtensor<[1,2,4,?],f32>) -> !torch.vtensor<[1,2,6,6],f32>
+    return %0 : !torch.vtensor<[1,2,6,6],f32>
+  }
+
+// -----
+
 // CHECK-LABEL: @test_convtranspose_autopad_valid
   func.func @test_convtranspose_autopad_valid(%arg0: !torch.vtensor<[1,1,3,3],f32>, %arg1: !torch.vtensor<[1,2,4,4],f32>) -> !torch.vtensor<[1,2,8,8],f32> attributes {torch.onnx_meta.ir_version = 6 : si64, torch.onnx_meta.opset_version = 11 : si64, torch.onnx_meta.producer_name = "user-test", torch.onnx_meta.producer_version = ""} {
     // CHECK: %[[C0:.*]] = torch.constant.int 0
     // CHECK: %[[C0_0:.*]] = torch.constant.int 0
+    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C1:.*]] = torch.constant.int 1
     // CHECK: %[[C1_1:.*]] = torch.constant.int 1
+    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_1]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C2:.*]] = torch.constant.int 2
     // CHECK: %[[C2_2:.*]] = torch.constant.int 2
+    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[C0_3:.*]] = torch.constant.int 0
     // CHECK: %[[C0_4:.*]] = torch.constant.int 0
-    // CHECK: %[[PADDING:.*]] = torch.prim.ListConstruct %[[C0]], %[[C0_0]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[DILATIONS:.*]] = torch.prim.ListConstruct %[[C1]], %[[C1_1]] : (!torch.int, !torch.int) -> !torch.list<int>
-    // CHECK: %[[STRIDE:.*]] = torch.prim.ListConstruct %[[C2]], %[[C2_2]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[OUTPUT_PADDING:.*]] = torch.prim.ListConstruct %[[C0_3]], %[[C0_4]] : (!torch.int, !torch.int) -> !torch.list<int>
     // CHECK: %[[TRANSPOSED:.*]] = torch.constant.bool true
     // CHECK: %[[BIAS:.*]] = torch.constant.none
@@ -2078,7 +2365,7 @@ func.func @test_depthtospace_crd_mode_example(%arg0: !torch.vtensor<[1,8,2,3],f3
   // CHECK: %[[C4:.*]] = torch.constant.int 4
   // CHECK: %[[DIV:.*]] = torch.aten.div.int %[[SIZE_0]], %[[C4]] : !torch.int, !torch.int -> !torch.float
   // CHECK: %[[INT:.*]] = torch.aten.Int.float %[[DIV]] : !torch.float -> !torch.int
-  // CHECK: %[[RESHAPE_LIST:.*]] = torch.prim.ListConstruct %[[SIZE]], %[[C2_0]], %[[C2_0]], %[[INT]], %[[SIZE_1]], %[[SIZE_2]] : (!torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[RESHAPE_LIST:.*]] = torch.prim.ListConstruct %[[SIZE]], %[[INT]], %[[C2_0]], %[[C2_0]], %[[SIZE_1]], %[[SIZE_2]] : (!torch.int, !torch.int, !torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
   // CHECK: %[[RESHAPE:.*]] = torch.aten.reshape %arg0, %[[RESHAPE_LIST]] : !torch.vtensor<[1,8,2,3],f32>, !torch.list<int> -> !torch.vtensor<[1,2,2,2,2,3],f32>
   // CHECK: %[[C2_1:.*]] = torch.constant.int 2
   // CHECK: %[[C4_0:.*]] = torch.constant.int 4
@@ -2096,6 +2383,22 @@ func.func @test_depthtospace_crd_mode_example(%arg0: !torch.vtensor<[1,8,2,3],f3
   // CHECK: return %[[RESULT]] : !torch.vtensor<[1,2,4,6],f32
   %0 = torch.operator "onnx.DepthToSpace"(%arg0) {torch.onnx.blocksize = 2 : si64, torch.onnx.mode = "CRD"} : (!torch.vtensor<[1,8,2,3],f32>) -> !torch.vtensor<[1,2,4,6],f32>
   return %0 : !torch.vtensor<[1,2,4,6],f32>
+}
+
+// -----
+
+// CRD splits the channels as (C, blockSize, blockSize): with 3 output channels,
+// a 5x7 image and block size 2 every split size is distinct.
+// CHECK-LABEL: func.func @test_depthtospace_crd_distinct_sizes
+func.func @test_depthtospace_crd_distinct_sizes(%arg0: !torch.vtensor<[1,12,5,7],f32>) -> !torch.vtensor<[1,3,10,14],f32> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 13 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  // CHECK: %[[RESHAPE:.*]] = torch.aten.reshape %arg0, %{{.*}} : !torch.vtensor<[1,12,5,7],f32>, !torch.list<int> -> !torch.vtensor<[1,3,2,2,5,7],f32>
+  // CHECK: %[[TRANSPOSE:.*]] = torch.aten.transpose.int %[[RESHAPE]], %{{.*}}, %{{.*}} : !torch.vtensor<[1,3,2,2,5,7],f32>, !torch.int, !torch.int -> !torch.vtensor<[1,3,5,2,2,7],f32>
+  // CHECK: %[[TRANSPOSE_1:.*]] = torch.aten.transpose.int %[[TRANSPOSE]], %{{.*}}, %{{.*}} : !torch.vtensor<[1,3,5,2,2,7],f32>, !torch.int, !torch.int -> !torch.vtensor<[1,3,5,2,2,7],f32>
+  // CHECK: %[[TRANSPOSE_2:.*]] = torch.aten.transpose.int %[[TRANSPOSE_1]], %{{.*}}, %{{.*}} : !torch.vtensor<[1,3,5,2,2,7],f32>, !torch.int, !torch.int -> !torch.vtensor<[1,3,5,2,7,2],f32>
+  // CHECK: %[[RESULT:.*]] = torch.aten.reshape %[[TRANSPOSE_2]], %{{.*}} : !torch.vtensor<[1,3,5,2,7,2],f32>, !torch.list<int> -> !torch.vtensor<[1,3,10,14],f32>
+  // CHECK: return %[[RESULT]] : !torch.vtensor<[1,3,10,14],f32>
+  %0 = torch.operator "onnx.DepthToSpace"(%arg0) {torch.onnx.blocksize = 2 : si64, torch.onnx.mode = "CRD"} : (!torch.vtensor<[1,12,5,7],f32>) -> !torch.vtensor<[1,3,10,14],f32>
+  return %0 : !torch.vtensor<[1,3,10,14],f32>
 }
 
 // -----

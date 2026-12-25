@@ -12,6 +12,8 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -148,13 +150,13 @@ bool Torch::isBuiltInType(Type type) {
 }
 
 std::optional<int64_t> Torch::getTensorNumel(Value tensor) {
-  BaseTensorType tensorType = cast<BaseTensorType>(tensor.getType());
+  auto tensorType = cast<BaseTensorType>(tensor.getType());
   if (!tensorType.hasSizes())
     return std::nullopt;
   int64_t numel = 1;
-  for (auto dim : tensorType.getSizes()) {
-    if (dim == ShapedType::kDynamic)
-      return ShapedType::kDynamic;
+  for (int64_t dim : tensorType.getSizes()) {
+    if (dim == kUnknownSize)
+      return kUnknownSize;
     numel *= dim;
   }
   return numel;
@@ -236,39 +238,128 @@ ValueTensorType Torch::getTensorTypeFromShapeValues(ArrayRef<Value> shapes,
 }
 
 // Helper function to get the size of the tensor at the given dimension.
-Value Torch::getTensorDimSize(PatternRewriter &rewriter, Value tensor,
-                              int64_t dim) {
+Value Torch::getTensorDimSize(OpBuilder &builder, Value tensor, int64_t dim) {
   auto loc = tensor.getLoc();
   auto dimVal =
-      ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(dim));
+      ConstantIntOp::create(builder, loc, builder.getI64IntegerAttr(dim));
   // Use 'createOrFold' instead of 'create':
   // If the dimension is a constant, then the AtenSizeIntOp is folded to a
   // ContantIntOp.
-  return rewriter.createOrFold<AtenSizeIntOp>(loc, tensor, dimVal);
+  return builder.createOrFold<AtenSizeIntOp>(loc, tensor, dimVal);
 }
 
-// Checks whether the inputs are broadcast compatible or not. If
-// yes, then computes the final broadcast shape.
+std::optional<std::pair<double, double>>
+Torch::getTorchaoDtypeBounds(int64_t dtypeInt) {
+  using torch_upstream::ScalarType;
+  switch (static_cast<ScalarType>(dtypeInt)) {
+  case ScalarType::Byte:
+    return std::make_pair(0, UINT8_MAX);
+  case ScalarType::Char:
+    return std::make_pair(INT8_MIN, INT8_MAX);
+  case ScalarType::Short:
+    return std::make_pair(INT16_MIN, INT16_MAX);
+  case ScalarType::Int:
+    return std::make_pair(INT32_MIN, INT32_MAX);
+  default:
+    return std::nullopt;
+  }
+}
+
+std::optional<TorchaoMappingType> Torch::getTorchaoMappingType(StringRef name) {
+  return llvm::StringSwitch<std::optional<TorchaoMappingType>>(name)
+      .Case("ASYMMETRIC", TorchaoMappingType::Asymmetric)
+      .Case("SYMMETRIC", TorchaoMappingType::Symmetric)
+      .Case("SYMMETRIC_NO_CLIPPING_ERR",
+            TorchaoMappingType::SymmetricNoClippingErr)
+      .Default(std::nullopt);
+}
+
+FailureOr<std::pair<double, double>>
+Torch::getTorchaoQuantBounds(Value quantMin, Value quantMax, Value dtype) {
+  int64_t dtypeInt;
+  if (!matchPattern(dtype, m_TorchConstantInt(&dtypeInt)))
+    return failure();
+  std::optional<std::pair<double, double>> bounds =
+      getTorchaoDtypeBounds(dtypeInt);
+  auto matchBound = [](Value bound, double &value) {
+    int64_t intValue;
+    if (matchPattern(bound, m_TorchConstantInt(&intValue))) {
+      value = intValue;
+      return true;
+    }
+    return isa<Torch::NoneType>(bound.getType()) ||
+           matchPattern(bound, m_TorchConstantFloat(&value));
+  };
+  if (!bounds || !matchBound(quantMin, bounds->first) ||
+      !matchBound(quantMax, bounds->second))
+    return failure();
+  return *bounds;
+}
+
+FailureOr<SmallVector<int64_t>>
+Torch::getTorchaoBlockSize(Value blockSize, ArrayRef<int64_t> inputSizes) {
+  SmallVector<Value> entries;
+  if (!getListConstructElements(blockSize, entries) ||
+      entries.size() != inputSizes.size())
+    return failure();
+  SmallVector<int64_t> blocks;
+  for (auto [entry, size] : llvm::zip_equal(entries, inputSizes)) {
+    int64_t block;
+    if (matchPattern(entry, m_TorchConstantInt(&block)))
+      blocks.push_back(block);
+    else
+      blocks.push_back(size);
+  }
+  return blocks;
+}
+
+bool Torch::getTorchaoReducedDims(ArrayRef<int64_t> inputSizes,
+                                  ArrayRef<int64_t> blocks,
+                                  SmallVectorImpl<bool> &reduced,
+                                  SmallVectorImpl<bool> &spans) {
+  for (auto [size, block] : llvm::zip_equal(inputSizes, blocks)) {
+    spans.push_back(block == size && size != 1);
+    reduced.push_back(block > 1 || spans.back());
+  }
+  if (llvm::is_contained(reduced, true))
+    return true;
+  spans.assign(inputSizes.size(), true);
+  reduced.assign(inputSizes.size(), true);
+  return false;
+}
+
+SmallVector<int64_t> Torch::getTorchaoQparamsShape(ArrayRef<int64_t> inputSizes,
+                                                   ArrayRef<int64_t> blocks,
+                                                   ArrayRef<bool> spans,
+                                                   bool keepdim) {
+  SmallVector<int64_t> shape;
+  for (auto [size, block, spanned] :
+       llvm::zip_equal(inputSizes, blocks, spans)) {
+    if (spanned) {
+      if (keepdim)
+        shape.push_back(1);
+      continue;
+    }
+    shape.push_back(size == kUnknownSize ? kUnknownSize : size / block);
+  }
+  return shape;
+}
+
 void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
                                   ArrayRef<Value> inputs,
                                   SmallVector<int64_t> &resultShape,
                                   SmallVector<Value> &resultShapeValue) {
 
-  SmallVector<SmallVector<int64_t>> shapes;
   SmallVector<unsigned> ranks;
-  SmallVector<Value> maxShapeValues;
+  SmallVector<Value> broadcastSizes;
 
-  for (auto input : inputs) {
-    SmallVector<int64_t> shape{
-        cast<BaseTensorType>(input.getType()).getSizes()};
-    shapes.push_back(shape);
-    ranks.push_back(shape.size());
-  }
+  for (auto input : inputs)
+    ranks.push_back(cast<BaseTensorType>(input.getType()).getSizes().size());
 
   Value torchCstOne = Torch::ConstantIntOp::create(
       rewriter, loc, rewriter.getI64IntegerAttr(1));
-  auto maxRankItr = std::max_element(ranks.begin(), ranks.end());
-  unsigned maxRank = *maxRankItr;
+  unsigned maxRank = *llvm::max_element(ranks);
+  bool elideDynamicCheck = isAssumingStrictSymbolicShapes(rewriter);
 
   // Check whether the shapes of the tensors are broadcastable or not.
   // Two tensors are “broadcastable” if the following rules hold:
@@ -289,18 +380,46 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
       }
     }
 
-    // Compute shape value of broadcast result,
-    // which is the maximum of dimension sizes across all inputs
-    Value maxShapeVal = sizeInputs.front();
-    for (auto sizeInput : sizeInputs) {
-      maxShapeVal = PrimMaxIntOp::create(rewriter, loc, maxShapeVal, sizeInput);
+    // The broadcast size is not the max of the sizes, as a size of 1
+    // broadcasts to any other size, also to 0. A size known to be 1 keeps the
+    // broadcast size and a size known to be another value replaces it. Two
+    // runtime sizes give:
+    //   broadcast + (size - broadcast) * (broadcast == 1)
+    Value broadcastSize = sizeInputs.front();
+    for (Value size : llvm::drop_begin(sizeInputs)) {
+      int64_t knownSize;
+      if (matchPattern(size, m_TorchConstantInt(&knownSize))) {
+        if (knownSize != 1)
+          broadcastSize = size;
+        continue;
+      }
+      if (matchPattern(broadcastSize, m_TorchConstantInt(&knownSize))) {
+        if (knownSize == 1)
+          broadcastSize = size;
+        continue;
+      }
+      Value isOne =
+          rewriter.createOrFold<AtenEqIntOp>(loc, broadcastSize, torchCstOne);
+      Value difference =
+          rewriter.createOrFold<AtenSubIntOp>(loc, size, broadcastSize);
+      Value step = rewriter.createOrFold<AtenMulIntOp>(
+          loc, difference, rewriter.createOrFold<AtenIntBoolOp>(loc, isOne));
+      broadcastSize =
+          rewriter.createOrFold<AtenAddIntOp>(loc, broadcastSize, step);
     }
-    maxShapeValues.push_back(maxShapeVal);
+    broadcastSizes.push_back(broadcastSize);
+
+    // Dynamic sizes are assumed to be broadcast compatible in strict mode.
+    if (elideDynamicCheck && llvm::any_of(sizeInputs, [](Value size) {
+          int64_t knownSize;
+          return !matchPattern(size, m_TorchConstantInt(&knownSize));
+        }))
+      continue;
 
     SmallVector<Value> predicates;
     for (auto sizeVal : sizeInputs) {
       Value cmpSizeEquals =
-          Torch::AtenEqIntOp::create(rewriter, loc, sizeVal, maxShapeVal);
+          Torch::AtenEqIntOp::create(rewriter, loc, sizeVal, broadcastSize);
       Value cmpSizeEqualsOne =
           Torch::AtenEqIntOp::create(rewriter, loc, sizeVal, torchCstOne);
       Value anyBoolOpList = PrimListConstructOp::create(
@@ -320,38 +439,15 @@ void Torch::computeBroadcastShape(PatternRewriter &rewriter, Location loc,
     }
   }
 
-  // If we reach here then it means all shapes are broadcast compatible.
-  auto maxRankIdx = maxRankItr - ranks.begin();
-  resultShape = shapes[maxRankIdx];
-  Value shapeTensor = inputs[maxRankIdx];
-
-  for (unsigned i = 0; i < resultShape.size(); i++) {
-    Value sizeDim = Torch::ConstantIntOp::create(rewriter, loc,
-                                                 rewriter.getI64IntegerAttr(i));
-    resultShapeValue.push_back(
-        rewriter.createOrFold<AtenSizeIntOp>(loc, shapeTensor, sizeDim));
-  }
-  unsigned resultRank = resultShape.size();
-  for (unsigned i = 0; i < maxRank; i++) {
-
-    resultShapeValue[resultRank - i - 1] = maxShapeValues[i];
-    resultShape[resultRank - i - 1] = 1;
-    // Compute result shape if all input shapes are known
-    for (auto [idx, shape] : llvm::enumerate(shapes)) {
-      int shapeIdx = (int)ranks[idx] - (int)i - 1;
-      // Check if dimension is valid for the input shape
-      if (shapeIdx < 0) {
-        continue;
-      }
-
-      if (shape[shapeIdx] == kUnknownSize) {
-        resultShape[resultRank - i - 1] = kUnknownSize;
-        break;
-      }
-
-      resultShape[resultRank - i - 1] =
-          std::max(resultShape[resultRank - i - 1], shape[shapeIdx]);
-    }
+  // A result size is static exactly when its broadcast size folds to a
+  // constant.
+  resultShapeValue.assign(broadcastSizes.rbegin(), broadcastSizes.rend());
+  resultShape.clear();
+  for (Value size : resultShapeValue) {
+    int64_t knownSize;
+    resultShape.push_back(matchPattern(size, m_TorchConstantInt(&knownSize))
+                              ? knownSize
+                              : kUnknownSize);
   }
 }
 

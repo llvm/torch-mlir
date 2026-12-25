@@ -60,10 +60,17 @@ namespace mlir::torch {
 // that these patterns become mostly mechanical associations of
 // "aten.foo -> linalg.foo".
 
+// `elementType` is signless, so `isUnsigned` comes from the torch dtype.
 static TypedAttr getNumericLimit(PatternRewriter &rewriter, Type elementType,
-                                 bool allowNonFinites, bool getMin = true) {
+                                 bool allowNonFinites, bool getMin = true,
+                                 bool isUnsigned = false) {
   auto bitWidth = elementType.getIntOrFloatBitWidth();
   if (llvm::isa<mlir::IntegerType>(elementType)) {
+    if (isUnsigned) {
+      return rewriter.getIntegerAttr(elementType,
+                                     getMin ? APInt::getMinValue(bitWidth)
+                                            : APInt::getMaxValue(bitWidth));
+    }
     if (getMin) {
       return rewriter.getIntegerAttr(elementType,
                                      APInt::getSignedMinValue(bitWidth));
@@ -259,20 +266,20 @@ static Value createTMTensorScanOp(
   return scanOp->getResult(0);
 }
 
-static FailureOr<Value> createIntOrFloatCompareOp(PatternRewriter &rewriter,
-                                                  Location loc,
-                                                  Type elementType, Value lhs,
-                                                  Value rhs, bool isDescending,
-                                                  bool isEqual) {
+// `elementType` is signless, so `isUnsigned` comes from the torch dtype.
+static FailureOr<Value>
+createIntOrFloatCompareOp(PatternRewriter &rewriter, Location loc,
+                          Type elementType, Value lhs, Value rhs,
+                          bool isDescending, bool isEqual, bool isUnsigned) {
 
   Value compareOp;
-  if (auto intType = dyn_cast<mlir::IntegerType>(elementType)) {
+  if (isa<mlir::IntegerType>(elementType)) {
     // Case for using arith::CmpIOp.
     arith::CmpIPredicate g =
         isEqual ? arith::CmpIPredicate::sge : arith::CmpIPredicate::sgt;
     arith::CmpIPredicate l =
         isEqual ? arith::CmpIPredicate::sle : arith::CmpIPredicate::slt;
-    if (intType.isUnsignedInteger()) {
+    if (isUnsigned) {
       g = isEqual ? arith::CmpIPredicate::uge : arith::CmpIPredicate::ugt;
       l = isEqual ? arith::CmpIPredicate::ule : arith::CmpIPredicate::ult;
     }
@@ -302,7 +309,7 @@ static FailureOr<SmallVector<Value>>
 createTMTensorSortOp(PatternRewriter &rewriter, Location sortOpLoc,
                      llvm::ArrayRef<Value> operands,
                      llvm::ArrayRef<Type> elementTypes, int64_t dimension,
-                     bool isStable, bool isDescending) {
+                     bool isStable, bool isDescending, bool isUnsigned) {
   // Step 1. Create TMTensor::SortOp structure.
   SmallVector<Type> sortResultTypes;
   for (Value val : operands) {
@@ -325,7 +332,7 @@ createTMTensorSortOp(PatternRewriter &rewriter, Location sortOpLoc,
   // Step 3. Create comparison op which will be used as the sorting predicate.
   auto compareOpRetVal = createIntOrFloatCompareOp(
       rewriter, loc, elementTypes[0], block->getArgument(0),
-      block->getArgument(1), isDescending, true);
+      block->getArgument(1), isDescending, true, isUnsigned);
 
   if (failed(compareOpRetVal))
     return rewriter.notifyMatchFailure(
@@ -339,7 +346,7 @@ createTMTensorSortOp(PatternRewriter &rewriter, Location sortOpLoc,
 static FailureOr<SmallVector<Value>> createTMTensorTopkOp(
     PatternRewriter &rewriter, Location topkOpLoc, llvm::ArrayRef<Value> inputs,
     llvm::ArrayRef<Value> outputs, llvm::ArrayRef<Type> elementTypes,
-    int64_t dimension, bool isMinK) {
+    int64_t dimension, bool isMinK, bool isUnsigned) {
 
   // Generate output types.
   SmallVector<Type> topkResultTypes;
@@ -365,7 +372,8 @@ static FailureOr<SmallVector<Value>> createTMTensorTopkOp(
   // swap.
   auto compareOpRetVal = createIntOrFloatCompareOp(
       rewriter, loc, elementTypes[0], block->getArgument(0),
-      block->getArgument(1), /*isDescending=*/!isMinK, /*isEqual=*/false);
+      block->getArgument(1), /*isDescending=*/!isMinK, /*isEqual=*/false,
+      isUnsigned);
 
   // Check if correct element types are passed.
   if (failed(compareOpRetVal))
@@ -457,6 +465,9 @@ public:
     if (!matchPattern(op.getDim(), m_TorchConstantInt(&dim)))
       return rewriter.notifyMatchFailure(op,
                                          "unimplemented: dim is not constant");
+    dim = toPositiveDim(dim, selfType.getRank());
+    if (!isValidDim(dim, selfType.getRank()))
+      return rewriter.notifyMatchFailure(op, "dim is statically invalid");
 
     // Get the inputs reformatted for the TMScatterOp
     auto [indices, updates] =
@@ -605,49 +616,32 @@ public:
 };
 } // namespace
 
-namespace {
-
-// Determine the common broadcast shape of all the index tensors.
-std::pair<llvm::SmallVector<Value>, llvm::SmallVector<int64_t>>
-getBroadcastShape(Location loc, llvm::ArrayRef<Value> indices, OpBuilder b) {
-  int64_t indicesRank = 0;
-  for (auto index : indices) {
-    auto indexTy = cast<Torch::ValueTensorType>(index.getType());
-    int64_t rank = indexTy.getSizes().size();
-    indicesRank = std::max(rank, indicesRank);
-  }
-
-  auto maxDim = [](int64_t dim0, int64_t dim1) {
-    if (dim0 == Torch::kUnknownSize || dim1 == Torch::kUnknownSize)
-      return Torch::kUnknownSize;
-    return std::max(dim0, dim1);
-  };
-
-  Value torchCstOne =
-      Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(1));
-  llvm::SmallVector<Value> broadcastSizes(indicesRank, torchCstOne);
-  llvm::SmallVector<int64_t> broadcastShape(indicesRank, 0);
-  for (auto index : indices) {
-    auto indexTy = cast<Torch::ValueTensorType>(index.getType());
-    auto shape = indexTy.getSizes();
-    int32_t rank = shape.size();
-
-    for (int32_t j = 0; j < rank; ++j) {
-      Value dim = Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(j));
-      auto sizeOp = Torch::AtenSizeIntOp::create(b, loc, index, dim);
-      auto size = shape[j];
-
-      int32_t idx = broadcastShape.size() - rank + j;
-      broadcastSizes[idx] =
-          Torch::PrimMaxIntOp::create(b, loc, sizeOp, broadcastSizes[idx]);
-      broadcastShape[idx] = maxDim(size, broadcastShape[idx]);
-    }
-  }
-  return std::make_pair(broadcastSizes, broadcastShape);
+/// Wraps the negative entries of the index tensor `index` around the size of
+/// `input` along `dim`.
+static Value wrapNegativeIndices(OpBuilder &b, Location loc, Value input,
+                                 Value index, int64_t dim) {
+  auto indexType = cast<ValueTensorType>(index.getType());
+  Value cstZero = Torch::ConstantIntOp::create(b, loc, 0);
+  Value cstOne = Torch::ConstantIntOp::create(b, loc, 1);
+  Value cstDim = Torch::ConstantIntOp::create(b, loc, dim);
+  Value dimSize = AtenSizeIntOp::create(b, loc, input, cstDim);
+  Value isNegative =
+      AtenLtScalarOp::create(b, loc,
+                             indexType.getWithSizesAndDtype(
+                                 indexType.getOptionalSizes(), b.getI1Type()),
+                             index, cstZero);
+  Value wrapped =
+      AtenAddScalarOp::create(b, loc, indexType, index, dimSize, cstOne);
+  return AtenWhereSelfOp::create(b, loc, indexType, isNegative, wrapped, index);
 }
 
+namespace {
+
+/// Broadcasts the index tensors to `broadcastShape` with the sizes
+/// `broadcastSizes`, and concatenates them into a [batch, depth] tensor.
 Value combinePutIndices(Location loc, llvm::ArrayRef<Value> indicesRef,
-                        OpBuilder b) {
+                        ArrayRef<int64_t> broadcastShape,
+                        ArrayRef<Value> broadcastSizes, OpBuilder b) {
   llvm::SmallVector<Value> indices(indicesRef);
   // Declare commonly used constants up front:
   Value torchCstZero =
@@ -656,8 +650,6 @@ Value combinePutIndices(Location loc, llvm::ArrayRef<Value> indicesRef,
       Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(1));
   Value torchCstNegOne =
       Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(-1));
-
-  auto [broadcastSizes, broadcastShape] = getBroadcastShape(loc, indicesRef, b);
 
   auto mulDim = [](int64_t dim0, int64_t dim1) {
     if (dim0 == Torch::kUnknownSize || dim1 == Torch::kUnknownSize)
@@ -807,10 +799,13 @@ static Value collapseAndMoveBatchDims(Location loc, Value values, int64_t batch,
   return AtenViewOp::create(b, loc, valuesTy, values, outDimsList);
 }
 
-// Broadcast the `values` tensor to the slice size created by the list of index
-// tensors.
+/// Broadcasts the `values` tensor to the slice size created by the
+/// `numIndices` index tensors, which broadcast to `indexShape` with the sizes
+/// `indexSizes`.
 static Value broadcastValuesToSliceSize(Location loc, Value input, Value values,
-                                        llvm::ArrayRef<Value> indices,
+                                        size_t numIndices,
+                                        ArrayRef<int64_t> indexShape,
+                                        ArrayRef<Value> indexSizes,
                                         OpBuilder b) {
   auto inputType = cast<ValueTensorType>(input.getType());
   ArrayRef<int64_t> inputStaticShape = inputType.getSizes();
@@ -820,8 +815,9 @@ static Value broadcastValuesToSliceSize(Location loc, Value input, Value values,
   // tensors, the remaining dimensions of the input are indexed in their
   // entirety. Thus, we need to append the remaining dimensions to get the shape
   // of the indexed slice.
-  auto [resultShape, resultStaticShape] = getBroadcastShape(loc, indices, b);
-  for (size_t i = indices.size(); i < inputStaticShape.size(); i++) {
+  SmallVector<int64_t> resultStaticShape(indexShape);
+  SmallVector<Value> resultShape(indexSizes);
+  for (size_t i = numIndices; i < inputStaticShape.size(); i++) {
     Value dim = Torch::ConstantIntOp::create(b, loc, b.getI64IntegerAttr(i));
     resultShape.push_back(AtenSizeIntOp::create(b, loc, input, dim));
     resultStaticShape.push_back(inputStaticShape[i]);
@@ -881,22 +877,26 @@ public:
     if (optionalIndicesCount == 0)
       return rewriter.notifyMatchFailure(op, "Indices list must not be empty.");
 
-    values = broadcastValuesToSliceSize(loc, input, values, optionalIndicesList,
-                                        rewriter);
+    // The index tensors broadcast to one shape, which both the values and the
+    // combined indices use.
+    SmallVector<int64_t> indexShape;
+    SmallVector<Value> indexSizes;
+    Torch::computeBroadcastShape(rewriter, loc, optionalIndicesList, indexShape,
+                                 indexSizes);
+    values =
+        broadcastValuesToSliceSize(loc, input, values, optionalIndicesCount,
+                                   indexShape, indexSizes, rewriter);
     // Filter to available indices and get the indicesMap:
     SmallVector<Value> indicesList;
     SmallVector<int64_t> indicesMap;
-    int64_t numBatchDims = 0;
     for (int i = 0, s = optionalIndicesList.size(); i < s; ++i) {
       if (isa<Torch::NoneType>(optionalIndicesList[i].getType()))
         continue;
-      indicesList.push_back(optionalIndicesList[i]);
+      indicesList.push_back(
+          wrapNegativeIndices(rewriter, loc, input, optionalIndicesList[i], i));
       indicesMap.push_back(i);
-
-      auto indexTy = cast<ValueTensorType>(indicesList.back().getType());
-      numBatchDims = std::max(static_cast<int64_t>(indexTy.getSizes().size()),
-                              numBatchDims);
     }
+    int64_t numBatchDims = indexShape.size();
 
     // Value broadcasting semantics require batch dimensions to be up front if
     // the indices are not sequential, otherwise they are sequentially at their
@@ -916,7 +916,8 @@ public:
         batchDim = 0;
 
     // Indices are extended, catted, and collapsed into a [batch, depth] tensor:
-    Value indices = combinePutIndices(loc, indicesList, rewriter);
+    Value indices =
+        combinePutIndices(loc, indicesList, indexShape, indexSizes, rewriter);
 
     // Bove batch dimensions to the front and collapse into a single dim:
     values =
@@ -1258,6 +1259,11 @@ public:
         cast<RankedTensorType>(adaptor.getSrc().getType());
 
     Value self = adaptor.getSelf();
+    // The builtin element types are signless, so the signedness comes from
+    // the torch dtype.
+    bool isUnsigned = cast<BaseTensorType>(op.getSelf().getType())
+                          .getDtype()
+                          .isUnsignedInteger();
 
     if (selfType.getRank() != indexType.getRank() ||
         indexType.getRank() != srcType.getRank())
@@ -1333,14 +1339,14 @@ public:
         // type
         TypedAttr minAttr = getNumericLimit(rewriter, srcType.getElementType(),
                                             this->allowNonFinites,
-                                            /*getMin=*/true);
+                                            /*getMin=*/true, isUnsigned);
         normalizationValue = arith::ConstantOp::create(rewriter, loc, minAttr);
       } else if (reduceEnum == torch_upstream::ReductionType::MIN) {
         // Set the values in the input tensor to the largest element of that
         // type
         TypedAttr maxAttr = getNumericLimit(rewriter, srcType.getElementType(),
                                             this->allowNonFinites,
-                                            /*getMin=*/false);
+                                            /*getMin=*/false, isUnsigned);
         normalizationValue = arith::ConstantOp::create(rewriter, loc, maxAttr);
       }
 
@@ -1393,7 +1399,10 @@ public:
             }
           } else if (reduceEnum == torch_upstream::ReductionType::MAX) {
             if (isa<mlir::IntegerType>(update.getType())) {
-              result = arith::MaxSIOp::create(b, loc, update, current);
+              if (isUnsigned)
+                result = arith::MaxUIOp::create(b, loc, update, current);
+              else
+                result = arith::MaxSIOp::create(b, loc, update, current);
             } else if (isa<mlir::FloatType>(update.getType())) {
               result = arith::MaximumFOp::create(b, loc, update, current);
             } else {
@@ -1401,7 +1410,10 @@ public:
             }
           } else if (reduceEnum == torch_upstream::ReductionType::MIN) {
             if (isa<mlir::IntegerType>(update.getType())) {
-              result = arith::MinSIOp::create(b, loc, update, current);
+              if (isUnsigned)
+                result = arith::MinUIOp::create(b, loc, update, current);
+              else
+                result = arith::MinSIOp::create(b, loc, update, current);
             } else if (isa<mlir::FloatType>(update.getType())) {
               result = arith::MinimumFOp::create(b, loc, update, current);
             } else {
@@ -1446,7 +1458,10 @@ public:
               [&](OpBuilder &b, Location loc, ValueRange args) {
                 Value result;
                 if (llvm::isa<mlir::IntegerType>(args[0].getType())) {
-                  result = arith::DivSIOp::create(b, loc, args[0], args[1]);
+                  if (isUnsigned)
+                    result = arith::DivUIOp::create(b, loc, args[0], args[1]);
+                  else
+                    result = arith::DivSIOp::create(b, loc, args[0], args[1]);
                 } else if (llvm::isa<mlir::FloatType>(args[0].getType())) {
                   result = arith::DivFOp::create(b, loc, args[0], args[1]);
                 } else {
@@ -1539,7 +1554,11 @@ public:
     FailureOr<SmallVector<Value>> sortOpValues =
         createTMTensorSortOp(rewriter, loc, operands, elementTypes,
                              /*dimension=*/dim, /*isStable=*/false,
-                             /*isDescending=*/descending);
+                             /*isDescending=*/descending,
+                             /*isUnsigned=*/
+                             cast<BaseTensorType>(op.getSelf().getType())
+                                 .getDtype()
+                                 .isUnsignedInteger());
     if (failed(sortOpValues))
       return rewriter.notifyMatchFailure(
           loc, "Only Integer and Floating element type expected.");
@@ -2212,7 +2231,8 @@ public:
     {
       OpBuilder::InsertionGuard guard(rewriter);
       topkOp = createTMTensorTopkOp(rewriter, loc, topkInputs, topkOutputs,
-                                    topkElementTypes, dim, /*isMinK=*/true);
+                                    topkElementTypes, dim, /*isMinK=*/true,
+                                    isUnsigned);
     }
     // Topk op creation fails with invalid element types.
     if (failed(topkOp))
@@ -2566,8 +2586,15 @@ public:
     patterns.add<ConvertAtenKthvalueOp>(typeConverter, context,
                                         this->allowNonFinites);
 
+    wrapPatternsWithForwarding(patterns);
+
+    // Install a listener for attribute forwarding during conversion
+    auto listener = torch::Torch::createConversionForwardingListener();
+    ConversionConfig config;
+    config.listener = listener.get();
+
     if (failed(applyPartialConversion(getOperation(), target,
-                                      std::move(patterns))))
+                                      std::move(patterns), config)))
       return signalPassFailure();
   }
 };

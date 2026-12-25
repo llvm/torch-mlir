@@ -111,6 +111,40 @@ public:
 } // namespace
 
 namespace {
+/// Lowers `aten.remainder.int`: a non-zero result takes the sign of the
+/// divisor.
+class ConvertAtenRemainderIntOp
+    : public OpConversionPattern<AtenRemainderIntOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(AtenRemainderIntOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOp(op, createRemainder(rewriter, op.getLoc(),
+                                           adaptor.getA(), adaptor.getB()));
+    return success();
+  }
+};
+} // namespace
+
+namespace {
+class ConvertAtenNotOp : public OpConversionPattern<Aten__Not__Op> {
+public:
+  using OpConversionPattern<Aten__Not__Op>::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Aten__Not__Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value self = adaptor.getSelf();
+    rewriter.replaceOpWithNewOp<arith::XOrIOp>(
+        op, self,
+        arith::ConstantIntOp::create(rewriter, op.getLoc(), /*value=*/1,
+                                     /*bitwidth=*/1));
+    return success();
+  }
+};
+} // namespace
+
+namespace {
 template <typename AtenOp, typename UnaryOp>
 class ConvertAtenUnaryOp : public OpConversionPattern<AtenOp> {
 public:
@@ -522,8 +556,7 @@ public:
                         AtenMulFloatIntOp>();
     patterns.add<ConvertAtenBinaryOp<AtenAddIntOp, arith::AddIOp>>(
         typeConverter, context);
-    patterns.add<ConvertAtenBinaryOp<AtenRemainderIntOp, arith::RemSIOp>>(
-        typeConverter, context);
+    patterns.add<ConvertAtenRemainderIntOp>(typeConverter, context);
     patterns.add<ConvertAtenBinaryOp<AtenAddFloatIntOp, arith::AddFOp>>(
         typeConverter, context);
     patterns.add<ConvertAtenBinaryOp<AtenSubIntOp, arith::SubIOp>>(
@@ -564,6 +597,8 @@ public:
         typeConverter, context);
     patterns.add<ConvertAtenBinaryOp<AtenNeBoolOp, arith::XOrIOp>>(
         typeConverter, context);
+    target.addIllegalOp<Aten__Not__Op>();
+    patterns.add<ConvertAtenNotOp>(typeConverter, context);
     patterns.add<ConvertAtenUnaryOp<AtenCeilFloatOp, math::CeilOp>>(
         typeConverter, context);
     target.addIllegalOp<AtenSqrtIntOp>();
@@ -582,8 +617,12 @@ public:
                               arith::CmpIPredicate, arith::CmpIPredicate::ne>>(
         typeConverter, context);
 
+    wrapPatternsWithForwarding(patterns);
+    auto listener = createConversionForwardingListener();
+    ConversionConfig config;
+    config.listener = listener.get();
     if (failed(applyPartialConversion(getOperation(), target,
-                                      std::move(patterns))))
+                                      std::move(patterns), config)))
       return signalPassFailure();
   }
 };

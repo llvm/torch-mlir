@@ -40,11 +40,16 @@ option(TORCH_MLIR_USE_INSTALLED_PYTORCH "If depending on PyTorch use it as insta
 
 option(TORCH_MLIR_ENABLE_REFBACKEND "Enable reference backend" ON)
 
+option(TORCH_MLIR_INCLUDE_TESTS "Generate Torch-MLIR test targets" ON)
+
 if(TORCH_MLIR_ENABLE_REFBACKEND)
   add_definitions(-DTORCH_MLIR_ENABLE_REFBACKEND)
 endif()
 
 set(TORCH_MLIR_TABLEGEN_FLAGS "")
+
+set(TORCH_MLIR_PYTHON_PACKAGE_PREFIX "torch_mlir" CACHE STRING
+    "Python package prefix used by the torch-mlir native Python bindings")
 
 option(TORCH_MLIR_ENABLE_STABLEHLO "Add stablehlo dialect" ON)
 if(TORCH_MLIR_ENABLE_STABLEHLO)
@@ -216,9 +221,6 @@ add_subdirectory(include)
 add_subdirectory(lib)
 add_subdirectory(tools)
 
-add_custom_target(check-torch-mlir-all)
-add_dependencies(check-torch-mlir-all check-torch-mlir)
-
 if(MLIR_ENABLE_BINDINGS_PYTHON)
   # If parent projects want to configure where to place the python packages,
   # respect that.
@@ -227,7 +229,11 @@ if(MLIR_ENABLE_BINDINGS_PYTHON)
   endif()
 endif()
 
-add_subdirectory(test)
+if(TORCH_MLIR_INCLUDE_TESTS)
+  add_custom_target(check-torch-mlir-all)
+  add_dependencies(check-torch-mlir-all check-torch-mlir)
+  add_subdirectory(test)
+endif()
 
 if (NOT LLVM_INSTALL_TOOLCHAIN_ONLY)
   install(DIRECTORY include/torch-mlir include/torch-mlir-c include/torch-mlir-dialects
@@ -256,7 +262,7 @@ if (NOT LLVM_INSTALL_TOOLCHAIN_ONLY)
 
   if (NOT LLVM_ENABLE_IDE)
     add_llvm_install_targets(install-torch-mlir-headers
-            DEPENDS torch-mlir-headers
+            DEPENDS mlir-headers
             COMPONENT torch-mlir-headers)
   endif()
 endif()

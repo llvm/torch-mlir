@@ -51,6 +51,7 @@ jobs:
               .github/workflows/*wheel* | \
               .github/workflows/release.yml | \
               pyproject.toml | \
+              pytorch-requirements.txt | \
               setup.py | \
               scripts/* )
                 SHOULD_BUILD="true"

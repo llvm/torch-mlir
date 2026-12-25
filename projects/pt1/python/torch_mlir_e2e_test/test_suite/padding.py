@@ -59,6 +59,30 @@ def ReplicationPad1dModule_2DInput_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class ReplicationPad1dStaticModule(torch.nn.Module):
+    @export
+    @annotate_args(
+        [None, ([2, 3], torch.float32, True), ([1, 2, 3], torch.float32, True)]
+    )
+    def forward(self, x, y):
+        return (
+            torch.ops.aten.replication_pad1d(x, [1, 2]),
+            torch.ops.aten.replication_pad1d(x, [4, 0]),
+            torch.ops.aten.replication_pad1d(y, [0, 4]),
+        )
+
+
+@register_test_case(module_factory=lambda: ReplicationPad1dStaticModule())
+def ReplicationPad1dStaticModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([[1.0, -2.0, 4.0], [-3.0, 5.0, 2.0]]),
+        torch.tensor([[[7.0, -1.0, 3.0], [-4.0, 2.0, 6.0]]]),
+    )
+
+
+# ==============================================================================
+
+
 class ReplicationPad3dModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -377,3 +401,141 @@ class ReflectionPad3dModuleBack(torch.nn.Module):
 @register_test_case(module_factory=lambda: ReflectionPad3dModuleBack())
 def ReflectionPad3dModuleBack_basic(module, tu: TestUtils):
     module.forward(tu.rand(2, 3, 20, 20, 12))
+
+
+# ==============================================================================
+
+
+class PadToMultipleModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 4, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.nn.functional.pad(x, (0, (-x.shape[-1]) % 8))
+
+
+@register_test_case(module_factory=lambda: PadToMultipleModule())
+def PadToMultipleModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 4, 33))
+
+
+# ==============================================================================
+
+
+class CircularPad1dModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3, 6], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.pad(x, [2, 4], "circular")
+
+
+@register_test_case(module_factory=lambda: CircularPad1dModule())
+def CircularPad1dModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3, 6, low=-1))
+
+
+# ==============================================================================
+
+
+class CircularPad2dModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 2, 4, 5], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.pad(x, [1, 3, 4, 0], "circular")
+
+
+@register_test_case(module_factory=lambda: CircularPad2dModule())
+def CircularPad2dModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 2, 4, 5, low=-1))
+
+
+# ==============================================================================
+
+
+class CircularPad3dModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 2, 3, 4, 5], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.pad(x, [1, 2, 0, 0, 2, 1], "circular")
+
+
+@register_test_case(module_factory=lambda: CircularPad3dModule())
+def CircularPad3dModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 2, 3, 4, 5, low=-1))
+
+
+# ==============================================================================
+
+
+class CircularPadNegativeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 3, 4], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.pad(x, [-1, 2, 1, -1], "circular")
+
+
+@register_test_case(module_factory=lambda: CircularPadNegativeModule())
+def CircularPadNegativeModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 3, 4, low=-1))
+
+
+# ==============================================================================
+
+
+class CircularPadDynamicModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.pad(x, [1, 2, -1, 2], "circular")
+
+
+@register_test_case(module_factory=lambda: CircularPadDynamicModule())
+def CircularPadDynamicModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3, 5, low=-1))

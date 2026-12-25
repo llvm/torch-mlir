@@ -11,6 +11,8 @@
 
 #include "PopulatePatterns.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Matchers.h"
@@ -19,8 +21,7 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/TorchUpstream.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
-
-#include <numeric>
+#include <limits>
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -94,6 +95,34 @@ static Value replicationPad(ConversionPatternRewriter &rewriter, Location loc,
   return res;
 }
 
+/// Splits a torch padding amount into the number of elements to pad,
+/// `max(amount, 0)`, and the number of elements to crop, `max(-amount, 0)`.
+static std::pair<OpFoldResult, OpFoldResult>
+splitPadAmount(OpBuilder &b, Location loc, const TypeConverter *typeConverter,
+               Value amount) {
+  int64_t constant;
+  if (matchPattern(amount, m_TorchConstantInt(&constant)))
+    return {b.getIndexAttr(std::max<int64_t>(constant, 0)),
+            b.getIndexAttr(std::max<int64_t>(-constant, 0))};
+
+  amount = typeConverter->materializeTargetConversion(
+      b, loc, typeConverter->convertType(amount.getType()), amount);
+  amount = castIntToIndex(b, loc, amount);
+  Value zero = arith::ConstantIndexOp::create(b, loc, 0);
+  Value pad = arith::MaxSIOp::create(b, loc, amount, zero);
+  Value crop = arith::SubIOp::create(b, loc, pad, amount);
+  return {pad, crop};
+}
+
+/// Returns the number of elements that a constant pad amount crops, and 0 for
+/// a runtime amount. The amount must not be INT64_MIN, which cannot be negated.
+static int64_t getStaticCrop(Value amount) {
+  int64_t constant;
+  if (matchPattern(amount, m_TorchConstantInt(&constant)) && constant < 0)
+    return -constant;
+  return 0;
+}
+
 namespace {
 class ConvertAtenConstantPadNdOp
     : public OpConversionPattern<AtenConstantPadNdOp> {
@@ -119,47 +148,118 @@ public:
     uint64_t padRank = padVals.size() / 2;
     if (padRank * 2 != padVals.size())
       return rewriter.notifyMatchFailure(op, "pad range size is not even");
-    if (rank < 0 || padRank > (uint64_t)rank)
+    if (padRank > (uint64_t)rank)
       return rewriter.notifyMatchFailure(op, "padding exceeds tensor rank");
 
-    // Initialize low/high paddings with the dims that should not be padded.
+    // A runtime amount or a negative constant can crop. A crop of INT64_MIN
+    // cannot be negated and fits no dim.
+    bool mayCrop = false;
+    for (Value amount : padVals) {
+      int64_t constant;
+      if (!matchPattern(amount, m_TorchConstantInt(&constant))) {
+        mayCrop = true;
+        continue;
+      }
+      if (constant == std::numeric_limits<int64_t>::min())
+        return rewriter.notifyMatchFailure(op,
+                                           "expected crops that fit the dim");
+      mayCrop |= constant < 0;
+    }
+
+    // Reject static crops that exceed a static dim. The check and the crop use
+    // the same dim sizes, which can be static although the type is not, e.g.
+    // through a tensor.cast. The high crop must fit what the low crop leaves,
+    // which is negative if the low crop alone exceeds the dim. Unlike the sum
+    // of the crops, this difference cannot overflow. A runtime amount counts as
+    // no crop here, and the runtime check below covers it. The pad list holds
+    // (low, high) pairs starting from the last dim.
+    SmallVector<OpFoldResult> dimSizes;
+    if (mayCrop) {
+      dimSizes = tensor::getMixedSizes(rewriter, loc, self);
+      for (uint64_t i = 0; i < padRank; ++i) {
+        std::optional<int64_t> dimSize =
+            getConstantIntValue(dimSizes[rank - 1 - i]);
+        if (!dimSize)
+          continue;
+        int64_t lowCrop = getStaticCrop(padVals[2 * i]);
+        int64_t highCrop = getStaticCrop(padVals[2 * i + 1]);
+        if (highCrop > *dimSize - lowCrop)
+          return rewriter.notifyMatchFailure(op,
+                                             "expected crops that fit the dim");
+      }
+    }
+
+    // Start with zero pad and crop amounts for the leading dims that the pad
+    // list does not cover.
     int64_t noPad = rank - padRank;
     Attribute zero = rewriter.getIndexAttr(0);
-    SmallVector<int64_t> staticLow(noPad, 0);
-    SmallVector<int64_t> staticHigh(noPad, 0);
     SmallVector<OpFoldResult> lowPad(noPad, zero);
     SmallVector<OpFoldResult> highPad(noPad, zero);
+    SmallVector<OpFoldResult> lowCrop(noPad, zero);
+    SmallVector<OpFoldResult> highCrop(noPad, zero);
 
-    auto tc = getTypeConverter();
-
-    // Add the requested padding - note op.pad() is highest dim first ordered
-    // pairs of low,high.
+    // The pad list holds (low, high) pairs starting from the last dim. A
+    // negative amount crops instead of padding.
     for (uint64_t i = padRank; i > 0; --i) {
-      int64_t lowi, highi;
-      Value lowv = padVals[i * 2 - 2];
-      Value highv = padVals[i * 2 - 1];
-      if (!matchPattern(lowv, m_TorchConstantInt(&lowi))) {
-        Type cty = tc->convertType(lowv.getType());
-        lowv = tc->materializeTargetConversion(rewriter, loc, cty, lowv);
-        lowv = arith::IndexCastOp::create(rewriter, loc,
-                                          rewriter.getIndexType(), lowv);
-        lowPad.push_back(lowv);
-        staticLow.push_back(ShapedType::kDynamic);
-      } else {
-        lowPad.push_back(rewriter.getIndexAttr(lowi));
-        staticLow.push_back(lowi);
-      }
+      auto [lowPadAmount, lowCropAmount] =
+          splitPadAmount(rewriter, loc, getTypeConverter(), padVals[i * 2 - 2]);
+      auto [highPadAmount, highCropAmount] =
+          splitPadAmount(rewriter, loc, getTypeConverter(), padVals[i * 2 - 1]);
+      lowPad.push_back(lowPadAmount);
+      highPad.push_back(highPadAmount);
+      lowCrop.push_back(lowCropAmount);
+      highCrop.push_back(highCropAmount);
+    }
 
-      if (!matchPattern(highv, m_TorchConstantInt(&highi))) {
-        Type cty = tc->convertType(highv.getType());
-        highv = tc->materializeTargetConversion(rewriter, loc, cty, highv);
-        highv = arith::IndexCastOp::create(rewriter, loc,
-                                           rewriter.getIndexType(), highv);
-        highPad.push_back(highv);
-        staticHigh.push_back(ShapedType::kDynamic);
+    // Crop the dims with a negative amount.
+    if (mayCrop) {
+      SmallVector<OpFoldResult> sizes;
+      for (int64_t dim = 0; dim < rank; ++dim) {
+        OpFoldResult dimSize = dimSizes[dim];
+        if (isConstantIntValue(lowCrop[dim], 0) &&
+            isConstantIntValue(highCrop[dim], 0)) {
+          sizes.push_back(dimSize);
+          continue;
+        }
+        Value rest = rewriter.createOrFold<arith::SubIOp>(
+            loc, getValueOrCreateConstantIndexOp(rewriter, loc, dimSize),
+            getValueOrCreateConstantIndexOp(rewriter, loc, lowCrop[dim]));
+        Value size = rewriter.createOrFold<arith::SubIOp>(
+            loc, rest,
+            getValueOrCreateConstantIndexOp(rewriter, loc, highCrop[dim]));
+        std::optional<int64_t> staticSize = getConstantIntValue(size);
+        assert((!staticSize || *staticSize >= 0) &&
+               "expected the check above to reject crops that exceed the dim");
+        // Check at runtime that the crops fit the dim, unless the cropped size
+        // is static or the shapes are strict.
+        if (!staticSize && !isAssumingStrictSymbolicShapes(rewriter)) {
+          Value fits = arith::CmpIOp::create(
+              rewriter, loc, arith::CmpIPredicate::sge, size,
+              arith::ConstantIndexOp::create(rewriter, loc, 0));
+          cf::AssertOp::create(
+              rewriter, loc, fits,
+              rewriter.getStringAttr("expected crops that fit the dim"));
+        }
+        // Nothing is left after a static low crop that reaches the end of the
+        // dim, as a zero crop of an empty dim does, so only an empty result
+        // fits. The static zero size keeps the slice offset, which must lie
+        // inside the dim, out of the IR.
+        if (isConstantIntValue(rest, 0)) {
+          sizes.push_back(zero);
+          continue;
+        }
+        sizes.push_back(getAsOpFoldResult(size));
+      }
+      // A static zero size makes the cropped tensor a new empty tensor.
+      if (llvm::any_of(sizes, [](OpFoldResult size) {
+            return isConstantIntValue(size, 0);
+          })) {
+        self = tensor::EmptyOp::create(rewriter, loc, sizes,
+                                       type.getElementType());
       } else {
-        highPad.push_back(rewriter.getIndexAttr(highi));
-        staticHigh.push_back(highi);
+        SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
+        self = tensor::ExtractSliceOp::create(rewriter, loc, self, lowCrop,
+                                              sizes, strides);
       }
     }
 
@@ -172,9 +272,7 @@ public:
         convertScalarToDtype(rewriter, loc, adaptor.getValue(), elementType,
                              std::nullopt, dstOriginalDtype);
 
-    Type padType = tensor::PadOp::inferResultType(
-        cast<RankedTensorType>(self.getType()), staticLow, staticHigh);
-    Value paddedInput = tensor::PadOp::create(rewriter, loc, padType, self,
+    Value paddedInput = tensor::PadOp::create(rewriter, loc, Type(), self,
                                               lowPad, highPad, castedValue);
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, paddedInput);
     return success();

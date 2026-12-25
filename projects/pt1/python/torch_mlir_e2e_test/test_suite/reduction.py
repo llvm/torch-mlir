@@ -391,6 +391,33 @@ def ReduceAnyDimsFloatModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(3, 4, 5))
 
 
+class ReduceAnyDimsUint8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 2, 3], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        # The refbackend returns every i8 buffer as int8, so widen the uint8
+        # result to compare its logical values rather than its signedness.
+        return torch.ops.aten.any(a, dim=[0, 1]).to(torch.int32)
+
+
+@register_test_case(module_factory=lambda: ReduceAnyDimsUint8Module())
+def ReduceAnyDimsUint8Module_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor(
+            [[[0, 0, 1], [0, 0, 0]], [[0, 0, 0], [0, 1, 0]]],
+            dtype=torch.uint8,
+        )
+    )
+
+
 # ==============================================================================
 
 
@@ -761,6 +788,111 @@ class ReduceProdSignedIntModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: ReduceProdSignedIntModule())
 def ReduceProdSignedIntModule_basic(module, tu: TestUtils):
     module.forward(tu.randint(3, 4, 5, low=-100, high=100))
+
+
+# The uint8 inputs include values of 128 and above, which the signed
+# interpretation of the same bits gets wrong. The RefBackend returns integer
+# results as signed, so uint8 results are returned as int64.
+
+
+class ReduceSumUInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.sum(a)
+
+
+@register_test_case(module_factory=lambda: ReduceSumUInt8Module())
+def ReduceSumUInt8Module_basic(module, tu: TestUtils):
+    module.forward(tu.randint(3, 4, low=0, high=256).to(torch.uint8))
+
+
+class ReduceSumDimIntListUInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.sum(a, dim=[1])
+
+
+@register_test_case(module_factory=lambda: ReduceSumDimIntListUInt8Module())
+def ReduceSumDimIntListUInt8Module_basic(module, tu: TestUtils):
+    module.forward(tu.randint(3, 4, low=0, high=256).to(torch.uint8))
+
+
+class ReduceProdUInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.prod(a)
+
+
+@register_test_case(module_factory=lambda: ReduceProdUInt8Module())
+def ReduceProdUInt8Module_basic(module, tu: TestUtils):
+    module.forward(tu.randint(2, 3, low=120, high=256).to(torch.uint8))
+
+
+class ReduceMaxUInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.ops.aten.max(a).to(torch.int64)
+
+
+@register_test_case(module_factory=lambda: ReduceMaxUInt8Module())
+def ReduceMaxUInt8Module_basic(module, tu: TestUtils):
+    module.forward(tu.randint(3, 4, low=0, high=256).to(torch.uint8))
+
+
+class ReduceMinUInt8Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.ops.aten.min(a).to(torch.int64)
+
+
+@register_test_case(module_factory=lambda: ReduceMinUInt8Module())
+def ReduceMinUInt8Module_basic(module, tu: TestUtils):
+    module.forward(tu.randint(3, 4, low=0, high=256).to(torch.uint8))
 
 
 # ==============================================================================
@@ -1431,6 +1563,39 @@ class ReduceMaxKeepDimReturnBoth(torch.nn.Module):
 @register_test_case(module_factory=lambda: ReduceMaxKeepDimReturnBoth())
 def ReduceMaxKeepDimReturnBoth_basic(module, tu: TestUtils):
     module.forward(tu.rand(3, 4, 5, low=-10, high=-5))
+
+
+# ==============================================================================
+
+
+class ReduceMaxScalarModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([], torch.float32, True)])
+    def forward(self, a):
+        value, index = torch.ops.aten.max(a, 0, keepdim=False)
+        kept_value, kept_index = torch.ops.aten.max(a, 0, keepdim=True)
+        negative_value, negative_index = torch.ops.aten.max(a, -1, keepdim=False)
+        negative_kept_value, negative_kept_index = torch.ops.aten.max(
+            a, -1, keepdim=True
+        )
+        return (
+            value,
+            index,
+            kept_value,
+            kept_index,
+            negative_value,
+            negative_index,
+            negative_kept_value,
+            negative_kept_index,
+        )
+
+
+@register_test_case(module_factory=lambda: ReduceMaxScalarModule())
+def ReduceMaxScalarModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor(-3.5, dtype=torch.float32))
 
 
 # ==============================================================================
@@ -2250,6 +2415,30 @@ class ReduceLNegInfNormModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: ReduceLNegInfNormModule())
 def ReduceLNegInfNormModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(5))
+
+
+# ==============================================================================
+
+
+class LinalgVectorNormScalarInfiniteModule(torch.nn.Module):
+    @export
+    @annotate_args([None, ([], torch.float32, True)])
+    def forward(self, a):
+        return (
+            torch.linalg.vector_norm(a, ord=float("-inf"), dim=0),
+            torch.linalg.vector_norm(a, ord=float("-inf"), dim=-1),
+            torch.linalg.vector_norm(a, ord=float("-inf"), dim=0, keepdim=True),
+            torch.linalg.vector_norm(a, ord=float("-inf"), dim=-1, keepdim=True),
+            torch.linalg.vector_norm(a, ord=float("inf"), dim=0),
+            torch.linalg.vector_norm(a, ord=float("inf"), dim=-1),
+            torch.linalg.vector_norm(a, ord=float("inf"), dim=0, keepdim=True),
+            torch.linalg.vector_norm(a, ord=float("inf"), dim=-1, keepdim=True),
+        )
+
+
+@register_test_case(module_factory=lambda: LinalgVectorNormScalarInfiniteModule())
+def LinalgVectorNormScalarInfiniteModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor(-3.25))
 
 
 # ==============================================================================

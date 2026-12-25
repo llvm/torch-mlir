@@ -20,6 +20,7 @@
 #include "mlir/Dialect/SparseTensor/IR/SparseTensor.h"
 #include "mlir/Pass/Pass.h"
 #include "torch-mlir/Conversion/Passes.h"
+#include "torch-mlir/Conversion/Utils/Utils.h"
 #include "torch-mlir/Dialect/TorchConversion/IR/TorchConversionOps.h"
 #include "torch-mlir/Dialect/TorchConversion/Transforms/BackendTypeConversion.h"
 
@@ -80,8 +81,8 @@ public:
         typeConverter, patterns, target, this->allowNonFinites);
     torch_to_linalg::populateRandomPatternsAndLegality(typeConverter, patterns,
                                                        target);
-    torch_to_linalg::populateUncategorizedPatternsAndLegality(typeConverter,
-                                                              patterns, target);
+    torch_to_linalg::populateUncategorizedPatternsAndLegality(
+        typeConverter, patterns, target, this->allowNonFinites);
     torch_to_linalg::populateReductionPatternsAndLegality(
         typeConverter, patterns, target, this->allowNonFinites);
     torch_to_linalg::populateDataMovementPatternsAndLegality(typeConverter,
@@ -91,8 +92,15 @@ public:
     torch_to_linalg::populateTensorConstructorsPatternsAndLegality(
         typeConverter, patterns, target);
 
+    wrapPatternsWithForwarding(patterns);
+
+    // Install a listener for attribute forwarding during conversion
+    auto listener = torch::Torch::createConversionForwardingListener();
+    ConversionConfig config;
+    config.listener = listener.get();
+
     if (failed(applyPartialConversion(getOperation(), target,
-                                      std::move(patterns))))
+                                      std::move(patterns), config)))
       return signalPassFailure();
   }
 };
