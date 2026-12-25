@@ -7325,6 +7325,62 @@ def ElementwiseNegModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class ElementwiseNegIntModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.int32, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.neg(a)
+
+
+@register_test_case(module_factory=lambda: ElementwiseNegIntModule())
+def ElementwiseNegIntModule_basic(module, tu: TestUtils):
+    # f32 cannot hold the first three exactly, and -INT32_MIN wraps to itself.
+    module.forward(
+        torch.tensor(
+            [16777217, 123456789, 2147483647, -2147483648, -5, 0], dtype=torch.int32
+        )
+    )
+
+
+# ==============================================================================
+
+
+class ElementwiseNegInt64Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1], torch.int64, True),
+        ]
+    )
+    def forward(self, a):
+        return torch.neg(a)
+
+
+@register_test_case(module_factory=lambda: ElementwiseNegInt64Module())
+def ElementwiseNegInt64Module_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor(
+            [16777217, 9007199254740993, 2**63 - 1, -(2**63), -5, 0],
+            dtype=torch.int64,
+        )
+    )
+
+
+# ==============================================================================
+
+
 class ElementwiseAtenLogicalOrOpModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
