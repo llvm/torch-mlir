@@ -140,6 +140,7 @@ ONNX_E2E_TOSA_XFAIL_SET = {
     # OnnxRotaryEmbedding_*: RotaryEmbedding has no torch -> tosa lowering.
     "OnnxRotaryEmbedding_3d_dynamic",
     "OnnxRotaryEmbedding_4d",
+    "OnnxRotaryEmbedding_dynamicCacheLength",
     "OnnxRotaryEmbedding_interleaved",
     "OnnxRotaryEmbedding_partialRotaryDim",
     "OnnxRotaryEmbedding_positionOffset",
