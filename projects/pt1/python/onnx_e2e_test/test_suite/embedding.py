@@ -62,6 +62,24 @@ class OnnxRotaryEmbedding_4d(OnnxTestCase):
 
 
 @register_onnx_test
+class OnnxRotaryEmbedding_dynamicCacheLength(OnnxTestCase):
+    # The cache length is symbolic, as for caches that a model selects by
+    # sequence length. A -1 dim is fed as size 2, so position_ids stay below 2.
+    extra_opsets = {"com.microsoft": 1}
+
+    @annotate_inputs(
+        [
+            ("input", torch.float32, [3, 2, 2, 4]),
+            ("position_ids", torch.int64, [3, 2], (0, 2)),
+            ("cos_cache", torch.float32, [-1, 2]),
+            ("sin_cache", torch.float32, [-1, 2]),
+        ]
+    )
+    def graph(self):
+        return [_rotary_embedding_node()], ["output"]
+
+
+@register_onnx_test
 class OnnxRotaryEmbedding_interleaved(OnnxTestCase):
     extra_opsets = {"com.microsoft": 1}
 
