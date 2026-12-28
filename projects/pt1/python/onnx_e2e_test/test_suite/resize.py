@@ -79,3 +79,40 @@ class OnnxResize_nearestAsymmetricFloor_downsample(_ResizeNearestFloor):
     @annotate_inputs([("x", torch.float32, [1, 2, 6, 6])])
     def graph(self):
         return super().graph()
+
+
+@register_onnx_test
+class OnnxResize_nearestAsymmetricFloor_scalesTrailingEmpty(
+    OnnxResize_nearestAsymmetricFloor_scales
+):
+    # An omitted trailing optional input may also be spelled as an empty name.
+    # The importer preserves this fourth slot as None, not as a sizes tensor.
+    @annotate_inputs([("x", torch.float32, [1, 2, 4, 5])])
+    def graph(self):
+        nodes, outputs, initializers = super().graph()
+        nodes[0].input.append("")
+        return nodes, outputs, initializers
+
+
+@register_onnx_test
+class OnnxResize_nearestAsymmetricFloor_sizesEmptyScales(
+    OnnxResize_nearestAsymmetricFloor_sizes
+):
+    # Opset 11 requires roi and scales slots. An empty scales tensor selects
+    # the sizes input, unlike the empty-name representation used by opset 13+.
+    opset = 11
+
+    @annotate_inputs([("x", torch.float32, [1, 2, 4, 5])])
+    def graph(self):
+        nodes, outputs, initializers = super().graph()
+        nodes[0].input[1] = "roi"
+        nodes[0].input[2] = "empty"
+        initializers.append(
+            onnx.numpy_helper.from_array(
+                np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.float32), name="roi"
+            )
+        )
+        initializers.append(
+            onnx.numpy_helper.from_array(np.array([], dtype=np.float32), name="empty")
+        )
+        return nodes, outputs, initializers

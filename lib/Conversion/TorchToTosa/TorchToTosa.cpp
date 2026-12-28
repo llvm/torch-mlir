@@ -1170,6 +1170,21 @@ public:
       // otherwise fall through to standard emission
     }
 
+    // tosa.negate clamps integer results to the type range, so -INT_MIN would
+    // give INT_MAX. PyTorch wraps (-INT_MIN == INT_MIN), as tosa.sub does.
+    if constexpr (std::is_same_v<AtenOpT, AtenNegOp>) {
+      if (isa<IntegerType>(outType.getElementType())) {
+        auto zeroTy = RankedTensorType::get(
+            SmallVector<int64_t>(cast<RankedTensorType>(outType).getRank(), 1),
+            outType.getElementType());
+        Value zero = tosa::ConstOp::create(
+            rewriter, op->getLoc(), zeroTy,
+            cast<ElementsAttr>(rewriter.getZeroAttr(zeroTy)));
+        rewriter.replaceOpWithNewOp<tosa::SubOp>(op, outType, zero, self);
+        return success();
+      }
+    }
+
     rewriter.replaceOpWithNewOp<TosaOpT>(op, outType, self);
 
     return success();
@@ -1577,6 +1592,23 @@ public:
       }
     }
 
+    // TOSA equal op doesn't support i1 inputs. Use logical ops for bool
+    // tensors. Inequality is XOR. Equality is the negation of inequality.
+    if constexpr (std::is_same_v<TosaOpT, tosa::EqualOp>) {
+      if (tosa::isI1Type(lhs.getType()) &&
+          tosa::isI1Type(rhsTensor.getType())) {
+        auto different = tosa::LogicalXorOp::create(rewriter, op.getLoc(),
+                                                    resultTy, lhs, rhsTensor);
+        if constexpr (std::is_same_v<AtenOpT, AtenNeTensorOp>) {
+          rewriter.replaceOp(op, different.getResult());
+        } else {
+          rewriter.replaceOpWithNewOp<tosa::LogicalNotOp>(
+              op, resultTy, different.getResult());
+        }
+        return success();
+      }
+    }
+
     auto resultOp = TosaOpT::create(rewriter, op.getLoc(), resultTy,
                                     (swapLhsRhs ? rhsTensor : lhs),
                                     (swapLhsRhs ? lhs : rhsTensor));
@@ -1749,7 +1781,8 @@ std::optional<Value> floorIntDiv(PatternRewriter &rewriter, Operation *op,
   // To implement floor mode int input, utilize tosa::IntDivOp (trunc div
   // result) with the following formula elementwise:
   // floor_val = trunc_val - ((trunc_val * rhs != lhs)
-  //                                && (sign(lhs) != sign(rhs)))
+  //                                && ((lhs < 0) xor (rhs < 0)))
+  // Compare the signs separately so the test cannot overflow.
 
   if (mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), lhs, rhs).failed())
     return std::nullopt;
@@ -1777,11 +1810,15 @@ std::optional<Value> floorIntDiv(PatternRewriter &rewriter, Operation *op,
   auto boolType =
       RankedTensorType::get(outType.getShape(), rewriter.getIntegerType(1));
 
-  auto lhsMulRhs = tosa::createMulOpAndCast(rewriter, op, computeType, lhs, rhs,
-                                            /*shift=*/0);
-
-  auto lhsRhsDifferentSign = tosa::GreaterOp::create(rewriter, op->getLoc(),
-                                                     boolType, zero, lhsMulRhs);
+  auto isNegative = [&](Value v) -> Value {
+    auto vBoolType =
+        cast<RankedTensorType>(v.getType()).clone(rewriter.getIntegerType(1));
+    return tosa::GreaterOp::create(rewriter, op->getLoc(), vBoolType, zero, v);
+  };
+  Value lhsNegative = isNegative(lhs);
+  Value rhsNegative = isNegative(rhs);
+  auto lhsRhsDifferentSign = tosa::LogicalXorOp::create(
+      rewriter, op->getLoc(), boolType, lhsNegative, rhsNegative);
 
   auto truncMulRhs = tosa::createMulOpAndCast(rewriter, op, computeType,
                                               intDivOp, rhs, /*shift=*/0);
@@ -2485,10 +2522,16 @@ LogicalResult ConvertAtenOp<AtenArgmaxOp>::matchAndRewriteImpl(
       }
     }
 
-    // Tosa argmax output is i32, while Torch backend mandates i64.
+    // Tosa argmax output is i32 for f16/f32/i8/i16 inputs. i32/i64 inputs
+    // need the int64 extension, whose argmax returns i64.
+    auto inputElemTy = inputTy.getElementType();
+    Type indexElemTy =
+        inputElemTy.isInteger() && inputElemTy.getIntOrFloatBitWidth() >= 32
+            ? rewriter.getI64Type()
+            : rewriter.getI32Type();
     auto outputReduceTy = RankedTensorType::get(
         makeShapeLLVMCompatible(ArrayRef<int64_t>(outputShapeArr)),
-        rewriter.getI32Type());
+        indexElemTy);
     auto reduceDimAttr =
         rewriter.getIntegerAttr(rewriter.getI32Type(), reduceDim);
 
@@ -2515,6 +2558,10 @@ LogicalResult ConvertAtenOp<AtenArgmaxOp>::matchAndRewriteImpl(
     auto outTy =
         RankedTensorType::get(makeShapeLLVMCompatible(resShape), outputETy);
 
+    if (resTy.getElementType() == outputETy) {
+      rewriter.replaceOp(op, result);
+      return success();
+    }
     rewriter.replaceOpWithNewOp<arith::ExtSIOp>(
         op, getTypeConverter()->convertType(outTy), result);
 
@@ -6605,14 +6652,23 @@ public:
           self, dimAttr);
     }
 
-    // To handle ReduceMinDim indices, we apply ArgMaxOp on the negate
-    // of the input tensor, which will return indices of input's min values
+    // To handle ReduceMinDim indices, we apply ArgMaxOp on an order-reversed
+    // copy of the input tensor, which will return indices of input's min
+    // values. For integers use ~x (== -x - 1), since -x overflows at INT_MIN.
     Value argMaxOp;
     if constexpr (std::is_same<AtenOpT, AtenMinDimOp>()) {
-      Value negateOp =
-          tosa::NegateOp::create(rewriter, op->getLoc(), selfType, self);
+      Value reversed;
+      if (selfElemType.isInteger(1))
+        reversed =
+            tosa::LogicalNotOp::create(rewriter, op->getLoc(), selfType, self);
+      else if (selfElemType.isInteger())
+        reversed =
+            tosa::BitwiseNotOp::create(rewriter, op->getLoc(), selfType, self);
+      else
+        reversed =
+            tosa::NegateOp::create(rewriter, op->getLoc(), selfType, self);
       Value argInput =
-          tosa::legalizeArgMaxInputType(rewriter, op.getOperation(), negateOp);
+          tosa::legalizeArgMaxInputType(rewriter, op.getOperation(), reversed);
 
       // Use default NaN Propagation mode "PROPAGATE" for tosa.argmax
       argMaxOp = tosa::ArgMaxOp::create(
@@ -8743,10 +8799,9 @@ LogicalResult ConvertAtenOp<AtenToDtypeOp>::matchAndRewriteImpl(
       resultTy.getElementType().getIntOrFloatBitWidth() >= 32)
     return rewriter.notifyMatchFailure(
         op, "unimplemented: float to unsigned integer of 32 or more bits");
-  Value result =
-      tosa::tosaCastTensorToType(rewriter, adaptor.getSelf(), resultTy,
-                                 selfUnsigned, resultUnsigned)
-          .value();
+  Value result = tosa::tosaCastTensorToType(rewriter, adaptor.getSelf(),
+                                            resultTy, selfUnsigned)
+                     .value();
 
   rewriter.replaceOp(op, result);
   return success();
@@ -8778,7 +8833,8 @@ public:
           op, "Only floating-point or integer datatype legalization supported");
 
     Value otherTensor;
-    if constexpr (std::is_same<AtenOpT, AtenRemainderScalarOp>()) {
+    if constexpr (std::is_same_v<AtenOpT, AtenRemainderScalarOp> ||
+                  std::is_same_v<AtenOpT, AtenFmodScalarOp>) {
       Value other = op.getOther();
       if (failed(torchScalarToTosaTensor(rewriter, op, other, otherTensor,
                                          outElemTy, {})))
@@ -8826,15 +8882,9 @@ public:
       if (isa<mlir::FloatType>(outElemTy)) {
         divTensor = truncFloatDiv(rewriter, op, outType, self, otherTensor);
       } else {
-        // TOSA IntDiv requires inputs to be i32
-        auto i32Type = RankedTensorType::get(outType.getShape(),
-                                             rewriter.getIntegerType(32));
-        self = tosa::tosaCastTensorToType(rewriter, self, i32Type).value();
-        otherTensor =
-            tosa::tosaCastTensorToType(rewriter, otherTensor, i32Type).value();
-
-        auto intDivTensor = tosa::IntDivOp::create(rewriter, op->getLoc(),
-                                                   i32Type, self, otherTensor);
+        auto computeType = getIntDivComputeType(outType, rewriter);
+        auto intDivTensor = tosa::createBinaryOpAndCast<tosa::IntDivOp>(
+            rewriter, op, computeType, self, otherTensor);
 
         divTensor =
             tosa::tosaCastTensorToType(rewriter, intDivTensor, outType).value();
@@ -13810,8 +13860,15 @@ static FailureOr<Value> emitQuantizeBody(ConversionPatternRewriter &rewriter,
       tosa::NanPropagationModeAttr::get(rewriter.getContext(),
                                         tosa::NanPropagationMode::PROPAGATE));
 
-  // Cast to the destination integer type
-  return tosa::CastOp::create(rewriter, loc, resultTy, clamped).getResult();
+  // Cast to the destination integer type. tosa.cast from float saturates to
+  // the signed range, which would clip an unsigned range such as [0, 255] at
+  // 127, so convert through i32 first; the narrowing cast keeps the low bits.
+  Value castSrc = clamped;
+  unsigned width = resultTy.getElementType().getIntOrFloatBitWidth();
+  if (width < 32 && maxInt > APInt::getSignedMaxValue(width).getSExtValue())
+    castSrc = tosa::CastOp::create(
+        rewriter, loc, resultTy.clone(rewriter.getI32Type()), clamped);
+  return tosa::CastOp::create(rewriter, loc, resultTy, castSrc).getResult();
 }
 
 // Legalization for aten.quantize_per_tensor

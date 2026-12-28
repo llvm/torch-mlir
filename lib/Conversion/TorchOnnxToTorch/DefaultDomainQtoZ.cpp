@@ -259,6 +259,130 @@ Value createScalarSublist(
 }
 } // namespace
 
+// Maps a Scan axis attribute to a non-negative dim of `type`. Axis 0 needs no
+// rank, so unranked scan inputs keep working with the default axes.
+static FailureOr<int64_t> normalizeScanAxis(int64_t axis, Type type) {
+  auto tensorTy = dyn_cast<Torch::ValueTensorType>(type);
+  if (!tensorTy)
+    return failure();
+  if (!tensorTy.hasSizes()) {
+    if (axis != 0)
+      return failure();
+    return axis;
+  }
+  int64_t rank = tensorTy.getSizes().size();
+  axis = Torch::toPositiveDim(axis, rank);
+  if (!Torch::isValidDim(axis, rank))
+    return failure();
+  return axis;
+}
+
+namespace {
+struct ScanAxesAndDirections {
+  SmallVector<int64_t> inAxes, inDirs, outAxes, outDirs;
+};
+} // namespace
+
+// Torch has no scalar type for some ONNX element types (e.g. uint16, uint64,
+// int4, string), and building a buffer of one of them would abort.
+static bool isSupportedScanOutputDtype(Type dtype) {
+  if (auto intTy = dyn_cast<IntegerType>(dtype)) {
+    unsigned width = intTy.getWidth();
+    if (intTy.isUnsigned())
+      return width == 8 || width == 32;
+    if (intTy.isSignless())
+      return width == 1;
+    return llvm::is_contained({8u, 16u, 32u, 64u}, width);
+  }
+  return isa<FloatType, ComplexType>(dtype);
+}
+
+// A scan output buffer can be built only if its dtype and sizes are known; a
+// dynamic size is allowed only on the scan axis, where the trip count fills it.
+static bool hasBuildableScanOutputShape(Type type, int64_t outAxis) {
+  auto outTy = cast<Torch::ValueTensorType>(type);
+  if (!outTy.hasDtype() || !outTy.hasSizes() ||
+      !isSupportedScanOutputDtype(outTy.getDtype()))
+    return false;
+  for (auto [dim, size] : llvm::enumerate(outTy.getSizes()))
+    if (size == Torch::kUnknownSize && static_cast<int64_t>(dim) != outAxis)
+      return false;
+  return true;
+}
+
+// Reads scan_input_axes, scan_input_directions, scan_output_axes and
+// scan_output_directions (all default to 0). Input axes are relative to each
+// scan input and output axes to each stacked scan output. Also fails if a
+// scan output buffer cannot be built.
+static FailureOr<ScanAxesAndDirections>
+getScanAxesAndDirections(OpBinder binder, ArrayRef<Value> scanInputs,
+                         ArrayRef<Type> scanOutTypes) {
+  ScanAxesAndDirections attrs;
+  SmallVector<int64_t> inZeros(scanInputs.size(), 0);
+  SmallVector<int64_t> outZeros(scanOutTypes.size(), 0);
+  if (binder.s64IntegerArrayAttr(attrs.inAxes, "scan_input_axes", inZeros) ||
+      binder.s64IntegerArrayAttr(attrs.inDirs, "scan_input_directions",
+                                 inZeros) ||
+      binder.s64IntegerArrayAttr(attrs.outAxes, "scan_output_axes", outZeros) ||
+      binder.s64IntegerArrayAttr(attrs.outDirs, "scan_output_directions",
+                                 outZeros))
+    return failure();
+  if (attrs.inAxes.size() != scanInputs.size() ||
+      attrs.inDirs.size() != scanInputs.size() ||
+      attrs.outAxes.size() != scanOutTypes.size() ||
+      attrs.outDirs.size() != scanOutTypes.size())
+    return failure();
+
+  auto isDirection = [](int64_t d) { return d == 0 || d == 1; };
+  if (!llvm::all_of(attrs.inDirs, isDirection) ||
+      !llvm::all_of(attrs.outDirs, isDirection))
+    return failure();
+
+  for (auto [axis, input] : llvm::zip_equal(attrs.inAxes, scanInputs)) {
+    FailureOr<int64_t> normalized = normalizeScanAxis(axis, input.getType());
+    if (failed(normalized))
+      return failure();
+    axis = *normalized;
+  }
+  for (auto [axis, type] : llvm::zip_equal(attrs.outAxes, scanOutTypes)) {
+    FailureOr<int64_t> normalized = normalizeScanAxis(axis, type);
+    if (failed(normalized) || !hasBuildableScanOutputShape(type, *normalized))
+      return failure();
+    axis = *normalized;
+  }
+  return attrs;
+}
+
+// Index of the slice to read or write at iteration `loopInd`: forward scans
+// use loopInd, reversed scans use (len - 1) - loopInd.
+static Value getScanIndex(ConversionPatternRewriter &rewriter, Location loc,
+                          Value loopInd, Value lenMinusOne, bool reversed) {
+  if (!reversed)
+    return loopInd;
+  return Torch::AtenSubIntOp::create(rewriter, loc, lenMinusOne, loopInd);
+}
+
+// Builds the buffer a scan output is stacked into. Static dims stay constant;
+// the dynamic scan-axis dim, if any, takes the trip count. The shape was
+// checked by hasBuildableScanOutputShape.
+static Value createScanOutputInit(ConversionPatternRewriter &rewriter,
+                                  Location loc, Type type, Value tripCount,
+                                  Value fillValue) {
+  auto outTy = cast<Torch::ValueTensorType>(type);
+  SmallVector<Value> dims;
+  for (int64_t size : outTy.getSizes()) {
+    if (size == Torch::kUnknownSize)
+      dims.push_back(tripCount);
+    else
+      dims.push_back(Torch::ConstantIntOp::create(
+          rewriter, loc, rewriter.getI64IntegerAttr(size)));
+  }
+  Value sizeList = Torch::PrimListConstructOp::create(
+      rewriter, loc,
+      Torch::ListType::get(Torch::IntType::get(rewriter.getContext())), dims);
+  return Torch::createInitTensor(rewriter, loc, outTy, fillValue, sizeList);
+}
+
 void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
     OnnxCustomOpConversionPattern &patterns,
     const OnnxTorchToTorchOptions &options) {
@@ -2789,18 +2913,33 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             cstLargest, cstSorted);
         return success();
       });
-  patterns.onOp("Sign", 9,
-                [](OpBinder binder, ConversionPatternRewriter &rewriter) {
-                  Torch::ValueTensorType resultType;
-                  Value operand;
-                  if (binder.tensorOperand(operand) ||
-                      binder.tensorResultType(resultType))
-                    return failure();
+  patterns.onOp(
+      "Sign", 9, [](OpBinder binder, ConversionPatternRewriter &rewriter) {
+        Torch::ValueTensorType resultType;
+        Value operand;
+        if (binder.tensorOperand(operand) ||
+            binder.tensorResultType(resultType))
+          return failure();
 
-                  rewriter.replaceOpWithNewOp<Torch::AtenSignOp>(
-                      binder.op, resultType, operand);
-                  return success();
-                });
+        if (!isa_and_present<mlir::FloatType>(resultType.getOptionalDtype())) {
+          rewriter.replaceOpWithNewOp<Torch::AtenSignOp>(binder.op, resultType,
+                                                         operand);
+          return success();
+        }
+
+        // ONNX Sign returns NaN for a NaN input, while aten.sign returns 0, so
+        // pass NaN elements through unchanged.
+        Location loc = binder.getLoc();
+        auto boolType = rewriter.getType<Torch::ValueTensorType>(
+            resultType.getOptionalSizes(), rewriter.getI1Type());
+        Value isNan =
+            Torch::AtenIsnanOp::create(rewriter, loc, boolType, operand);
+        Value sign =
+            Torch::AtenSignOp::create(rewriter, loc, resultType, operand);
+        rewriter.replaceOpWithNewOp<Torch::AtenWhereSelfOp>(
+            binder.op, resultType, isNan, operand, sign);
+        return success();
+      });
   patterns.onOp(
       "Softplus", 1, [](OpBinder binder, ConversionPatternRewriter &rewriter) {
         Torch::ValueTensorType resultType;
@@ -3193,11 +3332,22 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             channelDim,
         };
 
-        Value inputTensor = operands[0];
+        if (operands.size() < 3 || operands.size() > 4)
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "expected 3 or 4 Resize inputs");
+        Value inputTensor;
+        if (binder.tensorOperandAtIndex(inputTensor, 0))
+          return failure();
         auto inputTensorType =
             cast<Torch::BaseTensorType>(inputTensor.getType());
         auto sizesOfInputTensor = inputTensorType.getSizes();
         auto sizesOfOutputTensor = outputTensorType.getSizes();
+        auto rankOfInputTensor = sizesOfInputTensor.size();
+        if (rankOfInputTensor < 3 ||
+            sizesOfOutputTensor.size() != rankOfInputTensor)
+          return rewriter.notifyMatchFailure(
+              binder.op,
+              "expected matching Resize input and output ranks of at least 3");
 
         auto unknownSize = Torch::kUnknownSize;
 
@@ -3258,6 +3408,38 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
                          "attribute for resize");
         }
 
+        // A trailing sizes input can be omitted or represented by None.
+        bool hasSizes = operands.size() == 4 &&
+                        !isa<Torch::NoneType>(operands[3].getType());
+        bool hasScales = !isa<Torch::NoneType>(operands[2].getType());
+        if (!hasSizes && !hasScales)
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "expected scales or sizes");
+
+        // Opset 11 uses an empty scales tensor with sizes. Its length may
+        // be unknown at compile time, so only reject a known non-empty vector.
+        if (hasSizes && hasScales) {
+          auto type = dyn_cast<Torch::BaseTensorType>(operands[2].getType());
+          if (!type || (type.hasSizes() && type.getSizes().size() != 1))
+            return rewriter.notifyMatchFailure(binder.op,
+                                               "expected a scales vector");
+          if (type.hasSizes() && type.getSizes()[0] > 0)
+            return rewriter.notifyMatchFailure(
+                binder.op, "expected only one of scales and sizes");
+        }
+
+        // The selected vector has one element per input dimension, so its
+        // length must be known and equal to the input rank.
+        Value resizeInput = hasSizes ? operands[3] : operands[2];
+        auto vectorType =
+            dyn_cast<Torch::BaseTensorType>(resizeInput.getType());
+        if (!vectorType || !vectorType.hasSizes() || !vectorType.hasDtype() ||
+            vectorType.getSizes().size() != 1 ||
+            vectorType.getSizes()[0] != static_cast<int64_t>(rankOfInputTensor))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected scales/sizes to be 1-D tensors with one "
+                         "element per input dimension");
+
         auto loc = binder.getLoc();
 
         Value cstFalse = Torch::ConstantBoolOp::create(rewriter, loc, false);
@@ -3272,8 +3454,6 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             modeStr = modeStr + "_" + coordTfMode;
           modeStrValue = Torch::ConstantStrOp::create(rewriter, loc, modeStr);
         }
-
-        auto rankOfInputTensor = sizesOfInputTensor.size();
 
         // supported modes:
         // bilinear (half_pixel), bilinear with align_corners,
@@ -3312,8 +3492,6 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           modeStrValue = Torch::ConstantStrOp::create(rewriter, loc, modeStr);
         }
 
-        auto numberOfOperands = operands.size();
-
         Type boolType = rewriter.getType<Torch::BoolType>();
 
         int64_t assumedForemostSpatialDim = 1 + nonResizableDims.back();
@@ -3323,8 +3501,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
 
         Value noneVal = Torch::ConstantNoneOp::create(rewriter, loc);
 
-        if (numberOfOperands == 3) {
-          Value proposedScaleFactors = operands[2];
+        if (!hasSizes) {
+          Value proposedScaleFactors = resizeInput;
 
           Value scaleIdentity = Torch::ConstantFloatOp::create(
               rewriter, loc, rewriter.getF64FloatAttr(1.0));
@@ -3350,8 +3528,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           supportedScaleFactors = createScalarSublist(
               loc, proposedScaleFactors, assumedForemostSpatialDim, rewriter);
           supportedSizes = noneVal;
-        } else if (numberOfOperands == 4) {
-          Value proposedSizes = operands[3];
+        } else {
+          Value proposedSizes = resizeInput;
 
           // run-time target size check for dynamic sizes
           for (auto &eachDimAsInt : nonResizableDims) {
@@ -3380,8 +3558,7 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           supportedScaleFactors = noneVal;
           supportedSizes = createScalarSublist(
               loc, proposedSizes, assumedForemostSpatialDim, rewriter);
-        } else
-          return rewriter.notifyMatchFailure(binder.op, "unknown scaling mode");
+        }
 
         rewriter
             .replaceOpWithNewOp<Torch::Aten__InterpolateSizeListScaleListOp>(
@@ -5106,32 +5283,70 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
                                              "Failed getting LoopBody Region");
         }
 
+        if (numScanInputs < 1 ||
+            numScanInputs > static_cast<int64_t>(operands.size())) {
+          return rewriter.notifyMatchFailure(
+              binder.op, "num_scan_inputs must be in [1, #operands]");
+        }
         int64_t numInits = operands.size() - numScanInputs;
+        if (static_cast<int64_t>(resultTypes.size()) < numInits) {
+          return rewriter.notifyMatchFailure(
+              binder.op, "Expects a result for every state variable");
+        }
+        if (!loopBodyIn->hasOneBlock() ||
+            !loopBodyIn->front().mightHaveTerminator()) {
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "Expects a one-block Scan body");
+        }
+        Block &bodyBlock = loopBodyIn->front();
+        Operation *bodyYield = bodyBlock.getTerminator();
+        if (bodyBlock.getNumArguments() != operands.size() ||
+            bodyYield->getNumOperands() != resultTypes.size() ||
+            !llvm::all_of(bodyYield->getOperandTypes(),
+                          llvm::IsaPred<Torch::ValueTensorType>)) {
+          return rewriter.notifyMatchFailure(
+              binder.op, "Body signature does not match the Scan op");
+        }
         SmallVector<Value> initVals(operands.begin(),
                                     operands.begin() + numInits);
         SmallVector<Value> scanInputs(operands.begin() + numInits,
                                       operands.end());
-        if (scanInputs.size() < 1) {
-          return rewriter.notifyMatchFailure(binder.op,
-                                             "Expects at least one scan input");
+        SmallVector<Type> scanOutTypes(resultTypes.begin() + numInits,
+                                       resultTypes.end());
+        FailureOr<ScanAxesAndDirections> scanAttrs =
+            getScanAxesAndDirections(binder, scanInputs, scanOutTypes);
+        if (failed(scanAttrs)) {
+          return rewriter.notifyMatchFailure(
+              binder.op,
+              "Invalid scan axes or directions, or unbuildable scan output");
         }
 
         Value constZero = Torch::ConstantIntOp::create(
             rewriter, loc, rewriter.getI64IntegerAttr(0));
         Value constOne = Torch::ConstantIntOp::create(
             rewriter, loc, rewriter.getI64IntegerAttr(1));
-        SmallVector<Type> scanOutTypes;
-        for (unsigned i = numInits; i < resultTypes.size(); i++) {
-          auto scanOutTy = cast<Torch::ValueTensorType>(resultTypes[i]);
-          Value sizeList =
-              createConstantIntList(binder, rewriter, scanOutTy.getSizes());
-          initVals.push_back(Torch::createInitTensor(rewriter, loc, scanOutTy,
-                                                     constZero, sizeList));
-          scanOutTypes.push_back(resultTypes[i]);
-        }
-        // Create torch.prim.Loop op.
+        auto getIntConst = [&](int64_t v) -> Value {
+          if (v == 0)
+            return constZero;
+          if (v == 1)
+            return constOne;
+          return Torch::ConstantIntOp::create(rewriter, loc,
+                                              rewriter.getI64IntegerAttr(v));
+        };
+        // ONNX requires all scan inputs to have the same length on their scan
+        // axes, so the first one sets the trip count.
         Value maxTripCount = Torch::AtenSizeIntOp::create(
-            rewriter, loc, scanInputs[0], constZero);
+            rewriter, loc, scanInputs[0], getIntConst(scanAttrs->inAxes[0]));
+        // len - 1, needed only to index reversed scan inputs or outputs.
+        Value lenMinusOne;
+        if (llvm::is_contained(scanAttrs->inDirs, 1) ||
+            llvm::is_contained(scanAttrs->outDirs, 1))
+          lenMinusOne = Torch::AtenSubIntOp::create(rewriter, loc, maxTripCount,
+                                                    constOne);
+        for (Type type : scanOutTypes)
+          initVals.push_back(createScanOutputInit(rewriter, loc, type,
+                                                  maxTripCount, constZero));
+        // Create torch.prim.Loop op.
         auto constBoolTrue = Torch::ConstantBoolOp::create(
             rewriter, binder.getLoc(), rewriter.getBoolAttr(true));
         auto primLoop = Torch::PrimLoopOp::create(
@@ -5151,9 +5366,11 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         for (unsigned i = 0; i < numScanInputs; i++) {
           auto loopBlockArg =
               primLoop.getRegion().getArgument(numInits + 1 + i);
+          Value index = getScanIndex(rewriter, loc, loopInd, lenMinusOne,
+                                     scanAttrs->inDirs[i] == 1);
           Value extract = Torch::AtenSelectIntOp::create(
-              rewriter, loc, loopBlockArg.getType(), scanInputs[i], constZero,
-              loopInd);
+              rewriter, loc, loopBlockArg.getType(), scanInputs[i],
+              getIntConst(scanAttrs->inAxes[i]), index);
           loopBlockArg.replaceAllUsesWith(extract);
         }
         primLoop.getRegion().front().eraseArguments(numInits + 1,
@@ -5175,14 +5392,18 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         for (unsigned i = 0; i < scanOutSlices.size(); i++) {
           Value self = BlockArgument::Value(
               primLoop.getRegion().getArgument(numInits + 1 + i));
+          Value outAxis = getIntConst(scanAttrs->outAxes[i]);
           FailureOr<Value> src = Torch::unsqueezeTensor(
-              rewriter, binder.op, scanOutSlices[i], constZero);
+              rewriter, binder.op, scanOutSlices[i], outAxis);
           if (failed(src))
             return failure();
+          Value start = getScanIndex(rewriter, loc, loopInd, lenMinusOne,
+                                     scanAttrs->outDirs[i] == 1);
+          Value end =
+              Torch::AtenAddIntOp::create(rewriter, loc, start, constOne);
           Value scanOut = Torch::AtenSliceScatterOp::create(
-              rewriter, loc, scanOutTypes[i], self, src.value(), constZero,
-              /*start=*/loopInd,
-              /*end=*/loopInd, constOne);
+              rewriter, loc, scanOutTypes[i], self, src.value(), outAxis, start,
+              end, constOne);
           resTerminatorOperands.push_back(scanOut);
         }
 
