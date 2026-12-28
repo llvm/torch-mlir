@@ -773,6 +773,8 @@ static Value createLinalgPayloadCalculationForElementwiseOp(
   if (isa<AtenAbsOp>(op)) {
     if (isa<IntegerType>(payloadArgs[0].getType()))
       return math::AbsIOp::create(b, loc, payloadArgs[0]);
+    if (isa<ComplexType>(payloadArgs[0].getType()))
+      return complex::AbsOp::create(b, loc, payloadArgs[0]);
     return math::AbsFOp::create(b, loc, payloadArgs[0]);
   }
   if (isa<AtenIsinfOp>(op)) {

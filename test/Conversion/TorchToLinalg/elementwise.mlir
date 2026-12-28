@@ -21,6 +21,26 @@ func.func @elementwise$unary(%arg0: !torch.vtensor<[],f32>) -> !torch.vtensor<[]
 
 // -----
 
+// CHECK-LABEL: func.func @torch.aten.abs$complex64(
+// CHECK: %[[ABS:.*]] = complex.abs %{{.*}} : complex<f32>
+// CHECK: linalg.yield %[[ABS]] : f32
+func.func @torch.aten.abs$complex64(%arg0: !torch.vtensor<[2],complex<f32>>) -> !torch.vtensor<[2],f32> {
+  %0 = torch.aten.abs %arg0 : !torch.vtensor<[2],complex<f32>> -> !torch.vtensor<[2],f32>
+  return %0 : !torch.vtensor<[2],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.abs$complex128(
+// CHECK: %[[ABS:.*]] = complex.abs %{{.*}} : complex<f64>
+// CHECK: linalg.yield %[[ABS]] : f64
+func.func @torch.aten.abs$complex128(%arg0: !torch.vtensor<[?],complex<f64>>) -> !torch.vtensor<[?],f64> {
+  %0 = torch.aten.abs %arg0 : !torch.vtensor<[?],complex<f64>> -> !torch.vtensor<[?],f64>
+  return %0 : !torch.vtensor<[?],f64>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @elementwise$binary(
 // CHECK-SAME:                             %[[ARG0:.*]]: !torch.vtensor<[?,?],f32>,
 // CHECK-SAME:                             %[[ARG1:.*]]: !torch.vtensor<[?],f32>) -> !torch.vtensor<[?,?],f32> {
