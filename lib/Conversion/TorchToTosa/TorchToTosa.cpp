@@ -9042,12 +9042,10 @@ public:
   // - effWindow = dilation*(kernelDim - 1) + 1
   // - dimSize = inputDim + padBefore + padAfter - effWindow
   // - If rem = dimSize % stride == 0 => out = dimSize/stride + 1
-  // - Else if ceilMode:
-  //     * Grow padAfter by (stride - rem) if it doesn't exceed
-  //       the per-side cap (kernelDim - 1).
-  //     * If growth is not possible, reduce by 'rem' if either padAfter
-  //       or padBefore has enough room (prefer padAfter).
-  // - Else (floor mode):
+  // - Else if ceilMode and padAfter + (stride - rem) <= kernelDim - 1:
+  //   grow padAfter by (stride - rem).
+  // - Otherwise trim the remainder at the trailing end (padBefore is never
+  //   changed):
   //     * If rem <= padAfter: reduce padAfter by rem (no slicing).
   //     * Else: model tail slicing by (rem - padAfter) and set padAfter = 0.
   static std::tuple<int64_t, int64_t, int64_t>
@@ -9064,45 +9062,26 @@ public:
       dimSize = 0;
 
     int64_t rem = dimSize % stride;
+    // In ceil_mode, grow the trailing pad to cover the partial window when
+    // that fits under the TOSA cap. Otherwise the partial window would start
+    // inside the trailing pad, which PyTorch drops, so treat it as floor mode.
+    if (rem != 0 && ceilMode) {
+      const int64_t grow = stride - rem;
+      if ((kernelDim - 1) - padAfter >= grow) {
+        padAfter += grow;
+        dimSize += grow;
+        rem = 0;
+      }
+    }
+    // Trim any remainder at the trailing end only: changing padBefore would
+    // shift every window.
     if (rem != 0) {
-      if (ceilMode) {
-        const int64_t grow = stride - rem;
-        const int64_t capAfter = (kernelDim - 1) - padAfter;
-        if (capAfter >= grow) {
-          padAfter += grow;
-          dimSize += grow;
-        } else {
-          if (rem <= padAfter) {
-            padAfter -= rem;
-            dimSize -= rem;
-          } else if (rem <= padBefore) {
-            padBefore -= rem;
-            dimSize -= rem;
-          } else {
-            if (capAfter > 0) {
-              padAfter += capAfter;
-              dimSize += capAfter;
-              rem = dimSize % stride;
-            }
-            if (rem != 0) {
-              if (rem <= padAfter) {
-                padAfter -= rem;
-                dimSize -= rem;
-              } else if (rem <= padBefore) {
-                padBefore -= rem;
-                dimSize -= rem;
-              }
-            }
-          }
-        }
+      if (rem <= padAfter) {
+        padAfter -= rem;
+        dimSize -= rem;
       } else {
-        if (rem <= padAfter) {
-          padAfter -= rem;
-          dimSize -= rem;
-        } else {
-          dimSize -= (rem - padAfter);
-          padAfter = 0;
-        }
+        dimSize -= (rem - padAfter);
+        padAfter = 0;
       }
     }
 
@@ -9381,11 +9360,13 @@ getOutputTypeAndPadForNonAdaptivePoolingOp(
       pad};
 }
 
-// Fits the padding of a count_include_pad pooling axis to the unpadded input,
-// so a ceil_mode window that would start inside the trailing pad is dropped.
-// On return, `before`/`after` hold the padding to materialize in the tensor
-// (counted by the divisor). Returns the extra ceil_mode overhang, which stays
-// as TOSA op padding and is not counted.
+// Fits the padding of a count_include_pad pooling axis to the windows that
+// actually run on the unpadded input: trailing pad that no window reaches is
+// trimmed (in either mode), and in ceil_mode a window that would start inside
+// the trailing pad is dropped. On return, `before`/`after` hold the padding to
+// materialize in the tensor (counted by the divisor); the leading pad is never
+// changed. Returns the extra ceil_mode overhang, which stays as TOSA op padding
+// and is not counted.
 template <typename AtenOpT, typename tosaOp>
 static int64_t fitCountedPoolPads(int64_t inputDim, int64_t kernelDim,
                                   int64_t stride, int64_t dilation,
@@ -9394,7 +9375,6 @@ static int64_t fitCountedPoolPads(int64_t inputDim, int64_t kernelDim,
   auto fitted = ConvertAtenPoolingBaseOp<AtenOpT, tosaOp>::getOutputDimAndPad(
       inputDim, kernelDim, stride, before, after, dilation, ceilMode);
   int64_t fitAfter = std::get<2>(fitted);
-  before = std::get<1>(fitted);
   int64_t extra = std::max<int64_t>(fitAfter - after, 0);
   after = std::min(after, fitAfter);
   return extra;
@@ -9510,6 +9490,15 @@ static LogicalResult getOutputTypeAndPoolingParameters(
     return rewriter.notifyMatchFailure(
         op, "only support constant bool ceil_mode for pooling op");
 
+  // The ceil_mode window count needs static spatial dims, unless the stride
+  // is 1, where ceil and floor agree.
+  for (int64_t i = 0; i < 2; ++i)
+    if (ceilMode && strideInts[i] != 1 &&
+        ShapedType::isDynamic(inputTy.getDimSize(inputRank - 2 + i)))
+      return rewriter.notifyMatchFailure(
+          op, "ceil_mode with a dynamic spatial dim and stride > 1 is "
+              "unsupported");
+
   // Expand dilation (1D -> 2D) to match TOSA’s 2D pooling.
   expandPoolParams(op, dilationArray, 1);
 
@@ -9536,6 +9525,11 @@ static LogicalResult getOutputTypeAndPoolingParameters(
       int64_t extraPadW = fitCountedPoolPads<AtenOpT, tosaOp>(
           inputTy.getShape()[inputRank - 1], kernelSizeInts[1], strideInts[1],
           dilationArray[1], ceilMode, padWBefore, padWAfter);
+      // fitCountedPoolPads already fixed which windows run, so size the padded
+      // tensor (and its trailing slice, which also reads ceilMode) in floor
+      // mode: in ceil mode the materialized trailing pad looks like input, and
+      // a window starting in it could be added back.
+      ceilMode = false;
 
       // Remember the spatial padding so we can emit an NHWC tosa.pad right
       // after the transpose.

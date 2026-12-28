@@ -404,3 +404,103 @@ func.func @torch.aten.avg_pool1d$ceil_partial_window(%arg0: !torch.vtensor<[1,1,
   %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %true, %false : !torch.vtensor<[1,1,8],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,3],f32>
   return %3 : !torch.vtensor<[1,1,3],f32>
 }
+
+// -----
+
+// ceil_mode adds no window: (7 + 2 - 3) is divisible by 2.
+// CHECK-LABEL:   func.func @torch.aten.avg_pool2d$ceil_padded_no_partial_window(
+// CHECK:           stablehlo.reduce_window{{.*}}padding = dense<{{\[\[}}0, 0], [0, 0], [1, 1], [1, 1]]>
+// CHECK:           }) : (tensor<1x1x7x7xf32>, tensor<f32>) -> tensor<1x1x4x4xf32>
+func.func @torch.aten.avg_pool2d$ceil_padded_no_partial_window(%arg0: !torch.vtensor<[1,1,7,7],f32>) -> !torch.vtensor<[1,1,4,4],f32> {
+  %int3 = torch.constant.int 3
+  %int2 = torch.constant.int 2
+  %int1 = torch.constant.int 1
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int3, %int3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %true, %false, %none : !torch.vtensor<[1,1,7,7],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,4,4],f32>
+  return %3 : !torch.vtensor<[1,1,4,4],f32>
+}
+
+// -----
+
+// With stride 1, ceil_mode never adds a window, so dynamic dims are fine.
+// CHECK-LABEL:   func.func @torch.aten.avg_pool2d$ceil_dynamic_stride1(
+// CHECK-NOT:       torch.aten.avg_pool2d
+// CHECK:           stablehlo.reduce_window
+func.func @torch.aten.avg_pool2d$ceil_dynamic_stride1(%arg0: !torch.vtensor<[1,1,?,?],f32>) -> !torch.vtensor<[1,1,?,?],f32> {
+  %int3 = torch.constant.int 3
+  %int1 = torch.constant.int 1
+  %int0 = torch.constant.int 0
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int3, %int3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %true, %false, %none : !torch.vtensor<[1,1,?,?],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,?,?],f32>
+  return %3 : !torch.vtensor<[1,1,?,?],f32>
+}
+
+// -----
+
+// With a dynamic dim and stride > 1, whether ceil_mode adds a window is
+// unknown, so the op is not lowered.
+func.func @torch.aten.avg_pool2d$ceil_dynamic_stride2(%arg0: !torch.vtensor<[1,1,?,?],f32>) -> !torch.vtensor<[1,1,?,?],f32> {
+  %int3 = torch.constant.int 3
+  %int2 = torch.constant.int 2
+  %int0 = torch.constant.int 0
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int3, %int3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.avg_pool2d'}}
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %true, %false, %none : !torch.vtensor<[1,1,?,?],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,?,?],f32>
+  return %3 : !torch.vtensor<[1,1,?,?],f32>
+}
+
+// -----
+
+// ceil_mode would add a window starting at 5, inside the trailing pad, which
+// PyTorch drops, so the floor-mode windows are exact.
+// CHECK-LABEL:   func.func @torch.aten.avg_pool2d$ceil_window_in_trailing_pad(
+// CHECK:           stablehlo.reduce_window{{.*}}padding = dense<{{\[\[}}0, 0], [0, 0], [1, 1], [1, 1]]>
+// CHECK:           }) : (tensor<1x1x5x5xf32>, tensor<f32>) -> tensor<1x1x2x2xf32>
+func.func @torch.aten.avg_pool2d$ceil_window_in_trailing_pad(%arg0: !torch.vtensor<[1,1,5,5],f32>) -> !torch.vtensor<[1,1,2,2],f32> {
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %int1 = torch.constant.int 1
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int3, %int3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %true, %false, %none : !torch.vtensor<[1,1,5,5],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,2,2],f32>
+  return %3 : !torch.vtensor<[1,1,2,2],f32>
+}
+
+// -----
+
+// The check only needs the input shape, so a dynamic result type is fine.
+// CHECK-LABEL:   func.func @torch.aten.avg_pool2d$ceil_static_input_dynamic_result(
+// CHECK-NOT:       torch.aten.avg_pool2d
+// CHECK:           stablehlo.reduce_window
+func.func @torch.aten.avg_pool2d$ceil_static_input_dynamic_result(%arg0: !torch.vtensor<[1,1,7,7],f32>) -> !torch.vtensor<[1,1,?,?],f32> {
+  %int3 = torch.constant.int 3
+  %int2 = torch.constant.int 2
+  %int1 = torch.constant.int 1
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int3, %int3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %true, %false, %none : !torch.vtensor<[1,1,7,7],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,?,?],f32>
+  return %3 : !torch.vtensor<[1,1,?,?],f32>
+}

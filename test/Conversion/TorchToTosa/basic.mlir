@@ -8046,6 +8046,109 @@ func.func @torch.aten.avg_pool1d.count_include_pad_ceil_overhang(%arg0: !torch.v
 }
 
 // -----
+// A leading pad is kept in ceil_mode when the trailing remainder cannot be
+// absorbed by growing the trailing pad; the remainder is sliced off instead.
+// CHECK-LABEL:   func.func @torch.aten.avg_pool1d.count_include_pad_ceil_keeps_leading_pad(
+// CHECK:           %[[PAD_SHAPE:.*]] = tosa.const_shape values(dense<[0, 0, 1, 0, 0, 0, 0, 0]> : tensor<8xindex>) : () -> !tosa.shape<8>
+// CHECK:           %[[PAD:.*]] = tosa.pad %{{.*}}, %[[PAD_SHAPE]], %{{.*}} : (tensor<1x5x1x1xf32>, !tosa.shape<8>, tensor<1xf32>) -> tensor<1x6x1x1xf32>
+// CHECK:           %[[SLICE:.*]] = tosa.slice %[[PAD]], %{{.*}}, %{{.*}} : (tensor<1x6x1x1xf32>, !tosa.shape<4>, !tosa.shape<4>) -> tensor<1x5x1x1xf32>
+// CHECK:           tosa.avg_pool2d %[[SLICE]], %{{.*}}, %{{.*}} kernel([2, 1]) stride([3, 1]) pad([0, 0, 0, 0]) acc_type(f32) : (tensor<1x5x1x1xf32>, tensor<1xf32>, tensor<1xf32>) -> tensor<1x2x1x1xf32>
+func.func @torch.aten.avg_pool1d.count_include_pad_ceil_keeps_leading_pad(%arg0: !torch.vtensor<[1,1,5],f32>) -> !torch.vtensor<[1,1,2],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %0 = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %true, %true : !torch.vtensor<[1,1,5],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,2],f32>
+  return %3 : !torch.vtensor<[1,1,2],f32>
+}
+
+// -----
+// stride > kernel: the ceil_mode window that would start in the trailing pad
+// is dropped, and the padded tensor is sized in floor mode so it is not
+// added back.
+// CHECK-LABEL:   func.func @torch.aten.avg_pool1d.count_include_pad_ceil_stride_gt_kernel(
+// CHECK:           %[[PAD_SHAPE:.*]] = tosa.const_shape values(dense<[0, 0, 1, 0, 0, 0, 0, 0]> : tensor<8xindex>) : () -> !tosa.shape<8>
+// CHECK:           %[[PAD:.*]] = tosa.pad %{{.*}}, %[[PAD_SHAPE]], %{{.*}} : (tensor<1x5x1x1xf32>, !tosa.shape<8>, tensor<1xf32>) -> tensor<1x6x1x1xf32>
+// CHECK:           %[[SLICE:.*]] = tosa.slice %[[PAD]], %{{.*}}, %{{.*}} : (tensor<1x6x1x1xf32>, !tosa.shape<4>, !tosa.shape<4>) -> tensor<1x5x1x1xf32>
+// CHECK:           tosa.avg_pool2d %[[SLICE]], %{{.*}}, %{{.*}} kernel([2, 1]) stride([3, 1]) pad([0, 0, 0, 0]) acc_type(f32) : (tensor<1x5x1x1xf32>, tensor<1xf32>, tensor<1xf32>) -> tensor<1x2x1x1xf32>
+func.func @torch.aten.avg_pool1d.count_include_pad_ceil_stride_gt_kernel(%arg0: !torch.vtensor<[1,1,5],f32>) -> !torch.vtensor<[1,1,2],f32> {
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %0 = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %true, %true : !torch.vtensor<[1,1,5],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,2],f32>
+  return %3 : !torch.vtensor<[1,1,2],f32>
+}
+
+// -----
+// Without count_include_pad the leading pad stays TOSA op padding in ceil_mode.
+// CHECK-LABEL:   func.func @torch.aten.avg_pool1d.ceil_keeps_leading_pad(
+// CHECK:           %[[SLICE:.*]] = tosa.slice %{{.*}}, %{{.*}}, %{{.*}} : (tensor<1x5x1x1xf32>, !tosa.shape<4>, !tosa.shape<4>) -> tensor<1x4x1x1xf32>
+// CHECK:           tosa.avg_pool2d %[[SLICE]], %{{.*}}, %{{.*}} kernel([2, 1]) stride([3, 1]) pad([1, 0, 0, 0]) acc_type(f32) : (tensor<1x4x1x1xf32>, tensor<1xf32>, tensor<1xf32>) -> tensor<1x2x1x1xf32>
+func.func @torch.aten.avg_pool1d.ceil_keeps_leading_pad(%arg0: !torch.vtensor<[1,1,5],f32>) -> !torch.vtensor<[1,1,2],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %true, %false : !torch.vtensor<[1,1,5],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,2],f32>
+  return %3 : !torch.vtensor<[1,1,2],f32>
+}
+
+// -----
+// ceil_mode needs a static spatial dim unless the stride is 1.
+func.func @torch.aten.avg_pool1d.ceil_dynamic_dim(%arg0: !torch.vtensor<[1,1,?],f32>) -> !torch.vtensor<[1,1,?],f32> {
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %true = torch.constant.bool true
+  %0 = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.avg_pool1d' that was explicitly marked illegal}}
+  %2 = torch.aten.avg_pool1d %arg0, %0, %0, %1, %true, %true : !torch.vtensor<[1,1,?],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,?],f32>
+  return %2 : !torch.vtensor<[1,1,?],f32>
+}
+
+// -----
+func.func @torch.aten.max_pool2d.ceil_dynamic_dim(%arg0: !torch.vtensor<[1,1,?,4],f32>) -> !torch.vtensor<[1,1,?,2],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %true = torch.constant.bool true
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.max_pool2d' that was explicitly marked illegal}}
+  %3 = torch.aten.max_pool2d %arg0, %0, %0, %1, %2, %true : !torch.vtensor<[1,1,?,4],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,1,?,2],f32>
+  return %3 : !torch.vtensor<[1,1,?,2],f32>
+}
+
+// -----
+// CHECK-LABEL:   func.func @torch.aten.max_pool2d.ceil_dynamic_dim_stride1(
+// CHECK:           tosa.max_pool2d %{{.*}} kernel([2, 2]) stride([1, 1]) pad([0, 0, 0, 0]) : (tensor<1x?x4x1xf32>) -> tensor<1x?x3x1xf32>
+func.func @torch.aten.max_pool2d.ceil_dynamic_dim_stride1(%arg0: !torch.vtensor<[1,1,?,4],f32>) -> !torch.vtensor<[1,1,?,3],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %true = torch.constant.bool true
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.max_pool2d %arg0, %0, %2, %1, %2, %true : !torch.vtensor<[1,1,?,4],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,1,?,3],f32>
+  return %3 : !torch.vtensor<[1,1,?,3],f32>
+}
+
+// -----
 
 // CHECK-LABEL:   func.func @torch.aten.topk.decomposed_prefix_slice(
 // CHECK-SAME:      %[[ARG0:.*]]: !torch.vtensor<[5,10,5],f32>) -> (!torch.vtensor<[5,2,5],f32>, !torch.vtensor<[5,2,5],si64>) {
