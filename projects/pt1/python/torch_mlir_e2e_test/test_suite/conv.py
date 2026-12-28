@@ -2200,6 +2200,69 @@ def ConvolutionModule2DGroupedTranspose_basic(module, tu: TestUtils):
     module.forward(tu.rand(1, 2, 5, 7), tu.rand(2, 2, 3, 3), tu.rand(4))
 
 
+class ConvolutionModule2DDepthwiseTranspose(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 4, 5, 7], torch.float32, True),
+            ([4, 1, 3, 3], torch.float32, True),
+            ([4], torch.float32, True),
+        ]
+    )
+    def forward(self, inputVec, weight, bias):
+        return torch.ops.aten.convolution(
+            inputVec,
+            weight,
+            bias=bias,
+            stride=[2, 2],
+            padding=[1, 1],
+            dilation=[2, 2],
+            transposed=True,
+            output_padding=[0, 0],
+            groups=4,
+        )
+
+
+@register_test_case(module_factory=lambda: ConvolutionModule2DDepthwiseTranspose())
+def ConvolutionModule2DDepthwiseTranspose_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 4, 5, 7), tu.rand(4, 1, 3, 3), tu.rand(4))
+
+
+class ConvolutionModule1DDepthwiseTranspose(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 4, 6], torch.float32, True),
+            ([4, 1, 3], torch.float32, True),
+        ]
+    )
+    def forward(self, inputVec, weight):
+        return torch.ops.aten.convolution(
+            inputVec,
+            weight,
+            bias=None,
+            stride=[2],
+            padding=[1],
+            dilation=[1],
+            transposed=True,
+            output_padding=[1],
+            groups=4,
+        )
+
+
+@register_test_case(module_factory=lambda: ConvolutionModule1DDepthwiseTranspose())
+def ConvolutionModule1DDepthwiseTranspose_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 4, 6), tu.rand(4, 1, 3))
+
+
 class TransposedConv1dNegativePadding(torch.nn.Module):
     def __init__(self):
         super().__init__()

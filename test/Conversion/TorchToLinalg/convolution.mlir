@@ -271,3 +271,99 @@ func.func @tranConv2dDynamicKernel(%arg0: !torch.vtensor<[1,1,4,7],f32>, %arg1: 
   %4 = torch.aten.convolution %arg0, %arg1, %none, %0, %1, %2, %true, %3, %int1 : !torch.vtensor<[1,1,4,7],f32>, !torch.vtensor<[1,2,?,?],f32>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,2,?,?],f32>
   return %4 : !torch.vtensor<[1,2,?,?],f32>
 }
+
+// -----
+
+// CHECK-LABEL:   func.func @transposedDepthwiseConv2D(
+// CHECK:           %[[FLIPPED:.*]] = linalg.generic {{.*}} outs(%{{.*}} : tensor<4x1x1x3x3xf32>)
+// CHECK:           %[[INPUT:.*]] = tensor.insert_slice %{{.*}} into %{{.*}}[0, 0, 3, 3] [1, 4, 5, 7] [1, 1, 2, 2] : tensor<1x4x5x7xf32> into tensor<1x4x15x19xf32>
+// CHECK:           %[[WEIGHT:.*]] = tensor.collapse_shape %[[FLIPPED]] {{\[\[}}0, 1, 2], [3], [4]] : tensor<4x1x1x3x3xf32> into tensor<4x3x3xf32>
+// CHECK:           linalg.depthwise_conv_2d_nchw_chw {dilations = dense<2> : vector<2xi64>, strides = dense<1> : vector<2xi64>} ins(%[[INPUT]], %[[WEIGHT]] : tensor<1x4x15x19xf32>, tensor<4x3x3xf32>) outs(%{{.*}} : tensor<1x4x11x15xf32>)
+func.func @transposedDepthwiseConv2D(%arg0: !torch.vtensor<[1,4,5,7],f32>, %arg1: !torch.vtensor<[4,1,3,3],f32>) -> !torch.vtensor<[1,4,11,15],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int4 = torch.constant.int 4
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %4 = torch.aten.convolution %arg0, %arg1, %none, %0, %1, %2, %true, %3, %int4 : !torch.vtensor<[1,4,5,7],f32>, !torch.vtensor<[4,1,3,3],f32>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,4,11,15],f32>
+  return %4 : !torch.vtensor<[1,4,11,15],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @transposedDepthwiseConv1D(
+// CHECK:           %[[FLIPPED:.*]] = linalg.generic {{.*}} outs(%{{.*}} : tensor<4x1x1x3x1xf32>)
+// CHECK:           %[[INPUT:.*]] = tensor.insert_slice %{{.*}} into %{{.*}}[0, 0, 1, 0] [1, 4, 6, 1] [1, 1, 2, 1] : tensor<1x4x6x1xf32> into tensor<1x4x14x1xf32>
+// CHECK:           %[[WEIGHT:.*]] = tensor.collapse_shape %[[FLIPPED]] {{\[\[}}0, 1, 2], [3], [4]] : tensor<4x1x1x3x1xf32> into tensor<4x3x1xf32>
+// CHECK:           %[[CONV:.*]] = linalg.depthwise_conv_2d_nchw_chw {{.*}} ins(%[[INPUT]], %[[WEIGHT]] : tensor<1x4x14x1xf32>, tensor<4x3x1xf32>) outs(%{{.*}} : tensor<1x4x12x1xf32>)
+// CHECK:           tensor.collapse_shape %[[CONV]] {{\[\[}}0], [1], [2, 3]] : tensor<1x4x12x1xf32> into tensor<1x4x12xf32>
+func.func @transposedDepthwiseConv1D(%arg0: !torch.vtensor<[1,4,6],f32>, %arg1: !torch.vtensor<[4,1,3],f32>) -> !torch.vtensor<[1,4,12],f32> {
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int4 = torch.constant.int 4
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %3 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %4 = torch.aten.convolution %arg0, %arg1, %none, %0, %1, %2, %true, %3, %int4 : !torch.vtensor<[1,4,6],f32>, !torch.vtensor<[4,1,3],f32>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,4,12],f32>
+  return %4 : !torch.vtensor<[1,4,12],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @transposedDepthwiseMultiplierConv2D(
+// CHECK:           linalg.conv_2d_ngchw_gfchw {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x4x1x11x15xf32>, tensor<4x2x1x3x3xf32>) outs(%{{.*}} : tensor<1x4x2x9x13xf32>)
+func.func @transposedDepthwiseMultiplierConv2D(%arg0: !torch.vtensor<[1,4,5,7],f32>, %arg1: !torch.vtensor<[4,2,3,3],f32>) -> !torch.vtensor<[1,8,9,13],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int4 = torch.constant.int 4
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %4 = torch.aten.convolution %arg0, %arg1, %none, %0, %1, %2, %true, %3, %int4 : !torch.vtensor<[1,4,5,7],f32>, !torch.vtensor<[4,2,3,3],f32>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,8,9,13],f32>
+  return %4 : !torch.vtensor<[1,8,9,13],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @q_transposedDepthwiseConv2D(
+// CHECK-DAG:       %[[IZP:.*]] = arith.constant 7 : i32
+// CHECK-DAG:       %[[WZP:.*]] = arith.constant 3 : i32
+// CHECK-DAG:       %[[IZP_I8:.*]] = arith.constant 7 : i8
+// CHECK:           %[[FLIPPED:.*]] = linalg.generic {{.*}} outs(%{{.*}} : tensor<4x1x1x3x3xi8>)
+// CHECK:           %[[PAD:.*]] = linalg.fill ins(%[[IZP_I8]] : i8) outs(%{{.*}} : tensor<1x4x11x15xi8>)
+// CHECK:           %[[INPUT:.*]] = tensor.insert_slice %{{.*}} into %[[PAD]][0, 0, 1, 1] [1, 4, 5, 7] [1, 1, 2, 2] : tensor<1x4x5x7xi8> into tensor<1x4x11x15xi8>
+// CHECK:           %[[WEIGHT:.*]] = tensor.collapse_shape %[[FLIPPED]] {{\[\[}}0, 1, 2], [3], [4]] : tensor<4x1x1x3x3xi8> into tensor<4x3x3xi8>
+// CHECK:           %[[INPUT_NHWC:.*]] = linalg.transpose ins(%[[INPUT]] : tensor<1x4x11x15xi8>) {{.*}} permutation = [0, 2, 3, 1]
+// CHECK:           %[[WEIGHT_HWC:.*]] = linalg.transpose ins(%[[WEIGHT]] : tensor<4x3x3xi8>) {{.*}} permutation = [1, 2, 0]
+// CHECK:           %[[CONV:.*]] = linalg.depthwise_conv_2d_nhwc_hwc_q {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>} ins(%[[INPUT_NHWC]], %[[WEIGHT_HWC]], %[[IZP]], %[[WZP]] : tensor<1x11x15x4xi8>, tensor<3x3x4xi8>, i32, i32) outs(%{{.*}} : tensor<1x9x13x4xi32>)
+// CHECK:           linalg.transpose ins(%[[CONV]] : tensor<1x9x13x4xi32>) outs(%{{.*}} : tensor<1x4x9x13xi32>) permutation = [0, 3, 1, 2]
+func.func @q_transposedDepthwiseConv2D(%arg0: !torch.vtensor<[1,4,5,7],si8>, %arg1: !torch.vtensor<[4,1,3,3],si8>) -> !torch.vtensor<[1,4,9,13],si32> {
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %int4 = torch.constant.int 4
+  %int7 = torch.constant.int 7
+  %float1.000000e-02 = torch.constant.float 1.000000e-02
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float1.000000e-02, %int7 : !torch.vtensor<[1,4,5,7],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,4,5,7],!torch.qint8>
+  %1 = torch.aten._make_per_tensor_quantized_tensor %arg1, %float1.000000e-02, %int3 : !torch.vtensor<[4,1,3,3],si8>, !torch.float, !torch.int -> !torch.vtensor<[4,1,3,3],!torch.qint8>
+  %2 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %4 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %5 = torch.aten.convolution %0, %1, %none, %2, %3, %3, %true, %4, %int4 : !torch.vtensor<[1,4,5,7],!torch.qint8>, !torch.vtensor<[4,1,3,3],!torch.qint8>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,4,9,13],si32>
+  return %5 : !torch.vtensor<[1,4,9,13],si32>
+}
