@@ -709,9 +709,8 @@ public:
 
     // The lowering below always computes floor-mode windows. With ceil_mode,
     // that is only correct when ceil adds no extra window, so reject the rest.
-    if (ceilMode &&
-        !ceilAddsNoWindow(inputTy, stablehloKernelSize, stablehloStride,
-                          stablehloPadding, Dim))
+    if (ceilMode && !ceilAddsNoWindow(inputTy, stablehloKernelSize,
+                                      stablehloStride, stablehloPadding, Dim))
       return rewriter.notifyMatchFailure(
           op, "ceil_mode is only supported when it adds no partial window!");
 
