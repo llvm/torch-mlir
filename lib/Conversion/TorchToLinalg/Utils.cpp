@@ -631,14 +631,36 @@ Value torch_to_linalg::removeSizeInformation(OpBuilder &b, Location loc,
       b, loc, tensorType.clone(makeShapeLLVMCompatible(unknownSizes)), tensor);
 }
 
-Value torch_to_linalg::convertTensorToElementType(
+FailureOr<Value> torch_to_linalg::convertTensorToElementType(
     OpBuilder &b, Location loc, Value tensor, Type elementType,
     std::optional<Type> srcOriginalDtype,
     std::optional<Type> dstOriginalDtype) {
+  // Reject the conversions `convertScalarToDtype` cannot build for a tensor
+  // element before creating any IR, so that callers can fail the pattern
+  // without having mutated the IR.
+  Type srcElementType =
+      cast<RankedTensorType>(tensor.getType()).getElementType();
+  if (srcElementType != elementType) {
+    if (elementType.isInteger(8) && !dstOriginalDtype.has_value()) {
+      mlir::emitError(loc)
+          << "unimplemented: for conversion to byte or char type "
+             "dstOriginalDtype has to be passed to convertScalarToDtype";
+      return failure();
+    }
+    if (elementType.isSignlessInteger(1) &&
+        !isa<mlir::FloatType, mlir::IntegerType>(srcElementType)) {
+      mlir::emitError(loc)
+          << "unsupported scalar type for convertScalarToDtype "
+          << srcElementType << "(scalar type) -> " << elementType << "(dtype)";
+      return failure();
+    }
+  }
+
   auto dtypePromoteBody = [&](OpBuilder &builder, Location loc,
                               ValueRange payloadArgs) {
     Value elem = convertScalarToDtype(builder, loc, payloadArgs[0], elementType,
                                       srcOriginalDtype, dstOriginalDtype);
+    assert(elem && "unsupported conversions are rejected above");
     linalg::YieldOp::create(builder, loc, elem);
   };
   return torch_to_linalg::createElementwiseLinalgGeneric(

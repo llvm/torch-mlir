@@ -425,9 +425,13 @@ public:
               linalg::YieldOp::create(b, loc, select);
             })
             .getResult(0);
-    if (accElemTy != weightElemTy)
-      embeddingBagResult = torch_to_linalg::convertTensorToElementType(
+    if (accElemTy != weightElemTy) {
+      FailureOr<Value> converted = torch_to_linalg::convertTensorToElementType(
           rewriter, loc, embeddingBagResult, weightElemTy);
+      if (failed(converted))
+        return failure();
+      embeddingBagResult = *converted;
+    }
 
     // cast outputType.
     auto restulType0 = typeConverter->convertType(op->getResult(0).getType());
