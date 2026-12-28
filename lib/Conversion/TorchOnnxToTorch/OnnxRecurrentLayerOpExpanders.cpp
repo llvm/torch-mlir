@@ -1139,19 +1139,23 @@ struct GruActivations {
   RecurrentActivation g;
 };
 
-// Slices [start, end) along `dim`, keeping the sizes of all other dims.
+// Slices [start, end) along `dim`, keeping the sizes of all other dims. The
+// constants are created in separate statements so that the ops are emitted in a
+// fixed order: function arguments have no specified evaluation order.
 static Value sliceTensorDim(ImplicitLocOpBuilder &b, Value value, int64_t dim,
                             int64_t start, int64_t end) {
   auto valueTy = cast<ValueTensorType>(value.getType());
   SmallVector<int64_t> shape(valueTy.getSizes());
   shape[dim] = end - start;
+  auto sliceTy = b.getType<ValueTensorType>(shape, valueTy.getDtype());
   auto intType = b.getType<IntType>();
-  return AtenSliceTensorOp::create(
-      b, b.getType<ValueTensorType>(shape, valueTy.getDtype()), value,
-      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(dim)),
-      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(start)),
-      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(end)),
-      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1)));
+  Value cstDim = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(dim));
+  Value cstStart =
+      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(start));
+  Value cstEnd = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(end));
+  Value cstStep = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1));
+  return AtenSliceTensorOp::create(b, sliceTy, value, cstDim, cstStart, cstEnd,
+                                   cstStep);
 }
 
 // One GRU timestep. XtProj holds Xt.W^T + Wb with shape
