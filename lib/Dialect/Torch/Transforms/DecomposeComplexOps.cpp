@@ -5636,10 +5636,13 @@ public:
       return rewriter.notifyMatchFailure(
           op, "sizes must be a list of constant ints");
 
-    bool inferred = false;
+    bool inferred = llvm::is_contained(sizesInts, -1);
     if (llvm::count(sizesInts, -1) > 1)
       return rewriter.notifyMatchFailure(
           op, "only one of sizes' elements can be -1");
+    if (inferred && llvm::is_contained(sizesInts, 0))
+      return rewriter.notifyMatchFailure(
+          op, "a -1 size is ambiguous when another size is 0");
 
     int64_t dimInt;
     if (!matchPattern(op.getDim(), m_TorchConstantInt(&dimInt)))
@@ -5672,13 +5675,14 @@ public:
         int64_t inferredDim;
         for (unsigned j = 0; j < sizesInts.size(); ++j) {
           if (sizesInts[j] == -1) {
-            inferred = true;
             inferredDim = j;
           } else {
             Value sizeValue = ConstantIntOp::create(
                 rewriter, loc, rewriter.getI64IntegerAttr(sizesInts[j]));
             newSizes.push_back(sizeValue);
-            inferredSizeInt = inferredSizeInt / sizesInts[j];
+            // Explicit sizes can be 0, but not next to an inferred size.
+            if (inferred)
+              inferredSizeInt = inferredSizeInt / sizesInts[j];
           }
         }
         if (inferred) {

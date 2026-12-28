@@ -3002,3 +3002,35 @@ func.func @pad_reflect_empty_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vt
   %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,5],f32>
   return %1 : !torch.vtensor<[3,5],f32>
 }
+
+// -----
+
+// CHECK-LABEL:   func.func @unflatten_int_zero_size
+// CHECK-SAME:      (%[[ARG0:.*]]: !torch.vtensor<[0,12],f32>)
+// CHECK-DAG:       %[[C0:.*]] = torch.constant.int 0
+// CHECK-DAG:       %[[C2:.*]] = torch.constant.int 2
+// CHECK-DAG:       %[[C12:.*]] = torch.constant.int 12
+// CHECK:           %[[SIZES:.*]] = torch.prim.ListConstruct %[[C0]], %[[C2]], %[[C12]] :
+// CHECK:           %[[VIEW:.*]] = torch.aten.view %[[ARG0]], %[[SIZES]] : !torch.vtensor<[0,12],f32>, !torch.list<int> -> !torch.vtensor<[0,2,12],f32>
+// CHECK:           return %[[VIEW]]
+func.func @unflatten_int_zero_size(%arg0: !torch.vtensor<[0,12],f32>) -> !torch.vtensor<[0,2,12],f32> {
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %sizes = torch.prim.ListConstruct %int0, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[0,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[0,2,12],f32>
+  return %0 : !torch.vtensor<[0,2,12],f32>
+}
+
+// -----
+
+// A -1 size next to a 0 size is ambiguous, so the op is not decomposed.
+// CHECK-LABEL:   func.func @unflatten_int_zero_and_inferred_size
+// CHECK:           %[[UNFLATTEN:.*]] = torch.aten.unflatten.int
+// CHECK:           return %[[UNFLATTEN]]
+func.func @unflatten_int_zero_and_inferred_size(%arg0: !torch.vtensor<[0,12],f32>) -> !torch.vtensor<[0,?,12],f32> {
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %sizes = torch.prim.ListConstruct %int0, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[0,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[0,?,12],f32>
+  return %0 : !torch.vtensor<[0,?,12],f32>
+}

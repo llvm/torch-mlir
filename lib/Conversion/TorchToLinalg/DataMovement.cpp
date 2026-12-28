@@ -758,12 +758,16 @@ public:
     }
 
     Value expand;
-    // When there are less than two dynamic reassociation dims, this will lower
-    // to tensor.expand_shape. Otherwise, this lowers to tensor.reshape.
+    // tensor.expand_shape can infer one dynamic reassociation dim, but not next
+    // to a static 0 size: it divides by the product of the static sizes.
+    // Otherwise, this lowers to tensor.reshape.
     // TODO: in the numDynamicReassocDims >= 2 case, lower to expand_shape with
     // explicitly provided outputShape once
     // https://github.com/iree-org/iree/issues/17760 is resolved.
-    if (numDynamicReassocDims < 2) {
+    bool hasZeroReassocDim =
+        llvm::is_contained(outputSizes.slice(dimInt, numSizes), 0);
+    if (numDynamicReassocDims == 0 ||
+        (numDynamicReassocDims == 1 && !hasZeroReassocDim)) {
       SmallVector<ReassociationIndices> reassociations(inputRank);
       if (inputRank > 0) {
         for (int i = 0; i < dimInt; ++i)
@@ -1060,6 +1064,13 @@ public:
           .replaceOpWithNewOp<tensor::CollapseShapeOp>(
               op, resultType, input, ArrayRef<ReassociationIndices>())
           .getResult();
+      return success();
+    }
+
+    // A static empty result has no elements to reassociate.
+    if (resultType.hasStaticShape() && resultType.getNumElements() == 0) {
+      rewriter.replaceOpWithNewOp<tensor::EmptyOp>(op, resultType.getShape(),
+                                                   resultType.getElementType());
       return success();
     }
 

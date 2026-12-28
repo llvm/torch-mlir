@@ -382,12 +382,14 @@ class OnnxLSTM_dynamicAllDims(_OnnxLstmDynamicBase):
 
 
 # ==============================================================================
-# LSTM, GRU and RNN reverse and bidirectional; hidden_size=3. X is the runtime
-# input. W/R/B and initial_h (and initial_c for LSTM) are random initializers
-# with separate values per direction, so taking the wrong direction's slice or
-# state changes the result. A -1 dim is symbolic and fed as size 2, so static
-# dims use other sizes. ONNX Runtime is the reference, as for the activation
-# tests.
+# LSTM, GRU and RNN reverse and bidirectional, and the GRU layout and
+# linear_before_reset variants; hidden_size=3. X is the runtime input. W/R/B and
+# initial_h (and initial_c for LSTM) are random initializers with separate
+# values per direction, so taking the wrong direction's slice or state changes
+# the result. A -1 dim is symbolic and fed as size 2, so static dims use other
+# sizes. ONNX Runtime is the reference, as for the activation tests, except for
+# layout=1, which its CPU kernel rejects: that test is forward and uses
+# onnx.reference.
 # ==============================================================================
 
 

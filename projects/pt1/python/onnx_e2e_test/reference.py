@@ -54,18 +54,24 @@ class QLinearConv(_OnnxQLinearConv):
 
 
 class GRU(_OnnxGRU):
-    """GRU with spec-compliant ``layout=1`` support.
+    """Forward GRU with spec-compliant ``layout=1`` support.
 
-    The onnx reference reads ``batch_size = X.shape[1]`` before transposing
+    The onnx 1.17 reference reads ``batch_size = X.shape[1]`` before transposing
     ``X`` from ``[batch, seq, input]``, squeezes ``initial_h`` on axis 0
     instead of axis 1, and returns ``Y[:, :, -1, :]`` instead of
     ``Y[:, -1, :, :]`` for ``Y_h``. Transpose inputs to ``layout=0`` and
-    transpose outputs back.
+    transpose outputs back. onnx 1.23.0 is the first release with these fixes.
+
+    The onnx 1.17 reference also ignores ``direction``, ``activations`` and
+    ``clip``, so raise if a test sets one of them to a non-default value. Such
+    tests must set ``use_onnxruntime_reference``. onnx 1.23.0 supports
+    ``direction``, but still ignores the other two.
     """
 
     op_domain = ""
 
     def _run(self, X, W, R, B=None, sequence_lens=None, initial_h=None, **kwargs):
+        self._check_supported(**kwargs)
         if kwargs.get("layout", 0) != 1:
             return super()._run(X, W, R, B, sequence_lens, initial_h, **kwargs)
         X = np.swapaxes(X, 0, 1)
@@ -84,6 +90,15 @@ class GRU(_OnnxGRU):
             return (Y,)
         Y_h = np.swapaxes(outs[1], 0, 1)
         return (Y, Y_h)
+
+    @staticmethod
+    def _check_supported(direction=None, activations=None, clip=None, **_):
+        if direction not in (None, "forward"):
+            raise NotImplementedError(f"GRU reference: direction={direction!r}")
+        if activations and list(activations) != ["Sigmoid", "Tanh"]:
+            raise NotImplementedError(f"GRU reference: activations={activations!r}")
+        if clip:
+            raise NotImplementedError(f"GRU reference: clip={clip!r}")
 
 
 _NEW_OPS = [ConvInteger, GRU, QLinearConv]

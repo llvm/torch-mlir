@@ -95,6 +95,42 @@ static Value refineStateHiddenDim(ImplicitLocOpBuilder &b, Value state,
   return TensorStaticInfoCastOp::create(b, refinedTy, state);
 }
 
+// Projects X ([seq, batch, input]) to [seq, batch, out_size] with one 2D
+// aten.linear over the flattened [seq * batch, input] rows. The flatten and
+// unflatten keep dynamic seq and batch sizes.
+static Value projectRecurrentInput(ImplicitLocOpBuilder &b, Value X, Value W,
+                                   Value Wb, int64_t outSize, Type dtype) {
+  auto xTy = cast<ValueTensorType>(X.getType());
+  ArrayRef<int64_t> xSizes = xTy.getSizes();
+  int64_t flatRows =
+      (xSizes[0] != Torch::kUnknownSize && xSizes[1] != Torch::kUnknownSize)
+          ? xSizes[0] * xSizes[1]
+          : Torch::kUnknownSize;
+
+  auto intType = b.getType<IntType>();
+  Value cstZero = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(0));
+  Value cstOne = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1));
+
+  auto flatTy = b.getType<ValueTensorType>(
+      SmallVector<int64_t>{flatRows, xSizes[2]}, xTy.getDtype());
+  Value flatX = AtenFlattenUsingIntsOp::create(b, flatTy, X, cstZero, cstOne);
+
+  auto flatProjTy = b.getType<ValueTensorType>(
+      SmallVector<int64_t>{flatRows, outSize}, dtype);
+  Value flatProj = AtenLinearOp::create(b, flatProjTy, flatX, W, Wb);
+
+  Value seqLen = getTensorDimSize(b, X, 0);
+  Value batchSize = getTensorDimSize(b, X, 1);
+  Value cstOutSize =
+      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(outSize));
+  Value unflattenSizes = PrimListConstructOp::create(
+      b, b.getType<ListType>(intType), ValueRange({seqLen, batchSize}));
+  auto projTy =
+      getTensorTypeFromShapeValues({seqLen, batchSize, cstOutSize}, dtype);
+  return AtenUnflattenIntOp::create(b, projTy, flatProj, cstZero,
+                                    unflattenSizes);
+}
+
 // Y and the final states of a recurrent layer. H is the first state.
 struct RecurrentLoopOutput {
   Value Y;
@@ -1113,42 +1149,6 @@ static Value sliceTensorDim(ImplicitLocOpBuilder &b, Value value, int64_t dim,
       ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1)));
 }
 
-// Projects X ([seq, batch, input]) to [seq, batch, out_size] with a single 2D
-// aten.linear over the flattened [seq * batch, input] matrix, avoiding a 3D
-// batch matmul that broadcasts W across seq.
-static Value projectGruInput(ImplicitLocOpBuilder &b, Value X, Value W,
-                             Value Wb, int64_t outSize, Type dtype) {
-  auto xTy = cast<ValueTensorType>(X.getType());
-  ArrayRef<int64_t> xSizes = xTy.getSizes();
-  int64_t flatRows =
-      (xSizes[0] != Torch::kUnknownSize && xSizes[1] != Torch::kUnknownSize)
-          ? xSizes[0] * xSizes[1]
-          : Torch::kUnknownSize;
-
-  auto intType = b.getType<IntType>();
-  Value cstZero = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(0));
-  Value cstOne = ConstantIntOp::create(b, intType, b.getI64IntegerAttr(1));
-
-  auto flatTy = b.getType<ValueTensorType>(
-      SmallVector<int64_t>{flatRows, xSizes[2]}, xTy.getDtype());
-  Value flatX = AtenFlattenUsingIntsOp::create(b, flatTy, X, cstZero, cstOne);
-
-  auto flatProjTy = b.getType<ValueTensorType>(
-      SmallVector<int64_t>{flatRows, outSize}, dtype);
-  Value flatProj = AtenLinearOp::create(b, flatProjTy, flatX, W, Wb);
-
-  Value seqLen = getTensorDimSize(b, X, 0);
-  Value batchSize = getTensorDimSize(b, X, 1);
-  Value cstOutSize =
-      ConstantIntOp::create(b, intType, b.getI64IntegerAttr(outSize));
-  Value unflattenSizes = PrimListConstructOp::create(
-      b, b.getType<ListType>(intType), ValueRange({seqLen, batchSize}));
-  auto projTy =
-      getTensorTypeFromShapeValues({seqLen, batchSize, cstOutSize}, dtype);
-  return AtenUnflattenIntOp::create(b, projTy, flatProj, cstZero,
-                                    unflattenSizes);
-}
-
 // One GRU timestep. XtProj holds Xt.W^T + Wb with shape
 // [batch, 3 * hidden_size].
 Value gru_cell(ImplicitLocOpBuilder &b, Value XtProj, Value H_prev,
@@ -1205,8 +1205,8 @@ GruLayerOutput gru_layer(ImplicitLocOpBuilder &b, Value X, Value initial_h,
 
   // X.W^T + Wb does not depend on H, so compute it for all timesteps before
   // the loop.
-  Value XProj = projectGruInput(b, X, weights.W, weights.Wb, 3 * hiddenSize,
-                                hTy.getDtype());
+  Value XProj = projectRecurrentInput(b, X, weights.W, weights.Wb,
+                                      3 * hiddenSize, hTy.getDtype());
   RecurrentLoopOutput loop = runRecurrentLoop(
       b, XProj, {initial_h},
       [&](Value XtProj, ValueRange states) -> SmallVector<Value> {
