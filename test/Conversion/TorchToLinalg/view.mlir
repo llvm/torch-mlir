@@ -341,3 +341,26 @@ func.func @torch.aten.unflatten.int$zeroAndDynamicSize(%arg0: !torch.vtensor<[?,
   %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[?,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[0,?,12],f32>
   return %0 : !torch.vtensor<[0,?,12],f32>
 }
+
+// -----
+
+// tensor.reshape cannot infer a -1 size, so these two cases have no lowering.
+func.func @torch.aten.unflatten.int$zeroAndInferredSize(%arg0: !torch.vtensor<[0,12],f32>) -> !torch.vtensor<[0,?,12],f32> {
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %sizes = torch.prim.ListConstruct %int0, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.unflatten.int'}}
+  %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[0,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[0,?,12],f32>
+  return %0 : !torch.vtensor<[0,?,12],f32>
+}
+
+// -----
+
+func.func @torch.aten.unflatten.int$dynamicAndInferredSize(%arg0: !torch.vtensor<[?,12],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,?,12],f32> {
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %sizes = torch.prim.ListConstruct %arg1, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.unflatten.int'}}
+  %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[?,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[?,?,12],f32>
+  return %0 : !torch.vtensor<[?,?,12],f32>
+}

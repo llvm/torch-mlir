@@ -705,12 +705,28 @@ public:
         numDynamicReassocDims++;
     }
 
+    // tensor.expand_shape can infer one dynamic reassociation dim, but not next
+    // to a static 0 size: it divides by the product of the static sizes.
+    bool hasZeroReassocDim =
+        llvm::is_contained(outputSizes.slice(dimInt, numSizes), 0);
+    bool useExpandShape = numDynamicReassocDims == 0 ||
+                          (numDynamicReassocDims == 1 && !hasZeroReassocDim);
+
     SmallVector<Value> reassocSizes;
     if (!getListConstructElements(op.getSizes(), reassocSizes) &&
-        numDynamicReassocDims > 1)
+        !useExpandShape)
       return rewriter.notifyMatchFailure(
           op, "Must be able to either infer expansion dims, or retrieve them "
               "from list construct");
+
+    // Unlike aten.unflatten.int, tensor.reshape cannot infer a -1 size.
+    if (!useExpandShape && llvm::any_of(reassocSizes, [](Value size) {
+          int64_t sizeInt;
+          return matchPattern(size, m_TorchConstantInt(&sizeInt)) &&
+                 sizeInt == -1;
+        }))
+      return rewriter.notifyMatchFailure(
+          op, "unimplemented: -1 size that tensor.expand_shape cannot infer");
 
     // Check if the output tensor type has all static shapes while the input
     // tensor type doesn't Note: unflatten changes the shape, so we need to
@@ -758,16 +774,11 @@ public:
     }
 
     Value expand;
-    // tensor.expand_shape can infer one dynamic reassociation dim, but not next
-    // to a static 0 size: it divides by the product of the static sizes.
-    // Otherwise, this lowers to tensor.reshape.
+    // Lower to tensor.expand_shape if possible, or to tensor.reshape otherwise.
     // TODO: in the numDynamicReassocDims >= 2 case, lower to expand_shape with
     // explicitly provided outputShape once
     // https://github.com/iree-org/iree/issues/17760 is resolved.
-    bool hasZeroReassocDim =
-        llvm::is_contained(outputSizes.slice(dimInt, numSizes), 0);
-    if (numDynamicReassocDims == 0 ||
-        (numDynamicReassocDims == 1 && !hasZeroReassocDim)) {
+    if (useExpandShape) {
       SmallVector<ReassociationIndices> reassociations(inputRank);
       if (inputRank > 0) {
         for (int i = 0; i < dimInt; ++i)

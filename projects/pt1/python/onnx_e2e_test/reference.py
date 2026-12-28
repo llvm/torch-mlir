@@ -97,7 +97,7 @@ class GRU(_OnnxGRU):
             raise NotImplementedError(f"GRU reference: direction={direction!r}")
         if activations and list(activations) != ["Sigmoid", "Tanh"]:
             raise NotImplementedError(f"GRU reference: activations={activations!r}")
-        if clip:
+        if clip is not None:
             raise NotImplementedError(f"GRU reference: clip={clip!r}")
 
 

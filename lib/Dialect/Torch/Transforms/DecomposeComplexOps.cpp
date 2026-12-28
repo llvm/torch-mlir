@@ -5657,8 +5657,7 @@ public:
     if (!isValidDim(dimInt, inputRank))
       return rewriter.notifyMatchFailure(op, "dim is not a valid dim");
 
-    if (inputShape[dimInt] == Torch::kUnknownSize &&
-        llvm::count(sizesInts, -1) > 0)
+    if (inputShape[dimInt] == Torch::kUnknownSize && inferred)
       return rewriter.notifyMatchFailure(
           op, "Unimplemented: dynamic unflatten dim with an inferred size.");
 
