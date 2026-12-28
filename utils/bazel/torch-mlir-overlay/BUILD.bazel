@@ -404,6 +404,7 @@ cc_library(
     strip_include_prefix = "include",
     deps = [
         ":TorchMLIRConversionPassHeaders",
+        ":TorchMLIRConversionUtils",
         ":TorchMLIRTorchBackendTypeConversion",
         ":TorchMLIRTorchConversionDialect",
         "@llvm-project//mlir:ArithDialect",

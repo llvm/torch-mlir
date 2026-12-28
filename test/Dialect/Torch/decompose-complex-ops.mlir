@@ -1689,6 +1689,91 @@ func.func @torch.aten.broadcast_tensors(%arg0: !torch.vtensor<[1,3],f32>, %arg1:
 
 // -----
 
+// A size of 1 broadcasts to 0.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$empty
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[1,3],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[0,1],f32>
+// CHECK-DAG: %[[INT0:.*]] = torch.constant.int 0
+// CHECK-DAG: %[[INT3:.*]] = torch.constant.int 3
+// CHECK-DAG: %[[TRUE:.*]] = torch.constant.bool true
+// CHECK: torch.runtime.assert %[[TRUE]], "tensors are not broadcast compatible"
+// CHECK: torch.runtime.assert %[[TRUE]], "tensors are not broadcast compatible"
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[INT0]], %[[INT3]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: %[[B0:.*]] = torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[1,3],f32>, !torch.list<int> -> !torch.vtensor<[0,3],f32>
+// CHECK: %[[B1:.*]] = torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[0,1],f32>, !torch.list<int> -> !torch.vtensor<[0,3],f32>
+func.func @torch.aten.broadcast_tensors$empty(%arg0: !torch.vtensor<[1,3],f32>, %arg1: !torch.vtensor<[0,1],f32>) -> !torch.list<vtensor<[0,3], f32>>  {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[1,3],f32>, !torch.vtensor<[0,1],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[0,3],f32>>
+  return %1 : !torch.list<vtensor<[0,3],f32>>
+}
+
+// -----
+
+// A known size other than 1 gives the broadcast size, also after a dynamic size,
+// which must then be that size or 1. The results are more static than the
+// declared type and are cast to it.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$dynamic_then_static
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[?,3],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[5,1],f32>
+// CHECK-DAG: %[[INT5:.*]] = torch.constant.int 5
+// CHECK-DAG: %[[INT1:.*]] = torch.constant.int 1
+// CHECK-DAG: %[[INT3:.*]] = torch.constant.int 3
+// CHECK: %[[SIZE:.*]] = torch.aten.size.int %[[ARG0]]
+// CHECK: torch.aten.eq.int %[[SIZE]], %[[INT5]]
+// CHECK: torch.aten.eq.int %[[SIZE]], %[[INT1]]
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[INT5]], %[[INT3]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: %[[B0:.*]] = torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[?,3],f32>, !torch.list<int> -> !torch.vtensor<[5,3],f32>
+// CHECK: %[[C0:.*]] = torch.tensor_static_info_cast %[[B0]] : !torch.vtensor<[5,3],f32> to !torch.vtensor<[?,3],f32>
+// CHECK: %[[B1:.*]] = torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[5,1],f32>, !torch.list<int> -> !torch.vtensor<[5,3],f32>
+// CHECK: %[[C1:.*]] = torch.tensor_static_info_cast %[[B1]] : !torch.vtensor<[5,3],f32> to !torch.vtensor<[?,3],f32>
+// CHECK: %[[LIST:.*]] = torch.prim.ListConstruct %[[C0]], %[[C1]] : (!torch.vtensor<[?,3],f32>, !torch.vtensor<[?,3],f32>) -> !torch.list<vtensor<[?,3],f32>>
+// CHECK: return %[[LIST]]
+func.func @torch.aten.broadcast_tensors$dynamic_then_static(%arg0: !torch.vtensor<[?,3],f32>, %arg1: !torch.vtensor<[5,1],f32>) -> !torch.list<vtensor<[?,3],f32>> {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[?,3],f32>, !torch.vtensor<[5,1],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[?,3],f32>>
+  return %1 : !torch.list<vtensor<[?,3],f32>>
+}
+
+// -----
+
+// With a known size of 1 the dynamic size gives the broadcast size. With a
+// known size other than 1 that size gives it.
+// CHECK-LABEL: func.func @torch.aten.broadcast_tensors$static_then_dynamic
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[1,5],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[?,?],f32>
+// CHECK-DAG: %[[INT0:.*]] = torch.constant.int 0
+// CHECK-DAG: %[[INT5:.*]] = torch.constant.int 5
+// CHECK: %[[SIZE:.*]] = torch.aten.size.int %[[ARG1]], %[[INT0]]
+// CHECK: %[[SHAPE:.*]] = torch.prim.ListConstruct %[[SIZE]], %[[INT5]] : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: torch.aten.broadcast_to %[[ARG0]], %[[SHAPE]] : !torch.vtensor<[1,5],f32>, !torch.list<int> -> !torch.vtensor<[?,5],f32>
+// CHECK: torch.aten.broadcast_to %[[ARG1]], %[[SHAPE]] : !torch.vtensor<[?,?],f32>, !torch.list<int> -> !torch.vtensor<[?,5],f32>
+func.func @torch.aten.broadcast_tensors$static_then_dynamic(%arg0: !torch.vtensor<[1,5],f32>, %arg1: !torch.vtensor<[?,?],f32>) -> !torch.list<vtensor<[?,5],f32>> {
+  %0 = torch.prim.ListConstruct %arg0, %arg1 : (!torch.vtensor<[1,5],f32>, !torch.vtensor<[?,?],f32>) -> !torch.list<vtensor>
+  %1 = torch.aten.broadcast_tensors %0 : !torch.list<vtensor> -> !torch.list<vtensor<[?,5],f32>>
+  return %1 : !torch.list<vtensor<[?,5],f32>>
+}
+
+// -----
+
+// The products are more static than the declared type, so the result is cast to
+// it.
+// CHECK-LABEL: func.func @torch.aten._trilinear$dynamic_then_static
+// CHECK-SAME: (%[[ARG0:.*]]: !torch.vtensor<[?,3],f32>
+// CHECK-SAME: %[[ARG1:.*]]: !torch.vtensor<[5,3],f32>
+// CHECK-SAME: %[[ARG2:.*]]: !torch.vtensor<[1,3],f32>
+// CHECK: %[[MUL0:.*]] = torch.aten.mul.Tensor %[[ARG0]], %[[ARG1]] : !torch.vtensor<[?,3],f32>, !torch.vtensor<[5,3],f32> -> !torch.vtensor<[5,3],f32>
+// CHECK: %[[MUL1:.*]] = torch.aten.mul.Tensor %[[MUL0]], %[[ARG2]] : !torch.vtensor<[5,3],f32>, !torch.vtensor<[1,3],f32> -> !torch.vtensor<[5,3],f32>
+// CHECK: %[[CAST:.*]] = torch.tensor_static_info_cast %[[MUL1]] : !torch.vtensor<[5,3],f32> to !torch.vtensor<[?,3],f32>
+// CHECK: return %[[CAST]]
+func.func @torch.aten._trilinear$dynamic_then_static(%arg0: !torch.vtensor<[?,3],f32>, %arg1: !torch.vtensor<[5,3],f32>, %arg2: !torch.vtensor<[1,3],f32>) -> !torch.vtensor<[?,3],f32> {
+  %none = torch.prim.ListConstruct : () -> !torch.list<int>
+  %int1 = torch.constant.int 1
+  %0 = torch.aten._trilinear %arg0, %arg1, %arg2, %none, %none, %none, %none, %int1 : !torch.vtensor<[?,3],f32>, !torch.vtensor<[5,3],f32>, !torch.vtensor<[1,3],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.int -> !torch.vtensor<[?,3],f32>
+  return %0 : !torch.vtensor<[?,3],f32>
+}
+
+// -----
+
 // CHECK-LABEL: func @channel_shuffle
 func.func @channel_shuffle(%arg0: !torch.vtensor<[1,8,4,4],f32>) -> !torch.vtensor<[1,8,4,4],f32> attributes {torch.assume_strict_symbolic_shapes} {
   %int4 = torch.constant.int 4
@@ -3001,4 +3086,48 @@ func.func @pad_reflect_empty_pads(%arg0: !torch.vtensor<[3,5],f32>) -> !torch.vt
   %0 = torch.prim.ListConstruct  : () -> !torch.list<int>
   %1 = torch.aten.pad %arg0, %0, %str, %none : !torch.vtensor<[3,5],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[3,5],f32>
   return %1 : !torch.vtensor<[3,5],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_no_padding(
+// CHECK:          %[[NONE:.*]] = torch.constant.none
+// CHECK:          torch.aten.embedding_bag.padding_idx {{.*}}, %[[NONE]] :
+// CHECK-SAME:       !torch.bool, !torch.none ->
+func.func @_embedding_bag_no_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %int-1 : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[0],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_padding(
+// CHECK:          %[[PAD:.*]] = torch.constant.int 2
+// CHECK:          torch.aten.embedding_bag.padding_idx {{.*}}, %[[PAD]] :
+// CHECK-SAME:       !torch.bool, !torch.int ->
+func.func @_embedding_bag_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %int2 : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @_embedding_bag_non_const_padding(
+// CHECK-NOT:      torch.aten.embedding_bag.padding_idx
+// CHECK:          torch.aten._embedding_bag
+// CHECK-NOT:      torch.aten.embedding_bag.padding_idx
+func.func @_embedding_bag_non_const_padding(%weight: !torch.vtensor<[10,4],f32>, %indices: !torch.vtensor<[7],si64>, %offsets: !torch.vtensor<[3],si64>, %padding_idx: !torch.int) -> !torch.vtensor<[3,4],f32> {
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %none = torch.constant.none
+  %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %padding_idx : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
+  return %0#0 : !torch.vtensor<[3,4],f32>
 }

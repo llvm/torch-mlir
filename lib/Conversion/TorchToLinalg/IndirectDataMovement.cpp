@@ -187,18 +187,18 @@ namespace {
 // for i in range(offsets_length):         <- dim0
 //     for j in range(indices_length):     <- dim1
 //         for k in range(embedding_size): <- dim2
-//             if(offsets[i] <= j and j < offsets[i+1]):
+//             if(offsets[i] <= j and j < offsets[i+1] and
+//                indices[j] != padding_idx):
 //                 output_tensor[i][k] = output_tensor[i][k] +
-//                 weight[indices[j]][k]
-//             else:
-//                 break
+//                 weight[indices[j]][k] * per_sample_weights[j]
 //
 // Indexing maps for linalg::Generic ops
 //
 //
-// indices_indexing_map  = (d0, d1, d2) -> (d1)
-// offset_indexing_map   = (d0, d1, d2) -> (d0)
-// output_indexing_map   = (d0, d1, d2) -> (d0, d2)
+// indices_indexing_map            = (d0, d1, d2) -> (d1)
+// offset_indexing_map             = (d0, d1, d2) -> (d0)
+// per_sample_weights_indexing_map = (d0, d1, d2) -> (d1)  (if present)
+// output_indexing_map             = (d0, d1, d2) -> (d0, d2)
 //
 // TODO: Find an optimal lowering.
 //       current lowering is not optimal for bags of large embeddings.
@@ -256,6 +256,11 @@ public:
       return rewriter.notifyMatchFailure(op, "offsets much be a vector");
 
     Type weightElemTy = weightTy.getElementType();
+    // Accumulate f16 and bf16 bags in f32, as PyTorch does, so that weighted
+    // rows and partial sums outside the narrow type's range do not overflow.
+    Type accElemTy = weightElemTy;
+    if (isa<Float16Type, BFloat16Type>(weightElemTy))
+      accElemTy = rewriter.getF32Type();
 
     int64_t iterationMapDimension = weightTy.getRank() + indicesTy.getRank();
     SmallVector<AffineExpr> indicesExpr;
@@ -279,11 +284,18 @@ public:
         AffineMap::get(/*dimCount=*/iterationMapDimension, /*symbolCount=*/0,
                        outputExpr, context);
 
-    SmallVector<AffineMap, 3> indexingMaps = {
-        indicesIndexingMap,
-        offsetIndexingMap,
-        outputIndexingMap,
-    };
+    SmallVector<Value> inputs{indices, offsets};
+    SmallVector<AffineMap> indexingMaps{indicesIndexingMap, offsetIndexingMap};
+    // Each per-sample weight scales the weight row selected by the index at
+    // the same position, so it shares the indices map.
+    Value perSampleWeights = adaptor.getPerSampleWeights();
+    bool hasPerSampleWeights =
+        !isa<Torch::NoneType>(perSampleWeights.getType());
+    if (hasPerSampleWeights) {
+      inputs.push_back(perSampleWeights);
+      indexingMaps.push_back(indicesIndexingMap);
+    }
+    indexingMaps.push_back(outputIndexingMap);
 
     // Reduce along the indices dim
     SmallVector<utils::IteratorType> iteratorTypes(
@@ -298,7 +310,7 @@ public:
       SmallVector<Value> sizes{getDimOp(rewriter, loc, offsets, 0),
                                embeddingDim};
 
-      initTensor = createZeroInitTensor(rewriter, loc, sizes, weightElemTy);
+      initTensor = createZeroInitTensor(rewriter, loc, sizes, accElemTy);
       offsetsLength = getDimOp(rewriter, loc, offsets, 0);
       indicesLength = getDimOp(rewriter, loc, indices, 0);
     } else {
@@ -307,16 +319,33 @@ public:
               "supported for EmbeddingBag.");
     }
 
+    // Indices equal to padding_idx do not contribute to their bag. A negative
+    // padding_idx counts from the end of the weight rows.
+    Value paddingIdx = adaptor.getPaddingIdx();
+    bool hasPaddingIdx = !isa<Torch::NoneType>(paddingIdx.getType());
+    if (hasPaddingIdx) {
+      Value zero = arith::ConstantOp::create(rewriter, loc,
+                                             rewriter.getI64IntegerAttr(0));
+      Value isNegative = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::slt, paddingIdx, zero);
+      Value numEmbeddings =
+          castIndexToInt64(rewriter, loc, getDimOp(rewriter, loc, weight, 0));
+      Value wrapped =
+          arith::AddIOp::create(rewriter, loc, paddingIdx, numEmbeddings);
+      paddingIdx = arith::SelectOp::create(rewriter, loc, isNegative, wrapped,
+                                           paddingIdx);
+    }
+
     Value embeddingBagResult =
         linalg::GenericOp::create(
-            rewriter, loc, initTensor.getType(), ValueRange{indices, offsets},
-            initTensor,
+            rewriter, loc, initTensor.getType(), inputs, initTensor,
             /*indexingMaps=*/indexingMaps,
             /*iteratorTypes=*/iteratorTypes,
             [&](OpBuilder &b, Location loc, ValueRange args) {
               Value indexInIndices = args[0];
-              Value offsetsI = args[1];
-              Value initTensorElem = args[2];
+              Value offsetsI =
+                  convertScalarToDtype(b, loc, args[1], b.getI64Type());
+              Value initTensorElem = args.back();
 
               Value indexI = linalg::IndexOp::create(b, loc, /*value=*/0);
               Value indexIToInt = castIndexToInt64(b, loc, indexI);
@@ -342,8 +371,11 @@ public:
                   b, loc, checkLast, zeroIndex, offsetIndexPlusOne);
               Value nextOffset = arith::SelectOp::create(
                   b, loc, checkLast, castIndexToInt64(b, loc, indicesLength),
-                  tensor::ExtractOp::create(b, loc, offsets,
-                                            safeOffsetIndexPlusOne));
+                  convertScalarToDtype(
+                      b, loc,
+                      tensor::ExtractOp::create(b, loc, offsets,
+                                                safeOffsetIndexPlusOne),
+                      b.getI64Type()));
 
               Value indicesIndex = castIndexToInt64(
                   b, loc, linalg::IndexOp::create(b, loc, /*value=*/1));
@@ -362,13 +394,29 @@ public:
               Value indicesIndexWithinBounds = arith::AndIOp::create(
                   b, loc, offsetLessThanOrEqualToIndicesIndex,
                   indicesIndexLessThanNextOffset);
+              if (hasPaddingIdx) {
+                Value notPadding = arith::CmpIOp::create(
+                    b, loc, arith::CmpIPredicate::ne,
+                    convertScalarToDtype(b, loc, indexInIndices,
+                                         b.getI64Type()),
+                    paddingIdx);
+                indicesIndexWithinBounds = arith::AndIOp::create(
+                    b, loc, indicesIndexWithinBounds, notPadding);
+              }
 
               SmallVector<Value> indexIntoWeight;
               indexIntoWeight.push_back(castIntToIndex(b, loc, indexInIndices));
               indexIntoWeight.push_back(
                   linalg::IndexOp::create(b, loc, /*value=*/2));
-              Value weightElem =
-                  tensor::ExtractOp::create(b, loc, weight, indexIntoWeight);
+              Value weightElem = convertScalarToDtype(
+                  b, loc,
+                  tensor::ExtractOp::create(b, loc, weight, indexIntoWeight),
+                  accElemTy);
+
+              if (hasPerSampleWeights)
+                weightElem = arith::MulFOp::create(
+                    b, loc, weightElem,
+                    convertScalarToDtype(b, loc, args[2], accElemTy));
 
               Value addResult =
                   arith::AddFOp::create(b, loc, weightElem, initTensorElem);
@@ -377,20 +425,76 @@ public:
               linalg::YieldOp::create(b, loc, select);
             })
             .getResult(0);
+    if (accElemTy != weightElemTy)
+      embeddingBagResult = torch_to_linalg::convertTensorToElementType(
+          rewriter, loc, embeddingBagResult, weightElemTy);
 
     // cast outputType.
     auto restulType0 = typeConverter->convertType(op->getResult(0).getType());
     Value castedEmbeddingBagResult =
         tensor::CastOp::create(rewriter, loc, restulType0, embeddingBagResult);
 
-    // offset2 tensor, this should be an empty tensor for the sum mode
-    SmallVector<Value> offsetResultSize;
+    // offset2bag maps each index to its bag: the number of offsets at or
+    // before the index, minus one. On its sum fast path (f32 or f16 weights,
+    // no padding_idx) PyTorch's meta function returns it empty instead; eager
+    // also returns it empty for bf16 weights.
+    auto resultType1 = cast<RankedTensorType>(
+        typeConverter->convertType(op->getResult(1).getType()));
+    bool hasOffset2Bag;
+    if (resultType1.isDynamicDim(0)) {
+      // The result type does not say which form is expected, so apply the
+      // same rule as PyTorch's meta function.
+      bool onSumFastPath =
+          !hasPaddingIdx && isa<Float32Type, Float16Type>(weightElemTy);
+      hasOffset2Bag = !onSumFastPath;
+    } else {
+      // A static result size already says which form is expected.
+      hasOffset2Bag = resultType1.getDimSize(0) != 0;
+    }
     Type offsetElemTy = offsetsTy.getElementType();
-    Value zeroDim = arith::ConstantIndexOp::create(rewriter, loc, /*value=*/0);
-    offsetResultSize.push_back(zeroDim);
-    Value offsetResult = tensor::EmptyOp::create(
-        rewriter, loc, getAsOpFoldResult(offsetResultSize), offsetElemTy);
-    auto resultType1 = typeConverter->convertType(op->getResult(1).getType());
+    Value offsetResult;
+    if (hasOffset2Bag) {
+      Value minusOne = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerAttr(offsetElemTy, -1));
+      Value bagInit =
+          linalg::FillOp::create(
+              rewriter, loc, minusOne,
+              tensor::EmptyOp::create(
+                  rewriter, loc, getAsOpFoldResult(ValueRange{indicesLength}),
+                  offsetElemTy)
+                  .getResult())
+              .getResult(0);
+      AffineMap indexMap = AffineMap::get(
+          /*dimCount=*/2, /*symbolCount=*/0, rewriter.getAffineDimExpr(0));
+      AffineMap offsetMap = AffineMap::get(
+          /*dimCount=*/2, /*symbolCount=*/0, rewriter.getAffineDimExpr(1));
+      offsetResult =
+          linalg::GenericOp::create(
+              rewriter, loc, bagInit.getType(), offsets, bagInit,
+              /*indexingMaps=*/ArrayRef<AffineMap>{offsetMap, indexMap},
+              /*iteratorTypes=*/
+              ArrayRef<utils::IteratorType>{utils::IteratorType::parallel,
+                                            utils::IteratorType::reduction},
+              [&](OpBuilder &b, Location loc, ValueRange args) {
+                Value index = castIndexToInt64(
+                    b, loc, linalg::IndexOp::create(b, loc, /*value=*/0));
+                Value started = arith::CmpIOp::create(
+                    b, loc, arith::CmpIPredicate::sle,
+                    convertScalarToDtype(b, loc, args[0], b.getI64Type()),
+                    index);
+                Value step =
+                    arith::ExtUIOp::create(b, loc, offsetElemTy, started);
+                linalg::YieldOp::create(
+                    b, loc,
+                    ValueRange{arith::AddIOp::create(b, loc, args[1], step)});
+              })
+              .getResult(0);
+    } else {
+      Value zeroDim =
+          arith::ConstantIndexOp::create(rewriter, loc, /*value=*/0);
+      offsetResult = tensor::EmptyOp::create(
+          rewriter, loc, getAsOpFoldResult(ValueRange{zeroDim}), offsetElemTy);
+    }
     Value castedOffsetResult =
         tensor::CastOp::create(rewriter, loc, resultType1, offsetResult);
 

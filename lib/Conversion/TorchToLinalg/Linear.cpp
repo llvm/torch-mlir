@@ -1680,40 +1680,37 @@ public:
   }
 
   static Value createTransposedInputPadding(
-      Value inBatch, Value inChannels, SmallVector<Value> &inDims,
-      SmallVector<Value> &weightDims, SmallVector<Value> &paddingIntValues,
-      SmallVector<Value> &strideIntValues,
-      SmallVector<Value> &dilationIntValues,
-      SmallVector<Value> &outputPaddingIntValues, Value input, Type inputDTy,
+      Value inBatch, Value inChannels, ArrayRef<Value> inDims,
+      ArrayRef<Value> weightDims, ArrayRef<Value> paddingIntValues,
+      ArrayRef<Value> strideIntValues, ArrayRef<Value> dilationIntValues,
+      ArrayRef<Value> outputPaddingIntValues, Value input, Type inputDTy,
       Value pad, PatternRewriter &rewriter, Location loc, size_t numSpatialDims,
       Value c0, Value c1);
 };
 } // namespace
 
-/*
- * Calculates the dimensions and offsets needed to emulate a Transposed
- * Convolution (like PyTorch's ConvTranspose2d) using a standard
- * Forward Convolution.
- *
- * This involves creating a new tensor by:
- * 1. Calculating `innerSizes`: The input size after dilation by `stride`.
- * innerSize[i] = (inDim[i] - 1) * stride[i] + 1
- *
- * 2. Calculating `outerSizes`: The final padded tensor size.
- * offset[i]    = (weightDim[i] - 1) * dilation[i] - padding[i]
- * outerSize[i] = innerSize[i] + (2 * offset[i]) + outputPadding[i]
- *
- * If `offset[i]` is negative, this is treated as *cropping* the
- * `innerSizes` tensor. This function calculates the
- * `insertSliceOffsets` (padding) and `extractSliceOffsets` (cropping)
- * to correctly place the (potentially cropped) inner tensor within the
- * new outer tensor.
- */
+/// Calculates the dimensions and offsets needed to emulate a Transposed
+/// Convolution (like PyTorch's ConvTranspose2d) using a standard
+/// Forward Convolution.
+///
+/// This involves creating a new tensor by:
+/// 1. Calculating `innerSizes`: The input size after dilation by `stride`.
+/// innerSize[i] = (inDim[i] - 1) * stride[i] + 1
+///
+/// 2. Calculating `outerSizes`: The final padded tensor size.
+/// offset[i]    = (weightDim[i] - 1) * dilation[i] - padding[i]
+/// outerSize[i] = innerSize[i] + (2 * offset[i]) + outputPadding[i]
+///
+/// If `offset[i]` is negative, this is treated as *cropping* the
+/// `innerSizes` tensor. This function calculates the
+/// `insertSliceOffsets` (padding) and `extractSliceOffsets` (cropping)
+/// to correctly place the (potentially cropped) inner tensor within the
+/// new outer tensor.
 Value ConvertAtenConvolutionOp::createTransposedInputPadding(
-    Value inBatch, Value inChannels, SmallVector<Value> &inDims,
-    SmallVector<Value> &weightDims, SmallVector<Value> &paddingIntValues,
-    SmallVector<Value> &strideIntValues, SmallVector<Value> &dilationIntValues,
-    SmallVector<Value> &outputPaddingIntValues, Value input, Type inputDTy,
+    Value inBatch, Value inChannels, ArrayRef<Value> inDims,
+    ArrayRef<Value> weightDims, ArrayRef<Value> paddingIntValues,
+    ArrayRef<Value> strideIntValues, ArrayRef<Value> dilationIntValues,
+    ArrayRef<Value> outputPaddingIntValues, Value input, Type inputDTy,
     Value pad, PatternRewriter &rewriter, Location loc, size_t numSpatialDims,
     Value c0, Value c1) {
   // Calculate padded input size, allocate tensor
@@ -1724,11 +1721,11 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
   SmallVector<Value> inputSizes = getTensorSizes(rewriter, loc, input);
 
   SmallVector<Value> extractSliceOffsets{c0, c0};
-  bool anyDimensionPaddingIsNegative = false;
+  bool anyDimensionMayCrop = false;
 
   Value c2 = arith::ConstantOp::create(rewriter, loc, rewriter.getIndexAttr(2));
 
-  for (size_t i = 0; i < numSpatialDims; i++) {
+  for (size_t i = 0; i < numSpatialDims; ++i) {
     // Calculate inner size: (input_size - 1) * stride + 1
     Value innerSize = rewriter.createOrFold<arith::SubIOp>(loc, inDims[i], c1);
     innerSize = rewriter.createOrFold<arith::MulIOp>(
@@ -1755,33 +1752,28 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
         castIntToIndex(rewriter, loc, outputPaddingIntValues[i]));
 
     outerSizes.push_back(outerSize);
-    if (isValueNegative(offset)) {
-      // Make the negative value positive by multiplying by -1.
-      anyDimensionPaddingIsNegative = true;
-      auto offsetType = offset.getType();
-      auto negOneConst = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getIntegerAttr(offsetType, -1));
-      auto posOffset =
-          rewriter.createOrFold<arith::MulIOp>(loc, offset, negOneConst);
-
-      extractSliceOffsets.push_back(posOffset);
-      insertSliceOffsets.push_back(c0);
-    } else {
-      extractSliceOffsets.push_back(c0);
-      insertSliceOffsets.push_back(offset);
-    }
+    // Pad by the positive part of the offset and crop by its negative part.
+    // With a dynamic kernel size the sign is only known at runtime.
+    Value negOffset = rewriter.createOrFold<arith::SubIOp>(loc, c0, offset);
+    Value extractOffset =
+        rewriter.createOrFold<arith::MaxSIOp>(loc, negOffset, c0);
+    extractSliceOffsets.push_back(extractOffset);
+    insertSliceOffsets.push_back(
+        rewriter.createOrFold<arith::MaxSIOp>(loc, offset, c0));
+    if (!isConstantIntValue(extractOffset, 0))
+      anyDimensionMayCrop = true;
   }
 
   // Insert input into allocated tensor
   SmallVector<Value> strideIndexValues{c1, c1};
-  for (auto stride : strideIntValues)
+  for (Value stride : strideIntValues)
     strideIndexValues.push_back(castIntToIndex(rewriter, loc, stride));
 
-  if (anyDimensionPaddingIsNegative) {
-
+  if (anyDimensionMayCrop) {
     // Some dimensions may need padding and some dimensions need cropping
 
-    // 1. Allocate a maxSizes buffer (max of inner and outer for each dim)
+    // 1. Allocate a maxSizes buffer (max of inner and the end of the extract
+    // for each dim; output_padding can move that end past the inner size)
     // 2. Insert the input into maxSizes buffer at appropriate offsets (if
     // insertSliceOffsets is positive, pad; 0 no padding) and stride
     // 3. Extract the final outerSizes from maxSizes buffer
@@ -1790,12 +1782,10 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
     SmallVector<Value> maxSizes{inBatch, inChannels};
     for (size_t i = 0; i < numSpatialDims; ++i) {
       Value innerDim = innerSizes[i + 2];
-      Value outerDim = outerSizes[i + 2];
-      Value isPadding = rewriter.createOrFold<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::ugt, outerDim, innerDim);
-      Value maxDim = rewriter.createOrFold<arith::SelectOp>(loc, isPadding,
-                                                            outerDim, innerDim);
-      maxSizes.push_back(maxDim);
+      Value extractEnd = rewriter.createOrFold<arith::AddIOp>(
+          loc, extractSliceOffsets[i + 2], outerSizes[i + 2]);
+      maxSizes.push_back(
+          rewriter.createOrFold<arith::MaxUIOp>(loc, extractEnd, innerDim));
     }
 
     Value initMaxTensor =
@@ -1816,19 +1806,17 @@ Value ConvertAtenConvolutionOp::createTransposedInputPadding(
         extractSliceOffsets, outerSizes, allOnesStrides);
 
     return finalTensor;
-
-  } else {
-
-    Value initPaddedTensor =
-        createInitTensor(rewriter, loc, outerSizes, inputDTy, pad);
-
-    // Insert the original input into the outer tensor with calculated offsets
-    auto paddedInput = tensor::InsertSliceOp::create(
-        rewriter, loc,
-        torch_to_linalg::removeSizeInformation(rewriter, loc, input),
-        initPaddedTensor, insertSliceOffsets, inputSizes, strideIndexValues);
-    return paddedInput;
   }
+
+  Value initPaddedTensor =
+      createInitTensor(rewriter, loc, outerSizes, inputDTy, pad);
+
+  // Insert the original input into the outer tensor with calculated offsets
+  auto paddedInput = tensor::InsertSliceOp::create(
+      rewriter, loc,
+      torch_to_linalg::removeSizeInformation(rewriter, loc, input),
+      initPaddedTensor, insertSliceOffsets, inputSizes, strideIndexValues);
+  return paddedInput;
 }
 
 namespace {
