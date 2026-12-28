@@ -747,3 +747,376 @@ func.func @forward_avgpool_2d_unbatched(%arg0: !torch.vtensor<[3,10,10],f32>) ->
   %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %ceil_mode, %true, %none : !torch.vtensor<[3,10,10],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[3,4,4],f32>
   return %3 : !torch.vtensor<[3,4,4],f32>
 }
+
+// -----
+
+// A f16 average pool sums and divides in f32 and truncates the result to f16,
+// so a large sum does not overflow the input type.
+// CHECK-LABEL: func @forward_avg_pool1d_f16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2xf16>) outs(%{{.*}} : tensor<1x1x2xf32>)
+// CHECK:           arith.extf %{{.*}} : f16 to f32
+// CHECK:         linalg.pooling_ncw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x2xf32>, tensor<2xf32>) outs(%{{.*}} : tensor<1x1x1xf32>) -> tensor<1x1x1xf32>
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1xf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f16):
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to f16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : f16
+func.func @forward_avg_pool1d_f16(%arg0: !torch.vtensor<[1,1,2],f16>) -> !torch.vtensor<[1,1,1],f16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %0 = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %false, %true : !torch.vtensor<[1,1,2],f16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,1],f16>
+  return %3 : !torch.vtensor<[1,1,1],f16>
+}
+
+// -----
+
+// A f16 average pool sums and divides in f32 and truncates the result to f16.
+// CHECK-LABEL: func @forward_avg_pool2d_f16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2xf16>) outs(%{{.*}} : tensor<1x1x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : f16 to f32
+// CHECK:         linalg.pooling_nchw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x2x2xf32>, tensor<2x2xf32>) outs(%{{.*}} : tensor<1x1x1x1xf32>) -> tensor<1x1x1x1xf32>
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f16):
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to f16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : f16
+func.func @forward_avg_pool2d_f16(%arg0: !torch.vtensor<[1,1,2,2],f16>) -> !torch.vtensor<[1,1,1,1],f16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %false, %true, %none : !torch.vtensor<[1,1,2,2],f16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,1,1],f16>
+  return %3 : !torch.vtensor<[1,1,1,1],f16>
+}
+
+// -----
+
+// The clamped divisor path also divides in f32 for f16 input.
+// CHECK-LABEL: func @forward_avg_pool2d_f16_countincludepad_false
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2xf16>) outs(%{{.*}} : tensor<1x1x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : f16 to f32
+// CHECK:         linalg.pooling_nchw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x4x4xf32>, tensor<2x2xf32>) outs(%{{.*}} : tensor<1x1x3x3xf32>) -> tensor<1x1x3x3xf32>
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x3x3xf32>) outs(%{{.*}} : tensor<1x1x3x3xf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f16):
+// CHECK:           arith.minsi
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to f16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : f16
+func.func @forward_avg_pool2d_f16_countincludepad_false(%arg0: !torch.vtensor<[1,1,2,2],f16>) -> !torch.vtensor<[1,1,3,3],f16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %false, %false, %none : !torch.vtensor<[1,1,2,2],f16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,3,3],f16>
+  return %3 : !torch.vtensor<[1,1,3,3],f16>
+}
+
+// -----
+
+// A divisor_override is converted to f32 for f16 input.
+// CHECK-LABEL: func @forward_avg_pool2d_f16_divisor_override
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2xf16>) outs(%{{.*}} : tensor<1x1x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : f16 to f32
+// CHECK:         linalg.pooling_nchw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x2x2xf32>, tensor<2x2xf32>) outs(%{{.*}} : tensor<1x1x1x1xf32>) -> tensor<1x1x1x1xf32>
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f16):
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to f16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : f16
+func.func @forward_avg_pool2d_f16_divisor_override(%arg0: !torch.vtensor<[1,1,2,2],f16>) -> !torch.vtensor<[1,1,1,1],f16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %false, %true, %int3 : !torch.vtensor<[1,1,2,2],f16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.int -> !torch.vtensor<[1,1,1,1],f16>
+  return %3 : !torch.vtensor<[1,1,1,1],f16>
+}
+
+// -----
+
+// A bf16 average pool sums and divides in f32 and truncates the result to bf16,
+// so a large sum does not overflow the input type.
+// CHECK-LABEL: func @forward_avg_pool1d_bf16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2xbf16>) outs(%{{.*}} : tensor<1x1x2xf32>)
+// CHECK:           arith.extf %{{.*}} : bf16 to f32
+// CHECK:         linalg.pooling_ncw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x2xf32>, tensor<2xf32>) outs(%{{.*}} : tensor<1x1x1xf32>) -> tensor<1x1x1xf32>
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1xbf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: bf16):
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to bf16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : bf16
+func.func @forward_avg_pool1d_bf16(%arg0: !torch.vtensor<[1,1,2],bf16>) -> !torch.vtensor<[1,1,1],bf16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %0 = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %false, %true : !torch.vtensor<[1,1,2],bf16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,1],bf16>
+  return %3 : !torch.vtensor<[1,1,1],bf16>
+}
+
+// -----
+
+// A bf16 average pool sums and divides in f32 and truncates the result to bf16.
+// CHECK-LABEL: func @forward_avg_pool2d_bf16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2xbf16>) outs(%{{.*}} : tensor<1x1x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : bf16 to f32
+// CHECK:         linalg.pooling_nchw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x2x2xf32>, tensor<2x2xf32>) outs(%{{.*}} : tensor<1x1x1x1xf32>) -> tensor<1x1x1x1xf32>
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xbf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: bf16):
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to bf16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : bf16
+func.func @forward_avg_pool2d_bf16(%arg0: !torch.vtensor<[1,1,2,2],bf16>) -> !torch.vtensor<[1,1,1,1],bf16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %false, %true, %none : !torch.vtensor<[1,1,2,2],bf16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,1,1],bf16>
+  return %3 : !torch.vtensor<[1,1,1,1],bf16>
+}
+
+// -----
+
+// The clamped divisor path also divides in f32 for bf16 input.
+// CHECK-LABEL: func @forward_avg_pool2d_bf16_countincludepad_false
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2xbf16>) outs(%{{.*}} : tensor<1x1x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : bf16 to f32
+// CHECK:         linalg.pooling_nchw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x4x4xf32>, tensor<2x2xf32>) outs(%{{.*}} : tensor<1x1x3x3xf32>) -> tensor<1x1x3x3xf32>
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x3x3xf32>) outs(%{{.*}} : tensor<1x1x3x3xbf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: bf16):
+// CHECK:           arith.minsi
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to bf16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : bf16
+func.func @forward_avg_pool2d_bf16_countincludepad_false(%arg0: !torch.vtensor<[1,1,2,2],bf16>) -> !torch.vtensor<[1,1,3,3],bf16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %false, %false, %none : !torch.vtensor<[1,1,2,2],bf16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,3,3],bf16>
+  return %3 : !torch.vtensor<[1,1,3,3],bf16>
+}
+
+// -----
+
+// A divisor_override is converted to f32 for bf16 input.
+// CHECK-LABEL: func @forward_avg_pool2d_bf16_divisor_override
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2xbf16>) outs(%{{.*}} : tensor<1x1x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : bf16 to f32
+// CHECK:         linalg.pooling_nchw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x2x2xf32>, tensor<2x2xf32>) outs(%{{.*}} : tensor<1x1x1x1xf32>) -> tensor<1x1x1x1xf32>
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xbf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: bf16):
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to bf16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : bf16
+func.func @forward_avg_pool2d_bf16_divisor_override(%arg0: !torch.vtensor<[1,1,2,2],bf16>) -> !torch.vtensor<[1,1,1,1],bf16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %false, %true, %int3 : !torch.vtensor<[1,1,2,2],bf16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.int -> !torch.vtensor<[1,1,1,1],bf16>
+  return %3 : !torch.vtensor<[1,1,1,1],bf16>
+}
+
+// -----
+
+// An f16 avg_pool3d also sums and divides in f32 and truncates the result to f16.
+// CHECK-LABEL: func @forward_avg_pool3d_f16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2x2xf16>) outs(%{{.*}} : tensor<1x1x2x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : f16 to f32
+// CHECK:         linalg.pooling_ndhwc_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x2x2x2x1xf32>, tensor<2x2x2xf32>) outs(%{{.*}} : tensor<1x1x1x1x1xf32>)
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1x1xf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f16):
+// CHECK:           %[[AVG:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[AVG]] : f32 to f16
+// CHECK-NEXT:      linalg.yield %[[TRUNC]] : f16
+func.func @forward_avg_pool3d_f16(%arg0: !torch.vtensor<[1,1,2,2,2],f16>) -> !torch.vtensor<[1,1,1,1,1],f16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2, %int2 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1, %int1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0, %int0 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool3d %arg0, %0, %1, %2, %false, %true, %none : !torch.vtensor<[1,1,2,2,2],f16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,1,1,1],f16>
+  return %3 : !torch.vtensor<[1,1,1,1,1],f16>
+}
+
+// -----
+
+// An integer average pool keeps its element type.
+// CHECK-LABEL: func @forward_avg_pool2d_si32
+// CHECK-NOT:     arith.extf
+// CHECK:         linalg.pooling_nchw_sum {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x2x2xi32>, tensor<2x2xi32>) outs(%{{.*}} : tensor<1x1x1x1xi32>)
+// CHECK:           arith.divsi %{{.*}}, %{{.*}} : i32
+func.func @forward_avg_pool2d_si32(%arg0: !torch.vtensor<[1,1,2,2],si32>) -> !torch.vtensor<[1,1,1,1],si32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %false = torch.constant.bool false
+  %true = torch.constant.bool true
+  %none = torch.constant.none
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.avg_pool2d %arg0, %0, %1, %2, %false, %true, %none : !torch.vtensor<[1,1,2,2],si32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,1,1],si32>
+  return %3 : !torch.vtensor<[1,1,1,1],si32>
+}
+
+// -----
+
+// A f16 adaptive average pool sums, counts and divides in f32 and truncates the
+// result to f16.
+// CHECK-LABEL: func @forward_adaptive_avg_pool1d_f16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2xf16>) outs(%{{.*}} : tensor<1x1x2xf32>)
+// CHECK:           arith.extf %{{.*}} : f16 to f32
+// CHECK:         arith.constant 0.000000e+00 : f32
+// CHECK:         linalg.generic {{.*}} outs(%{{.*}}, %{{.*}} : tensor<1x1x1xf32>, tensor<1xf32>)
+// CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
+// CHECK:           arith.sitofp %{{.*}} : i64 to f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1xf32>) outs(%{{.*}} : tensor<1x1x1xf32>)
+// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1xf16>)
+// CHECK:           arith.truncf %{{.*}} : f32 to f16
+func.func @forward_adaptive_avg_pool1d_f16(%arg0: !torch.vtensor<[1,1,2],f16>) -> !torch.vtensor<[1,1,1],f16> {
+  %int1 = torch.constant.int 1
+  %0 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %1 = torch.aten.adaptive_avg_pool1d %arg0, %0 : !torch.vtensor<[1,1,2],f16>, !torch.list<int> -> !torch.vtensor<[1,1,1],f16>
+  return %1 : !torch.vtensor<[1,1,1],f16>
+}
+
+// -----
+
+// A f16 adaptive average pool sums, counts and divides in f32 and truncates the
+// result to f16.
+// CHECK-LABEL: func @forward_adaptive_avg_pool2d_f16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2xf16>) outs(%{{.*}} : tensor<1x1x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : f16 to f32
+// CHECK:         arith.constant 0.000000e+00 : f32
+// CHECK:         linalg.generic {{.*}} outs(%{{.*}}, %{{.*}} : tensor<1x1x1x1xf32>, tensor<1x1xf32>)
+// CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
+// CHECK:           arith.sitofp %{{.*}} : i64 to f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf32>)
+// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf16>)
+// CHECK:           arith.truncf %{{.*}} : f32 to f16
+func.func @forward_adaptive_avg_pool2d_f16(%arg0: !torch.vtensor<[1,1,2,2],f16>) -> !torch.vtensor<[1,1,1,1],f16> {
+  %int1 = torch.constant.int 1
+  %0 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.adaptive_avg_pool2d %arg0, %0 : !torch.vtensor<[1,1,2,2],f16>, !torch.list<int> -> !torch.vtensor<[1,1,1,1],f16>
+  return %1 : !torch.vtensor<[1,1,1,1],f16>
+}
+
+// -----
+
+// A bf16 adaptive average pool sums, counts and divides in f32 and truncates the
+// result to bf16.
+// CHECK-LABEL: func @forward_adaptive_avg_pool1d_bf16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2xbf16>) outs(%{{.*}} : tensor<1x1x2xf32>)
+// CHECK:           arith.extf %{{.*}} : bf16 to f32
+// CHECK:         arith.constant 0.000000e+00 : f32
+// CHECK:         linalg.generic {{.*}} outs(%{{.*}}, %{{.*}} : tensor<1x1x1xf32>, tensor<1xf32>)
+// CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
+// CHECK:           arith.sitofp %{{.*}} : i64 to f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1xf32>) outs(%{{.*}} : tensor<1x1x1xf32>)
+// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1xbf16>)
+// CHECK:           arith.truncf %{{.*}} : f32 to bf16
+func.func @forward_adaptive_avg_pool1d_bf16(%arg0: !torch.vtensor<[1,1,2],bf16>) -> !torch.vtensor<[1,1,1],bf16> {
+  %int1 = torch.constant.int 1
+  %0 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %1 = torch.aten.adaptive_avg_pool1d %arg0, %0 : !torch.vtensor<[1,1,2],bf16>, !torch.list<int> -> !torch.vtensor<[1,1,1],bf16>
+  return %1 : !torch.vtensor<[1,1,1],bf16>
+}
+
+// -----
+
+// A bf16 adaptive average pool sums, counts and divides in f32 and truncates the
+// result to bf16.
+// CHECK-LABEL: func @forward_adaptive_avg_pool2d_bf16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2xbf16>) outs(%{{.*}} : tensor<1x1x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : bf16 to f32
+// CHECK:         arith.constant 0.000000e+00 : f32
+// CHECK:         linalg.generic {{.*}} outs(%{{.*}}, %{{.*}} : tensor<1x1x1x1xf32>, tensor<1x1xf32>)
+// CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
+// CHECK:           arith.sitofp %{{.*}} : i64 to f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf32>)
+// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xbf16>)
+// CHECK:           arith.truncf %{{.*}} : f32 to bf16
+func.func @forward_adaptive_avg_pool2d_bf16(%arg0: !torch.vtensor<[1,1,2,2],bf16>) -> !torch.vtensor<[1,1,1,1],bf16> {
+  %int1 = torch.constant.int 1
+  %0 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.adaptive_avg_pool2d %arg0, %0 : !torch.vtensor<[1,1,2,2],bf16>, !torch.list<int> -> !torch.vtensor<[1,1,1,1],bf16>
+  return %1 : !torch.vtensor<[1,1,1,1],bf16>
+}
+
+// -----
+
+// An f16 adaptive_avg_pool3d also sums, counts and divides in f32 and truncates
+// the result to f16.
+// CHECK-LABEL: func @forward_adaptive_avg_pool3d_f16
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x2x2x2xf16>) outs(%{{.*}} : tensor<1x1x2x2x2xf32>)
+// CHECK:           arith.extf %{{.*}} : f16 to f32
+// CHECK:         arith.constant 0.000000e+00 : f32
+// CHECK:         linalg.generic {{.*}} outs(%{{.*}}, %{{.*}} : tensor<1x1x1x1x1xf32>, tensor<1x1x1xf32>)
+// CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
+// CHECK:           arith.sitofp %{{.*}} : i64 to f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1x1xf32>)
+// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK:         linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1x1xf16>)
+// CHECK:           arith.truncf %{{.*}} : f32 to f16
+func.func @forward_adaptive_avg_pool3d_f16(%arg0: !torch.vtensor<[1,1,2,2,2],f16>) -> !torch.vtensor<[1,1,1,1,1],f16> {
+  %int1 = torch.constant.int 1
+  %0 = torch.prim.ListConstruct %int1, %int1, %int1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.adaptive_avg_pool3d %arg0, %0 : !torch.vtensor<[1,1,2,2,2],f16>, !torch.list<int> -> !torch.vtensor<[1,1,1,1,1],f16>
+  return %1 : !torch.vtensor<[1,1,1,1,1],f16>
+}

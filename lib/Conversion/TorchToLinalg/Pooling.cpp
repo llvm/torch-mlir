@@ -1215,13 +1215,23 @@ LogicalResult ConvertAtenAvgPoolOp<OpTy, PoolingOpTy, Dim>::matchAndRewrite(
     return rewriter.notifyMatchFailure(op,
                                        "count_include_pad must be a constant");
 
+  // f16 and bf16 pools sum and divide in f32, so the window sum neither
+  // overflows nor loses precision in the input type. The result is truncated
+  // to the result type when dividing.
+  Value poolInput = self;
+  if (isa<Float16Type, BFloat16Type>(inputElementType))
+    poolInput = torch_to_linalg::convertTensorToElementType(
+        rewriter, loc, self, rewriter.getF32Type());
+  Type accElementType =
+      cast<RankedTensorType>(poolInput.getType()).getElementType();
+
   // `sumPool` contains the result of sumpool operation over the input.
   Value sumPool, paddedInput;
   SmallVector<Value, Dim + 2> outTensorShape;
   if (failed(createPoolingOp<PoolingOpTy>(
-          op, rewriter, self, /*supportNonFPInput=*/true, ceilMode,
+          op, rewriter, poolInput, /*supportNonFPInput=*/true, ceilMode,
           /*dimensionality=*/Dim, kernelSizeIntValues, strideInts, paddingInts,
-          dilationInts, rewriter.getZeroAttr(inputElementType), outTensorShape,
+          dilationInts, rewriter.getZeroAttr(accElementType), outTensorShape,
           paddedInput, sumPool)))
     return rewriter.notifyMatchFailure(op, "unable to compute sumpool");
 
@@ -1311,6 +1321,8 @@ LogicalResult ConvertAtenAvgPoolOp<OpTy, PoolingOpTy, Dim>::
   }
 
   Type resultElementType = cast<RankedTensorType>(resultType).getElementType();
+  Type accElementType =
+      cast<RankedTensorType>(sumPool.getType()).getElementType();
 
   PoolSizeCalculator<avgPoolDims> poolSizeCalculator(
       self, sumPool, countIncludePad, rewriter, loc);
@@ -1336,12 +1348,13 @@ LogicalResult ConvertAtenAvgPoolOp<OpTy, PoolingOpTy, Dim>::
                   b, kernelDimSizes, strideInts, paddingInts, dilationInts);
             }
             Value divisor =
-                convertScalarToDtype(b, loc, poolSize, resultElementType);
+                convertScalarToDtype(b, loc, poolSize, accElementType);
             Value avg;
-            if (isa<mlir::IntegerType>(resultElementType))
+            if (isa<mlir::IntegerType>(accElementType))
               avg = b.createOrFold<arith::DivSIOp>(loc, args[0], divisor);
-            else if (isa<mlir::FloatType>(resultElementType))
+            else if (isa<mlir::FloatType>(accElementType))
               avg = b.createOrFold<arith::DivFOp>(loc, args[0], divisor);
+            avg = convertScalarToDtype(b, loc, avg, resultElementType);
             b.createOrFold<linalg::YieldOp>(loc, avg);
           })
           .getResult(0);
@@ -1373,7 +1386,9 @@ LogicalResult ConvertAtenAvgPoolOp<OpTy, PoolingOpTy, Dim>::
                   ? divisor
                   : adaptor.getDivisorOverride();
   }
-  divisor = convertScalarToDtype(rewriter, loc, divisor, resultElementType);
+  Type accElementType =
+      cast<RankedTensorType>(sumPool.getType()).getElementType();
+  divisor = convertScalarToDtype(rewriter, loc, divisor, accElementType);
 
   Value avgPool =
       linalg::GenericOp::create(
@@ -1382,10 +1397,11 @@ LogicalResult ConvertAtenAvgPoolOp<OpTy, PoolingOpTy, Dim>::
           /*iteratorTypes=*/iteratorTypesAvg,
           [&](OpBuilder &b, Location loc, ValueRange args) {
             Value avg;
-            if (isa<mlir::IntegerType>(resultElementType))
+            if (isa<mlir::IntegerType>(accElementType))
               avg = arith::DivSIOp::create(b, loc, args[0], divisor);
-            else if (isa<mlir::FloatType>(resultElementType))
+            else if (isa<mlir::FloatType>(accElementType))
               avg = arith::DivFOp::create(b, loc, args[0], divisor);
+            avg = convertScalarToDtype(b, loc, avg, resultElementType);
             linalg::YieldOp::create(b, loc, avg);
           })
           .getResult(0);
@@ -1600,8 +1616,11 @@ public:
           linalg::YieldOp::create(b, loc, q);
         });
 
-    rewriter.replaceOpWithNewOp<tensor::CastOp>(op, outputType,
-                                                output.getResultTensors());
+    Value result = output.getResult(0);
+    if (outputType.getElementType() != elementType)
+      result = torch_to_linalg::convertTensorToElementType(
+          rewriter, loc, result, outputType.getElementType());
+    rewriter.replaceOpWithNewOp<tensor::CastOp>(op, outputType, result);
     return success();
   }
 };
@@ -1672,7 +1691,20 @@ public:
 
     Value input = adaptor.getSelf();
     RankedTensorType inputType = cast<RankedTensorType>(input.getType());
-    const Type elementType = inputType.getElementType();
+    Type elementType = inputType.getElementType();
+
+    // f16 and bf16 adaptive average pools sum, count and divide in f32, so the
+    // window sum neither overflows nor loses precision in the input type. The
+    // avg helper truncates the result to the output type.
+    if constexpr (std::is_same_v<typename AdaptivePoolingOpTraits<
+                                     OpTy>::AdaptivePoolingHelper,
+                                 AdaptiveAvgPoolingHelper<OpTy>>) {
+      if (isa<Float16Type, BFloat16Type>(elementType)) {
+        elementType = rewriter.getF32Type();
+        input = torch_to_linalg::convertTensorToElementType(rewriter, loc,
+                                                            input, elementType);
+      }
+    }
 
     // get rank of input (same as rank of output)
     const int64_t rank = inputType.getRank();

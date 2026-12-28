@@ -1517,6 +1517,53 @@ def AvgPool2dFloatModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(2, 4, 20, 20, low=-1))
 
 
+class AvgPool2dFloat16LargeSumModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ap2d = torch.nn.AvgPool2d(kernel_size=[2, 2], stride=[2, 2])
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1, -1, -1], torch.float16, True),
+        ]
+    )
+    def forward(self, x):
+        return self.ap2d(x)
+
+
+# The window sum, 240000, exceeds the f16 range; the average, 60000, does not.
+@register_test_case(module_factory=lambda: AvgPool2dFloat16LargeSumModule())
+def AvgPool2dFloat16LargeSumModule_basic(module, tu: TestUtils):
+    module.forward(torch.full((1, 2, 4, 4), 60000.0, dtype=torch.float16))
+
+
+class AvgPool2dBFloat16PrecisionModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ap2d = torch.nn.AvgPool2d(kernel_size=[2, 2], stride=[2, 2])
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1, -1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        # The test boundary is f32 because the reference backend does not take
+        # bf16 arguments.
+        return self.ap2d(x.to(torch.bfloat16)).to(torch.float32)
+
+
+# A bf16 running sum of 256 + 1 rounds to 256, which loses the 1. The average
+# of the window is 0.25.
+@register_test_case(module_factory=lambda: AvgPool2dBFloat16PrecisionModule())
+def AvgPool2dBFloat16PrecisionModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([[[[256.0, 1.0], [-256.0, 0.0]]]]))
+
+
 class AvgPool2dIntModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
