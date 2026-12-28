@@ -329,3 +329,26 @@ func.func @test_rnn_bidirectional_y_only(%arg0: !torch.vtensor<[3,2,4],f32>, %ar
   %0 = torch.operator "onnx.RNN"(%arg0, %arg1, %arg2) {torch.onnx.direction = "bidirectional", torch.onnx.hidden_size = 3 : si64} : (!torch.vtensor<[3,2,4],f32>, !torch.vtensor<[2,3,4],f32>, !torch.vtensor<[2,3,3],f32>) -> !torch.vtensor<[3,2,2,3],f32>
   return %0 : !torch.vtensor<[3,2,2,3],f32>
 }
+
+// -----
+
+// Dynamic dim 1 or 2 of R: only static sizes are checked against hidden_size.
+// CHECK-LABEL: func.func @test_rnn_dynamic_r_dim1
+// CHECK-NOT: torch.operator
+// CHECK: torch.prim.Loop
+// CHECK: torch.aten.linear {{.*}} !torch.vtensor<[?,3],f32>, !torch.vtensor<[3],f32> -> !torch.vtensor<[2,3],f32>
+func.func @test_rnn_dynamic_r_dim1(%arg0: !torch.vtensor<[3,2,4],f32>, %arg1: !torch.vtensor<[1,3,4],f32>, %arg2: !torch.vtensor<[1,?,3],f32>) -> (!torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %0:2 = torch.operator "onnx.RNN"(%arg0, %arg1, %arg2) {torch.onnx.hidden_size = 3 : si64} : (!torch.vtensor<[3,2,4],f32>, !torch.vtensor<[1,3,4],f32>, !torch.vtensor<[1,?,3],f32>) -> (!torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>)
+  return %0#0, %0#1 : !torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @test_rnn_dynamic_r_dim2
+// CHECK-NOT: torch.operator
+// CHECK: torch.prim.Loop
+// CHECK: torch.aten.linear {{.*}} !torch.vtensor<[3,?],f32>, !torch.vtensor<[3],f32> -> !torch.vtensor<[2,3],f32>
+func.func @test_rnn_dynamic_r_dim2(%arg0: !torch.vtensor<[3,2,4],f32>, %arg1: !torch.vtensor<[1,3,4],f32>, %arg2: !torch.vtensor<[1,3,?],f32>) -> (!torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
+  %0:2 = torch.operator "onnx.RNN"(%arg0, %arg1, %arg2) {torch.onnx.hidden_size = 3 : si64} : (!torch.vtensor<[3,2,4],f32>, !torch.vtensor<[1,3,4],f32>, !torch.vtensor<[1,3,?],f32>) -> (!torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>)
+  return %0#0, %0#1 : !torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>
+}

@@ -599,25 +599,7 @@ LogicalResult OnnxRnnExpander(OpBinder binder,
   // validation
   auto xTy = cast<ValueTensorType>(X.getType());
   auto wTy = cast<ValueTensorType>(W.getType());
-  auto rTy = cast<ValueTensorType>(R.getType());
-  auto rShape = rTy.getSizes();
   assert(wTy.getSizes().size() == 3);
-
-  if (rShape[1] != rShape[2])
-    return rewriter.notifyMatchFailure(
-        binder.op,
-        "R tensor must be square, but got shape: " + std::to_string(rShape[1]) +
-            "x" + std::to_string(rShape[2]));
-  int64_t r_hidden_size = rShape[1];
-
-  // validate hidden size
-  if (r_hidden_size != Torch::kUnknownSize && hidden_size != r_hidden_size) {
-    return rewriter.notifyMatchFailure(
-        binder.op, "hidden_size inferred from shape of R (" +
-                       std::to_string(r_hidden_size) +
-                       ") does not match the hidden_size attribute value (" +
-                       std::to_string(hidden_size) + ")");
-  }
 
   assertInputSizesMatch(b, X, W);
 
