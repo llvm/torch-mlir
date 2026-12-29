@@ -77,7 +77,7 @@ computeOutputTensor(Operation *op, ConversionPatternRewriter &rewriter,
                     SmallVectorImpl<int64_t> &dilationInts,
                     SmallVectorImpl<Value> &kernelSizeIntValues,
                     SmallVectorImpl<Value> &outTensorShape, Value initValue) {
-  Type elementType = cast<RankedTensorType>(self.getType()).getElementType();
+  Type elementType = initValue.getType();
   Location loc = op->getLoc();
 
   Value N = getDimOp(rewriter, loc, self, 0);
@@ -177,15 +177,19 @@ static Value padInputTensor(Operation *op, ConversionPatternRewriter &rewriter,
 }
 
 // Creates a pooling operation based on the type specified by `OpTy` and
-// arguments passed.
+// arguments passed. `initValueAttr` pads the input and initializes the output.
+// When `accInitValueAttr` is set, it initializes the output instead, and the
+// pooling op accumulates in its type.
 template <typename OpTy>
-static LogicalResult createPoolingOp(
-    Operation *op, ConversionPatternRewriter &rewriter, Value self,
-    bool supportNonFPInput, bool ceilMode, int64_t dimensionality,
-    SmallVectorImpl<Value> &kernelSizeIntValues,
-    SmallVectorImpl<int64_t> &strideInts, SmallVectorImpl<int64_t> &paddingInts,
-    SmallVectorImpl<int64_t> &dilationInts, Attribute initValueAttr,
-    SmallVectorImpl<Value> &outTensorShape, Value &paddedInput, Value &result) {
+static LogicalResult
+createPoolingOp(Operation *op, ConversionPatternRewriter &rewriter, Value self,
+                bool supportNonFPInput, bool ceilMode, int64_t dimensionality,
+                SmallVectorImpl<Value> &kernelSizeIntValues,
+                SmallVectorImpl<int64_t> &strideInts,
+                SmallVectorImpl<int64_t> &paddingInts,
+                SmallVectorImpl<int64_t> &dilationInts, Attribute initValueAttr,
+                SmallVectorImpl<Value> &outTensorShape, Value &paddedInput,
+                Value &result, Attribute accInitValueAttr = {}) {
   Location loc = op->getLoc();
   Type elementType = cast<RankedTensorType>(self.getType()).getElementType();
   if (!isa<mlir::FloatType>(elementType) && !supportNonFPInput)
@@ -198,9 +202,13 @@ static LogicalResult createPoolingOp(
       padInputTensor(op, rewriter, self, ceilMode, dimensionality, strideInts,
                      paddingInts, dilationInts, kernelSizeIntValues, initValue);
 
+  Value outInitValue = initValue;
+  if (accInitValueAttr)
+    outInitValue = arith::ConstantOp::create(rewriter, loc,
+                                             cast<TypedAttr>(accInitValueAttr));
   auto outTensorInitialized = computeOutputTensor(
       op, rewriter, self, dimensionality, ceilMode, strideInts, paddingInts,
-      dilationInts, kernelSizeIntValues, outTensorShape, initValue);
+      dilationInts, kernelSizeIntValues, outTensorShape, outInitValue);
 
   auto stridesAttr = rewriter.getI64VectorAttr(strideInts);
   auto dilationAttr = rewriter.getI64VectorAttr(dilationInts);
@@ -1216,23 +1224,21 @@ LogicalResult ConvertAtenAvgPoolOp<OpTy, PoolingOpTy, Dim>::matchAndRewrite(
                                        "count_include_pad must be a constant");
 
   // f16 and bf16 pools sum and divide in f32, so the window sum neither
-  // overflows nor loses precision in the input type. The result is truncated
-  // to the result type when dividing.
-  Value poolInput = self;
+  // overflows nor loses precision in the input type. The pooling op extends
+  // each input element to f32, and the result is truncated to the result type
+  // when dividing.
+  Attribute accZeroAttr;
   if (isa<Float16Type, BFloat16Type>(inputElementType))
-    poolInput = torch_to_linalg::convertTensorToElementType(
-        rewriter, loc, self, rewriter.getF32Type());
-  Type accElementType =
-      cast<RankedTensorType>(poolInput.getType()).getElementType();
+    accZeroAttr = rewriter.getZeroAttr(rewriter.getF32Type());
 
   // `sumPool` contains the result of sumpool operation over the input.
   Value sumPool, paddedInput;
   SmallVector<Value, Dim + 2> outTensorShape;
   if (failed(createPoolingOp<PoolingOpTy>(
-          op, rewriter, poolInput, /*supportNonFPInput=*/true, ceilMode,
+          op, rewriter, self, /*supportNonFPInput=*/true, ceilMode,
           /*dimensionality=*/Dim, kernelSizeIntValues, strideInts, paddingInts,
-          dilationInts, rewriter.getZeroAttr(accElementType), outTensorShape,
-          paddedInput, sumPool)))
+          dilationInts, rewriter.getZeroAttr(inputElementType), outTensorShape,
+          paddedInput, sumPool, accZeroAttr)))
     return rewriter.notifyMatchFailure(op, "unable to compute sumpool");
 
   // Compute the average of sumPool.
@@ -1691,20 +1697,8 @@ public:
 
     Value input = adaptor.getSelf();
     RankedTensorType inputType = cast<RankedTensorType>(input.getType());
-    Type elementType = inputType.getElementType();
-
-    // f16 and bf16 adaptive average pools sum, count and divide in f32, so the
-    // window sum neither overflows nor loses precision in the input type. The
-    // avg helper truncates the result to the output type.
-    if constexpr (std::is_same_v<typename AdaptivePoolingOpTraits<
-                                     OpTy>::AdaptivePoolingHelper,
-                                 AdaptiveAvgPoolingHelper<OpTy>>) {
-      if (isa<Float16Type, BFloat16Type>(elementType)) {
-        elementType = rewriter.getF32Type();
-        input = torch_to_linalg::convertTensorToElementType(rewriter, loc,
-                                                            input, elementType);
-      }
-    }
+    const Type inputElementType = inputType.getElementType();
+    Type elementType = inputElementType;
 
     // get rank of input (same as rank of output)
     const int64_t rank = inputType.getRank();
@@ -1713,6 +1707,17 @@ public:
     if (nonSpatial < 0) {
       return rewriter.notifyMatchFailure(op,
                                          "input has insufficient spatial dims");
+    }
+
+    // f16 and bf16 adaptive average pools sum, count and divide in f32, so the
+    // window sum neither overflows nor loses precision in the input type. Each
+    // input element is extended to f32 when it is read, and the avg helper
+    // truncates the result to the output type.
+    if constexpr (std::is_same_v<typename AdaptivePoolingOpTraits<
+                                     OpTy>::AdaptivePoolingHelper,
+                                 AdaptiveAvgPoolingHelper<OpTy>>) {
+      if (isa<Float16Type, BFloat16Type>(elementType))
+        elementType = rewriter.getF32Type();
     }
 
     typename AdaptivePoolingOpTraits<OpTy>::AdaptivePoolingHelper
@@ -1782,8 +1787,11 @@ public:
     for (int i = 0; i < rank - nonSpatial; i++) {
       highPadding.push_back(1);
     }
+    Value padValue = buffVal;
+    if (inputElementType != elementType)
+      padValue = convertScalarToDtype(rewriter, loc, buffVal, inputElementType);
     Value buffInput = torch_to_linalg::getPaddedTensor(
-        op, rewriter, input, lowPadding, highPadding, buffVal);
+        op, rewriter, input, lowPadding, highPadding, padValue);
 
     // setup indexing maps and iterator types for linalg generic op
     // for example, with rank = 4 and nonSpatial = 2:
@@ -1853,7 +1861,9 @@ public:
                 b, loc, starts[i - nonSpatial], ind[rank - nonSpatial + i]));
           }
           Value inElt = tensor::ExtractOp::create(
-              b, loc, elementType, buffInput, inputElementIndices);
+              b, loc, inputElementType, buffInput, inputElementIndices);
+          if (inputElementType != elementType)
+            inElt = convertScalarToDtype(b, loc, inElt, elementType);
           // check if we extracted at windex < end index
           for (unsigned i = 0; i < rank - nonSpatial; i++) {
             Value cond = arith::CmpIOp::create(

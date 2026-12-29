@@ -565,6 +565,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     # The avg pool lowering sums f16 and bf16 in the input type, so the sum
     # overflows or loses precision.
     "AvgPool2dBFloat16PrecisionModule_basic",
+    "AvgPool2dFloat16CountIncludePadFalseModule_basic",
     "AvgPool2dFloat16LargeSumModule_basic",
     # StableHLO scatter lowering fails bufferization for these tests.
     "ScatterAddDenseFloat16Module_basic",

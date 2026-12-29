@@ -1564,6 +1564,34 @@ def AvgPool2dBFloat16PrecisionModule_basic(module, tu: TestUtils):
     module.forward(torch.tensor([[[[256.0, 1.0], [-256.0, 0.0]]]]))
 
 
+class AvgPool2dFloat16CountIncludePadFalseModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ap2d = torch.nn.AvgPool2d(
+            kernel_size=[3, 3],
+            stride=[2, 2],
+            padding=[1, 1],
+            count_include_pad=False,
+        )
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1, -1, -1], torch.float16, True),
+        ]
+    )
+    def forward(self, x):
+        return self.ap2d(x)
+
+
+# Each window holds 4, 6 or 9 input elements, so every window sum exceeds the
+# f16 range. Dividing by the number of input elements gives 60000.
+@register_test_case(module_factory=lambda: AvgPool2dFloat16CountIncludePadFalseModule())
+def AvgPool2dFloat16CountIncludePadFalseModule_basic(module, tu: TestUtils):
+    module.forward(torch.full((1, 2, 4, 4), 60000.0, dtype=torch.float16))
+
+
 class AvgPool2dIntModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
