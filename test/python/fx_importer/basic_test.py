@@ -92,6 +92,35 @@ def test_import_frozen_exported_program_with_non_persistent_buffer():
 
 
 @run
+# CHECK-LABEL: test_import_frozen_exported_program_with_tensors_in_lists
+# CHECK:     func.func @main(%[[ARG0:[a-zA-Z0-9]+]]: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[5,2],f32>
+# CHECK:     %[[b:.+]] = torch.vtensor.literal(dense_resource<torch_tensor_1_4_torch.float32> : tensor<1x4xf32>) : !torch.vtensor<[1,4],f32>
+# CHECK:     %[[p:.+]] = torch.vtensor.literal(dense_resource<torch_tensor_1_4_torch.float32_1> : tensor<1x4xf32>) : !torch.vtensor<[1,4],f32>
+# CHECK:     %[[tensors:.+]] = torch.prim.ListConstruct %[[ARG0]], %[[b]], %[[p]] : (!torch.vtensor<[3,4],f32>, !torch.vtensor<[1,4],f32>, !torch.vtensor<[1,4],f32>) -> !torch.list<vtensor>
+# CHECK:     %[[cat:.+]] = torch.aten.cat %[[tensors]]
+# CHECK:     %[[none:.+]] = torch.constant.none
+# CHECK:     %[[i:.+]] = torch.vtensor.literal(dense_resource<torch_tensor_2_torch.int64> : tensor<2xsi64>) : !torch.vtensor<[2],si64>
+# CHECK:     %[[indices:.+]] = torch.prim.ListConstruct %[[none]], %[[i]] : (!torch.none, !torch.vtensor<[2],si64>) -> !torch.list<optional<vtensor>>
+# CHECK:     %[[index:.+]] = torch.aten.index.Tensor %[[cat]], %[[indices]]
+# CHECK:     return %[[index]]
+def test_import_frozen_exported_program_with_tensors_in_lists():
+    # Frozen buffers and parameters can be elements of a list argument, both of
+    # tensors (cat) and of optional tensors (indexing).
+    class Basic(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("b", torch.full((1, 4), 2.0))
+            self.p = nn.Parameter(torch.full((1, 4), 3.0))
+            self.register_buffer("i", torch.tensor([0, 2]))
+
+        def forward(self, x):
+            return torch.cat([x, self.b, self.p])[:, self.i]
+
+    m = fx.export_and_import(Basic(), torch.randn(3, 4))
+    print(m)
+
+
+@run
 # CHECK-LABEL: test_import_frozen_exported_program_with_func_name
 # CHECK:     func.func @test_net(%[[ARG0:[a-zA-Z0-9]+]]: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[3,4],f32>
 def test_import_frozen_exported_program_with_func_name():
