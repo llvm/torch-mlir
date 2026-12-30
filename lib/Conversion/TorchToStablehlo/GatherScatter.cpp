@@ -1567,55 +1567,93 @@ FailureOr<std::optional<double>> matchOptionalScale(Value scale) {
   return std::optional<double>(factor);
 }
 
-// Returns, for each output index of a height or width, the input index that 2-D
-// nearest upsampling copies. The step is a float. PyTorch uses a double for f64
-// inputs of a large output, so a few of those indices can differ. A `scale`
-// that disagrees with the sizes can step past the input, so the index is
-// clamped.
+// Returns which input index each output index copies along H or W, stepping in
+// `StepT` as PyTorch does. Clamped, since `scale` may not match the sizes.
+template <typename StepT>
 SmallVector<int64_t> computeNearestSourceIndices(int64_t inputSize,
                                                  int64_t outputSize,
                                                  std::optional<double> scale) {
-  bool hasScale = scale && *scale > 0.0;
-  float step = hasScale ? static_cast<float>(1.0 / *scale)
-                        : static_cast<float>(inputSize) / outputSize;
+  const bool hasScale = scale && *scale > 0.0;
+  const StepT step = hasScale ? static_cast<StepT>(1.0 / *scale)
+                              : static_cast<StepT>(inputSize) / outputSize;
   return llvm::map_to_vector(llvm::seq(outputSize), [&](int64_t i) {
-    return std::min(static_cast<int64_t>(std::floor(i * step)), inputSize - 1);
+    // PyTorch floors in float, even after a double step.
+    const float position = static_cast<float>(static_cast<StepT>(i) * step);
+    return std::min(static_cast<int64_t>(std::floor(position)), inputSize - 1);
   });
 }
 
-// Returns the source indices of H and of W. Up to an output H + W of 128,
-// PyTorch runs its channels-last kernel, which ignores the scale of an axis
-// that keeps or doubles its size (UpSampleKernel.cpp). A channels-last input
-// with C > 3 runs it too, but Torch IR has no memory format, so the input is
-// taken to be contiguous.
-SmallVector<SmallVector<int64_t>>
-computeSpatialSourceIndices(ArrayRef<int64_t> inputSizes,
-                            ArrayRef<int64_t> outputSizes,
-                            ArrayRef<std::optional<double>> scales) {
-  constexpr int64_t kMaxChannelsLastSizeSum = 128;
-  const bool isSmallOutput =
-      outputSizes[0] + outputSizes[1] <= kMaxChannelsLastSizeSum;
+// Returns the source indices of an axis as PyTorch's channels-last kernel reads
+// them (`nearest_idx` in UpSample.h).
+SmallVector<int64_t>
+computeChannelsLastSourceIndices(int64_t inputSize, int64_t outputSize,
+                                 std::optional<double> scale) {
+  const bool isScaleIgnored =
+      outputSize == inputSize || outputSize == 2 * inputSize;
+  if (!isScaleIgnored)
+    return computeNearestSourceIndices<float>(inputSize, outputSize, scale);
 
+  // Divide in integers: a float step rounds indices above 2^24.
+  const int64_t ratio = outputSize == inputSize ? 1 : 2;
+  return llvm::map_to_vector(llvm::seq(outputSize),
+                             [&](int64_t i) { return i / ratio; });
+}
+
+// Returns the source indices of H and of W, in that order, computing each axis
+// with `computeAxis`.
+SmallVector<SmallVector<int64_t>> computeSourceIndicesPerAxis(
+    ArrayRef<int64_t> inputSizes, ArrayRef<int64_t> outputSizes,
+    ArrayRef<std::optional<double>> scales,
+    llvm::function_ref<SmallVector<int64_t>(int64_t, int64_t,
+                                            std::optional<double>)>
+        computeAxis) {
   SmallVector<SmallVector<int64_t>> spatialSourceIndices;
   for (auto [inputSize, outputSize, scale] :
        llvm::zip_equal(inputSizes, outputSizes, scales)) {
-    const bool isScaleIgnored = isSmallOutput && (outputSize == inputSize ||
-                                                  outputSize == 2 * inputSize);
-    spatialSourceIndices.push_back(computeNearestSourceIndices(
-        inputSize, outputSize, isScaleIgnored ? std::nullopt : scale));
+    spatialSourceIndices.push_back(computeAxis(inputSize, outputSize, scale));
   }
   return spatialSourceIndices;
 }
 
-// Replaces `op`, a nearest upsample of the N x C x H x W tensor `input`, with
-// one gather for each of H and W whose indices are not the identity. `scales`
-// holds the scales of H and W.
+// Returns the source indices for H and W of the NCHW `inputTy`, or failure if
+// they depend on its memory format, which Torch IR doesn't record.
+FailureOr<SmallVector<SmallVector<int64_t>>>
+computeSpatialSourceIndices(RankedTensorType inputTy,
+                            ArrayRef<int64_t> outputSizes,
+                            ArrayRef<std::optional<double>> scales) {
+  // PyTorch runs its channels-last kernel for a small output, and for a
+  // channels-last input with more than 3 channels (UpSampleKernel.cpp).
+  constexpr int64_t kMaxSmallSizeSum = 128;
+  constexpr int64_t kMaxGenericChannels = 3;
+
+  ArrayRef<int64_t> inputSizes = inputTy.getShape().drop_front(2);
+  const SmallVector<SmallVector<int64_t>> channelsLastIndices =
+      computeSourceIndicesPerAxis(inputSizes, outputSizes, scales,
+                                  computeChannelsLastSourceIndices);
+  if (outputSizes[0] + outputSizes[1] <= kMaxSmallSizeSum)
+    return channelsLastIndices;
+
+  // The generic kernel steps in double for f64.
+  const SmallVector<SmallVector<int64_t>> genericIndices =
+      computeSourceIndicesPerAxis(inputSizes, outputSizes, scales,
+                                  inputTy.getElementType().isF64()
+                                      ? computeNearestSourceIndices<double>
+                                      : computeNearestSourceIndices<float>);
+  const bool canBeChannelsLast =
+      inputTy.isDynamicDim(1) || inputTy.getDimSize(1) > kMaxGenericChannels;
+  if (canBeChannelsLast && genericIndices != channelsLastIndices)
+    return failure();
+  return genericIndices;
+}
+
+// Replaces `op` with gathers along H and W of the NCHW `input`, skipping any
+// axis that does not change. `scales` is {H, W}.
 LogicalResult convertNearestUpsample2d(Operation *op, Value input,
                                        ArrayRef<std::optional<double>> scales,
                                        Type convertedOutputTy,
                                        size_t dimSizeIndexBits,
                                        ConversionPatternRewriter &rewriter) {
-  // PyTorch picks the source indices of 1-D and 3-D inputs by other rules.
+  // 1-D and 3-D inputs follow different PyTorch rules.
   auto inputTy = dyn_cast<RankedTensorType>(input.getType());
   auto outputTy = dyn_cast_if_present<RankedTensorType>(convertedOutputTy);
   const bool areRanked = inputTy && outputTy;
@@ -1628,7 +1666,7 @@ LogicalResult convertNearestUpsample2d(Operation *op, Value input,
     return rewriter.notifyMatchFailure(
         op, "expected 4-D tensors and a scale for each of H and W");
 
-  // H and W follow N and C.
+  // Skip N and C.
   ArrayRef<int64_t> inputSizes = inputTy.getShape().drop_front(2);
   ArrayRef<int64_t> outputSizes = outputTy.getShape().drop_front(2);
   const bool hasStaticSizes = !ShapedType::isDynamicShape(inputSizes) &&
@@ -1636,11 +1674,15 @@ LogicalResult convertNearestUpsample2d(Operation *op, Value input,
   if (!hasStaticSizes)
     return rewriter.notifyMatchFailure(op, "H and W must be static");
 
-  const SmallVector<SmallVector<int64_t>> spatialSourceIndices =
-      computeSpatialSourceIndices(inputSizes, outputSizes, scales);
+  const FailureOr<SmallVector<SmallVector<int64_t>>> spatialSourceIndices =
+      computeSpatialSourceIndices(inputTy, outputSizes, scales);
+  if (failed(spatialSourceIndices))
+    return rewriter.notifyMatchFailure(
+        op, "source indices depend on the input's memory format");
+
   Value output = input;
   for (auto [i, inputSize, outputSize, sourceIndices] :
-       llvm::enumerate(inputSizes, outputSizes, spatialSourceIndices)) {
+       llvm::enumerate(inputSizes, outputSizes, *spatialSourceIndices)) {
     if (llvm::equal(sourceIndices, llvm::seq(inputSize)))
       continue;
 
@@ -1692,7 +1734,7 @@ ConvertAtenOp<Aten__InterpolateSizeListScaleListOp>::matchAndRewrite(
     return rewriter.notifyMatchFailure(
         op, "recompute_scale_factor must be constant or None");
 
-  // Without a scale factor, or when it is recomputed, the sizes give the scale.
+  // No scale factor, or a recomputed one, means the sizes set the scale.
   SmallVector<std::optional<double>> scales(2);
   const bool isScaleFromSizes =
       isa<Torch::NoneType>(op.getScaleFactor().getType()) || isScaleRecomputed;

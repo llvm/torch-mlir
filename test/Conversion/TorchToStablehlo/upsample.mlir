@@ -110,6 +110,87 @@ func.func @same_size_past_size_limit(%arg0: !torch.vtensor<[1,1,3,126],f32>) -> 
 
 // -----
 
+// PyTorch steps in double for f64 inputs of a large output: column 7 reads input column 31, not 30.
+// CHECK-LABEL: func.func @f64_steps_in_double
+// CHECK:         %[[W_IDX:.*]] = stablehlo.constant dense<[0, 4, 8, 13, 17, 22, 26, 31, 35, 39, 44, 48, 53, 57, 62, 66, 70, 75, 79, 84, 88]> : tensor<21xi64>
+// CHECK:         "stablehlo.dynamic_gather"(%{{.*}}, %[[W_IDX]], %{{.*}})
+func.func @f64_steps_in_double(%arg0: !torch.vtensor<[1,3,200,93],f64>) -> !torch.vtensor<[1,3,200,21],f64> {
+  %out_h = torch.constant.int 200
+  %out_w = torch.constant.int 21
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.none
+  %scale_w = torch.constant.none
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,3,200,93],f64>, !torch.list<int>, !torch.none, !torch.none -> !torch.vtensor<[1,3,200,21],f64>
+  return %0 : !torch.vtensor<[1,3,200,21],f64>
+}
+
+// -----
+
+// The same f32 upsample steps in float.
+// CHECK-LABEL: func.func @f32_steps_in_float
+// CHECK:         %[[W_IDX:.*]] = stablehlo.constant dense<[0, 4, 8, 13, 17, 22, 26, 30, 35, 39, 44, 48, 53, 57, 61, 66, 70, 75, 79, 84, 88]> : tensor<21xi64>
+// CHECK:         "stablehlo.dynamic_gather"(%{{.*}}, %[[W_IDX]], %{{.*}})
+func.func @f32_steps_in_float(%arg0: !torch.vtensor<[1,3,200,93],f32>) -> !torch.vtensor<[1,3,200,21],f32> {
+  %out_h = torch.constant.int 200
+  %out_w = torch.constant.int 21
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.none
+  %scale_w = torch.constant.none
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,3,200,93],f32>, !torch.list<int>, !torch.none, !torch.none -> !torch.vtensor<[1,3,200,21],f32>
+  return %0 : !torch.vtensor<[1,3,200,21],f32>
+}
+
+// -----
+
+// A small output runs the channels-last kernel, which steps in float even for f64.
+// CHECK-LABEL: func.func @f64_small_output_steps_in_float
+// CHECK:         %[[W_IDX:.*]] = stablehlo.constant dense<[0, 4, 8, 13, 17, 22, 26, 30, 35, 39, 44, 48, 53, 57, 61, 66, 70, 75, 79, 84, 88]> : tensor<21xi64>
+// CHECK:         "stablehlo.dynamic_gather"(%{{.*}}, %[[W_IDX]], %{{.*}})
+func.func @f64_small_output_steps_in_float(%arg0: !torch.vtensor<[1,1,2,93],f64>) -> !torch.vtensor<[1,1,2,21],f64> {
+  %out_h = torch.constant.int 2
+  %out_w = torch.constant.int 21
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.none
+  %scale_w = torch.constant.none
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,1,2,93],f64>, !torch.list<int>, !torch.none, !torch.none -> !torch.vtensor<[1,1,2,21],f64>
+  return %0 : !torch.vtensor<[1,1,2,21],f64>
+}
+
+// -----
+
+// With 3 channels a large output never runs the channels-last kernel.
+// CHECK-LABEL: func.func @three_channels
+// CHECK:         %[[H_IDX:.*]] = stablehlo.constant dense<[0, 0, 0, 1]> : tensor<4xi64>
+// CHECK:         "stablehlo.dynamic_gather"(%{{.*}}, %[[H_IDX]], %{{.*}})
+func.func @three_channels(%arg0: !torch.vtensor<[1,3,2,125],f32>) -> !torch.vtensor<[1,3,4,125],f32> {
+  %out_h = torch.constant.int 4
+  %out_w = torch.constant.int 125
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.float 2.250000e+00
+  %scale_w = torch.constant.none
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,3,2,125],f32>, !torch.list<int>, !torch.float, !torch.none -> !torch.vtensor<[1,3,4,125],f32>
+  return %0 : !torch.vtensor<[1,3,4,125],f32>
+}
+
+// -----
+
+// Four channels are accepted when both kernels read the same indices, as for an exact doubling.
+// CHECK-LABEL: func.func @four_channels_same_indices
+// CHECK:         %[[H_IDX:.*]] = stablehlo.constant dense<[0, 0, 1, 1]> : tensor<4xi64>
+// CHECK:         "stablehlo.dynamic_gather"(%{{.*}}, %[[H_IDX]], %{{.*}})
+// CHECK:         "stablehlo.dynamic_gather"
+func.func @four_channels_same_indices(%arg0: !torch.vtensor<[1,4,2,63],f32>) -> !torch.vtensor<[1,4,4,126],f32> {
+  %out_h = torch.constant.int 4
+  %out_w = torch.constant.int 126
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.none
+  %scale_w = torch.constant.none
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,4,2,63],f32>, !torch.list<int>, !torch.none, !torch.none -> !torch.vtensor<[1,4,4,126],f32>
+  return %0 : !torch.vtensor<[1,4,4,126],f32>
+}
+
+// -----
+
 // With no scale, or one that is not positive, the step is input size / output size.
 // CHECK-LABEL: func.func @sizes_give_scale
 // CHECK:         %[[IN:.*]] = torch_c.to_builtin_tensor %arg0
@@ -212,6 +293,77 @@ func.func @interpolate_keeps_scale(%arg0: !torch.vtensor<[1,1,3,5],f32>) -> !tor
   %antialias = torch.constant.bool false
   %0 = torch.aten.__interpolate.size_list_scale_list %arg0, %size, %scales, %mode, %none, %recompute, %antialias : !torch.vtensor<[1,1,3,5],f32>, !torch.none, !torch.list<float>, !torch.str, !torch.none, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,3,11],f32>
   return %0 : !torch.vtensor<[1,1,3,11],f32>
+}
+
+// -----
+
+// A channels-last input with more than 3 channels runs the channels-last kernel, which here reads other
+// indices. Torch IR doesn't record the memory format, so neither result is safe.
+func.func @four_channels_other_indices(%arg0: !torch.vtensor<[1,4,2,125],f32>) -> !torch.vtensor<[1,4,4,125],f32> {
+  %out_h = torch.constant.int 4
+  %out_w = torch.constant.int 125
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.float 2.250000e+00
+  %scale_w = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.upsample_nearest2d'}}
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,4,2,125],f32>, !torch.list<int>, !torch.float, !torch.none -> !torch.vtensor<[1,4,4,125],f32>
+  return %0 : !torch.vtensor<[1,4,4,125],f32>
+}
+
+// -----
+
+// A dynamic channel count may be more than 3.
+func.func @dynamic_channels(%arg0: !torch.vtensor<[1,?,2,125],f32>) -> !torch.vtensor<[1,?,4,125],f32> {
+  %out_h = torch.constant.int 4
+  %out_w = torch.constant.int 125
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.float 2.250000e+00
+  %scale_w = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.upsample_nearest2d'}}
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,?,2,125],f32>, !torch.list<int>, !torch.float, !torch.none -> !torch.vtensor<[1,?,4,125],f32>
+  return %0 : !torch.vtensor<[1,?,4,125],f32>
+}
+
+// -----
+
+// The kernels also differ by step precision: double for a contiguous f64 input, float for channels-last.
+func.func @four_channels_f64(%arg0: !torch.vtensor<[1,4,200,93],f64>) -> !torch.vtensor<[1,4,200,21],f64> {
+  %out_h = torch.constant.int 200
+  %out_w = torch.constant.int 21
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.none
+  %scale_w = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.upsample_nearest2d'}}
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,4,200,93],f64>, !torch.list<int>, !torch.none, !torch.none -> !torch.vtensor<[1,4,200,21],f64>
+  return %0 : !torch.vtensor<[1,4,200,21],f64>
+}
+
+// -----
+
+// Past 2^24 a float step no longer reads a kept axis in order, but the channels-last kernel still does.
+func.func @four_channels_same_size_above_2_24(%arg0: !torch.vtensor<[1,4,16777218,1],f32>) -> !torch.vtensor<[1,4,16777218,2],f32> {
+  %out_h = torch.constant.int 16777218
+  %out_w = torch.constant.int 2
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.none
+  %scale_w = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.upsample_nearest2d'}}
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,4,16777218,1],f32>, !torch.list<int>, !torch.none, !torch.none -> !torch.vtensor<[1,4,16777218,2],f32>
+  return %0 : !torch.vtensor<[1,4,16777218,2],f32>
+}
+
+// -----
+
+// Likewise for a doubled axis: row 16777219 reads input row 8388609 in integers and 8388610 in float.
+func.func @four_channels_double_above_2_24(%arg0: !torch.vtensor<[1,4,8388611,1],f32>) -> !torch.vtensor<[1,4,16777222,2],f32> {
+  %out_h = torch.constant.int 16777222
+  %out_w = torch.constant.int 2
+  %size = torch.prim.ListConstruct %out_h, %out_w : (!torch.int, !torch.int) -> !torch.list<int>
+  %scale_h = torch.constant.none
+  %scale_w = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.upsample_nearest2d'}}
+  %0 = torch.aten.upsample_nearest2d %arg0, %size, %scale_h, %scale_w : !torch.vtensor<[1,4,8388611,1],f32>, !torch.list<int>, !torch.none, !torch.none -> !torch.vtensor<[1,4,16777222,2],f32>
+  return %0 : !torch.vtensor<[1,4,16777222,2],f32>
 }
 
 // -----
