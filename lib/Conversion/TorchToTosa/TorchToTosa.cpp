@@ -12787,17 +12787,36 @@ public:
       }
     }
 
-    // Match PyTorch nearest_idx's same-size and exact-2x compatibility cases
-    // before applying the general explicit-scale sampling formula.
+    // Match PyTorch CPU eager's nearest2d sampling. The optimized kernel uses
+    // nearest_idx's same-size and exact-2x shortcuts. The generic kernel honors
+    // explicit scales even when the output size qualifies for a shortcut.
+    // Use the imported CPU layout and output shape for f16, bf16, f32, and
+    // uint8. Preserve the legacy shortcuts for other types or unknown layouts.
+    // https://github.com/pytorch/pytorch/blob/v2.12.0/aten/src/ATen/native/cpu/UpSampleKernel.cpp#L1624-L1662
     // https://github.com/pytorch/pytorch/blob/0fabc3ba44823f257e70ce397d989c8de5e362c1/aten/src/ATen/native/UpSample.h#L339-L358
-    if (outputHeight == selfHeight)
-      scalesH = 1.0;
-    else if (outputHeight == 2 * selfHeight)
-      scalesH = 2.0;
-    if (outputWidth == selfWidth)
-      scalesW = 1.0;
-    else if (outputWidth == 2 * selfWidth)
-      scalesW = 2.0;
+    bool useLegacyShortcuts = true;
+    auto channelsLast = op->template getAttrOfType<BoolAttr>(
+        "torch.nearest2d_cpu_channels_last");
+    // Inspect the Torch operand before its unsigned dtype becomes signless i8.
+    auto inputTorchType = dyn_cast<BaseTensorType>(op->getOperand(0).getType());
+    bool isUint8 = inputTorchType && inputTorchType.hasDtype() &&
+                   inputTorchType.getDtype().isUnsignedInteger(8);
+    if (channelsLast && (selfElemTy.isF16() || selfElemTy.isBF16() ||
+                         selfElemTy.isF32() || isUint8)) {
+      useLegacyShortcuts = (channelsLast.getValue() && selfShape[1] > 3) ||
+                           (outputHeight + outputWidth <= 128);
+    }
+
+    if (useLegacyShortcuts) {
+      if (outputHeight == selfHeight)
+        scalesH = 1.0;
+      else if (outputHeight == 2 * selfHeight)
+        scalesH = 2.0;
+      if (outputWidth == selfWidth)
+        scalesW = 1.0;
+      else if (outputWidth == 2 * selfWidth)
+        scalesW = 2.0;
+    }
 
     // Reshape input
     SmallVector<int64_t> reshapedSelfShape(selfShape.begin(),
