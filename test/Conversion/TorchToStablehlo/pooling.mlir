@@ -120,7 +120,7 @@ func.func @torch.aten.max_pool2d$ceiloff(%arg0: !torch.vtensor<[1,256,56,56],f32
 // CHECK:           %[[VAL_5:.*]] = stablehlo.constant dense<0xFF800000> : tensor<f32>
 // CHECK-NOT:           %[[VAL_5:.*]] = stablehlo.constant dense<-3.40282347E+38> : tensor<f32>
 // CHECK:           %[[VAL_6:.*]] = "stablehlo.reduce_window"(%[[VAL_1]], %[[VAL_5]])
-// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [0, 0], [1, 1], [1, 1]]> : tensor<4x2xi64>, window_dilations = array<i64: 1, 1, 1, 1>, window_dimensions = array<i64: 1, 1, 3, 3>, window_strides = array<i64: 1, 1, 2, 2>}> ({
+// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [0, 0], [0, 1], [0, 1]]> : tensor<4x2xi64>, window_dilations = array<i64: 1, 1, 1, 1>, window_dimensions = array<i64: 1, 1, 3, 3>, window_strides = array<i64: 1, 1, 2, 2>}> ({
 // CHECK:           ^bb0(%[[VAL_8:.*]]: tensor<f32>, %[[VAL_9:.*]]: tensor<f32>):
 // CHECK:             %[[VAL_10:.*]] = stablehlo.maximum %[[VAL_8]], %[[VAL_9]] : tensor<f32>
 // CHECK:             stablehlo.return %[[VAL_10]] : tensor<f32>
@@ -237,7 +237,7 @@ func.func @torch.aten.max_pool1d_with_indices$empty_stride(%arg0: !torch.vtensor
 
 // CHECK-LABEL:   func.func @torch.aten.max_pool1d_with_indices$empty_stride_ceilon(
 // CHECK:           "stablehlo.reduce_window"(
-// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [0, 0], [0, 3]]> : tensor<3x2xi64>, window_dilations = array<i64: 1, 1, 1>, window_dimensions = array<i64: 1, 1, 3>, window_strides = array<i64: 1, 1, 3>}>
+// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [0, 0], [0, 2]]> : tensor<3x2xi64>, window_dilations = array<i64: 1, 1, 1>, window_dimensions = array<i64: 1, 1, 3>, window_strides = array<i64: 1, 1, 3>}>
 func.func @torch.aten.max_pool1d_with_indices$empty_stride_ceilon(%arg0: !torch.vtensor<[1,3,7],f32>) -> (!torch.vtensor<[1,3,3],f32>, !torch.vtensor<[1,3,3],si64>) {
   %int3 = torch.constant.int 3
   %int0 = torch.constant.int 0
@@ -365,4 +365,155 @@ func.func @torch.aten.avg_pool1d$asymmetric_padding(%arg0: !torch.vtensor<[1,3,3
   %2 = torch.prim.ListConstruct %int1, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
   %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %false, %true : !torch.vtensor<[1,3,32],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,3,17],f32>
   return %3 : !torch.vtensor<[1,3,17],f32>
+}
+
+// -----
+
+// The last window reads one cell past the explicit padding. The divisor counts
+// the explicit padding, but not that cell.
+// CHECK-LABEL: func.func @avg_pool1d$ceil_count_include_pad(
+// CHECK: "stablehlo.reduce_window"{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [1, 2]]>
+// CHECK: %[[ONES:.*]] = stablehlo.pad %{{.*}}, low = [0, 0, 1], high = [0, 0, 1], interior = [0, 0, 0]
+// CHECK: "stablehlo.reduce_window"(%[[ONES]], %{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [0, 1]]>
+// CHECK: stablehlo.divide
+func.func @avg_pool1d$ceil_count_include_pad(%arg0: !torch.vtensor<[1,1,6],f32>) -> !torch.vtensor<[1,1,4],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %kernel = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %0 = torch.aten.avg_pool1d %arg0, %kernel, %stride, %padding, %true, %true : !torch.vtensor<[1,1,6],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,4],f32>
+  return %0 : !torch.vtensor<[1,1,4],f32>
+}
+
+// -----
+
+// A bf16 input is summed, counted and divided in f32: in bf16 both the sum and
+// the count would stop at 256.
+// CHECK-LABEL: func.func @avg_pool2d$ceil_bf16(
+// CHECK: %[[INPUT:.*]] = stablehlo.convert %{{.*}} : (tensor<1x1x4x4xbf16>) -> tensor<1x1x4x4xf32>
+// CHECK: %[[SUM:.*]] = "stablehlo.reduce_window"(%[[INPUT]], %{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [0, 1], [0, 1]]>
+// CHECK-NOT: stablehlo.pad
+// CHECK: %[[COUNT:.*]] = "stablehlo.reduce_window"{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [0, 1], [0, 1]]>
+// CHECK: %[[AVG:.*]] = stablehlo.divide %[[SUM]], %[[COUNT]] : tensor<1x1x2x2xf32>
+// CHECK: stablehlo.convert %[[AVG]] : (tensor<1x1x2x2xf32>) -> tensor<1x1x2x2xbf16>
+func.func @avg_pool2d$ceil_bf16(%arg0: !torch.vtensor<[1,1,4,4],bf16>) -> !torch.vtensor<[1,1,2,2],bf16> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %kernel = torch.prim.ListConstruct %int3, %int3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.avg_pool2d %arg0, %kernel, %stride, %padding, %true, %false, %none : !torch.vtensor<[1,1,4,4],bf16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,2,2],bf16>
+  return %0 : !torch.vtensor<[1,1,2,2],bf16>
+}
+
+// -----
+
+// A dynamic dim is padded by min(stride - 1, window - padding - 1).
+// CHECK-LABEL: func.func @avg_pool1d$ceil_dynamic(
+// CHECK: "stablehlo.reduce_window"{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [1, 2]]>
+func.func @avg_pool1d$ceil_dynamic(%arg0: !torch.vtensor<[1,1,?],f32>) -> !torch.vtensor<[1,1,?],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %kernel = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %0 = torch.aten.avg_pool1d %arg0, %kernel, %stride, %padding, %true, %true : !torch.vtensor<[1,1,?],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,?],f32>
+  return %0 : !torch.vtensor<[1,1,?],f32>
+}
+
+// -----
+
+// Only trailing padding is added: leading padding would shift every window.
+// CHECK-LABEL: func.func @max_pool1d$ceil_trailing_padding(
+// CHECK: "stablehlo.reduce_window"{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [1, 2]]>
+func.func @max_pool1d$ceil_trailing_padding(%arg0: !torch.vtensor<[1,1,8],f32>) -> !torch.vtensor<[1,1,5],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %kernel = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %dilation = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %0 = torch.aten.max_pool1d %arg0, %kernel, %stride, %padding, %dilation, %true : !torch.vtensor<[1,1,8],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,1,5],f32>
+  return %0 : !torch.vtensor<[1,1,5],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @max_pool2d_with_indices$ceil(
+// CHECK: "stablehlo.reduce_window"{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [0, 1], [0, 1]]>
+func.func @max_pool2d_with_indices$ceil(%arg0: !torch.vtensor<[1,1,4,4],f32>) -> (!torch.vtensor<[1,1,2,2],f32>, !torch.vtensor<[1,1,2,2],si64>) {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %kernel = torch.prim.ListConstruct %int3, %int3 : (!torch.int, !torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %dilation = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %0, %1 = torch.aten.max_pool2d_with_indices %arg0, %kernel, %stride, %padding, %dilation, %true : !torch.vtensor<[1,1,4,4],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,1,2,2],f32>, !torch.vtensor<[1,1,2,2],si64>
+  return %0, %1 : !torch.vtensor<[1,1,2,2],f32>, !torch.vtensor<[1,1,2,2],si64>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @max_pool1d_with_indices$ceil_dynamic(
+// CHECK: "stablehlo.reduce_window"{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [0, 1]]>
+func.func @max_pool1d_with_indices$ceil_dynamic(%arg0: !torch.vtensor<[1,1,?],f32>) -> (!torch.vtensor<[1,1,?],f32>, !torch.vtensor<[1,1,?],si64>) {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %kernel = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %dilation = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %0, %1 = torch.aten.max_pool1d_with_indices %arg0, %kernel, %stride, %padding, %dilation, %true : !torch.vtensor<[1,1,?],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,1,?],f32>, !torch.vtensor<[1,1,?],si64>
+  return %0, %1 : !torch.vtensor<[1,1,?],f32>, !torch.vtensor<[1,1,?],si64>
+}
+
+// -----
+
+// Without a count window the bf16 sum is still taken in f32.
+// CHECK-LABEL: func.func @avg_pool2d$bf16_kernel_divisor(
+// CHECK: %[[INPUT:.*]] = stablehlo.convert %{{.*}} : (tensor<1x1x20x20xbf16>) -> tensor<1x1x20x20xf32>
+// CHECK: %[[SUM:.*]] = "stablehlo.reduce_window"(%[[INPUT]],
+// CHECK: %[[AVG:.*]] = chlo.broadcast_divide %[[SUM]],
+// CHECK: stablehlo.convert %[[AVG]] : (tensor<1x1x1x1xf32>) -> tensor<1x1x1x1xbf16>
+func.func @avg_pool2d$bf16_kernel_divisor(%arg0: !torch.vtensor<[1,1,20,20],bf16>) -> !torch.vtensor<[1,1,1,1],bf16> {
+  %int0 = torch.constant.int 0
+  %int20 = torch.constant.int 20
+  %true = torch.constant.bool true
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %kernel = torch.prim.ListConstruct %int20, %int20 : (!torch.int, !torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.avg_pool2d %arg0, %kernel, %kernel, %padding, %false, %true, %none : !torch.vtensor<[1,1,20,20],bf16>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,1,1,1],bf16>
+  return %0 : !torch.vtensor<[1,1,1,1],bf16>
 }

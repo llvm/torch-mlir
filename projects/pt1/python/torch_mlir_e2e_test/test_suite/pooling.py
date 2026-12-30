@@ -3355,3 +3355,180 @@ class AvgPool1dCountIncludePadWithCeil(torch.nn.Module):
 @register_test_case(module_factory=lambda: AvgPool1dCountIncludePadWithCeil())
 def AvgPool1dCountIncludePadWithCeil_basic(module, tu: TestUtils):
     module.forward(tu.rand(2, 3, 12, low=-1))
+
+
+# ==============================================================================
+
+# ceil_mode cases in which the last window reads past the explicit padding.
+
+
+class AvgPool1dCeilModeOverhangModule(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 3, 12], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.avg_pool1d(
+            x,
+            kernel_size=[3],
+            stride=[2],
+            padding=[1],
+            ceil_mode=True,
+            count_include_pad=True,
+        )
+
+
+@register_test_case(module_factory=lambda: AvgPool1dCeilModeOverhangModule())
+def AvgPool1dCeilModeOverhangModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3, 12, low=-1))
+
+
+class AvgPool3dCeilModeOverhangModule(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 2, 6, 6, 8], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.avg_pool3d(
+            x,
+            kernel_size=[3, 3, 3],
+            stride=[2, 2, 2],
+            padding=[1, 1, 1],
+            ceil_mode=True,
+            count_include_pad=True,
+            divisor_override=None,
+        )
+
+
+@register_test_case(module_factory=lambda: AvgPool3dCeilModeOverhangModule())
+def AvgPool3dCeilModeOverhangModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 2, 6, 6, 8, low=-1))
+
+
+class MaxPool1dWithIndicesCeilModeOverhangModule(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.max_pool1d_with_indices(
+            x, kernel_size=[3], stride=[2], padding=[0], dilation=[1], ceil_mode=True
+        )
+
+
+@register_test_case(module_factory=lambda: MaxPool1dWithIndicesCeilModeOverhangModule())
+def MaxPool1dWithIndicesCeilModeOverhangModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3, 8, low=-1))
+
+
+class MaxPool2dWithIndicesCeilModeOverhangModule(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1, -1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.max_pool2d_with_indices(
+            x,
+            kernel_size=[3, 3],
+            stride=[2, 2],
+            padding=[0, 0],
+            dilation=[1, 1],
+            ceil_mode=True,
+        )
+
+
+@register_test_case(module_factory=lambda: MaxPool2dWithIndicesCeilModeOverhangModule())
+def MaxPool2dWithIndicesCeilModeOverhangModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 2, 8, 8, low=-1))
+
+
+class AvgPool2dBf16LargeWindowModule(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 1, 20, 20], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        # A window of 400 ones: summed or counted in bf16, it stops at 256.
+        pooled = torch.ops.aten.avg_pool2d(
+            x.to(torch.bfloat16),
+            kernel_size=[20, 20],
+            stride=[20, 20],
+            padding=[0, 0],
+            ceil_mode=False,
+            count_include_pad=True,
+            divisor_override=None,
+        )
+        return pooled.to(torch.float32)
+
+
+@register_test_case(module_factory=lambda: AvgPool2dBf16LargeWindowModule())
+def AvgPool2dBf16LargeWindowModule_basic(module, tu: TestUtils):
+    module.forward(torch.ones(1, 1, 20, 20))
+
+
+class AvgPool2dBf16LargeWindowCountExcludePadModule(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([1, 1, 20, 20], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        # A window of 400 ones: summed or counted in bf16, it stops at 256.
+        pooled = torch.ops.aten.avg_pool2d(
+            x.to(torch.bfloat16),
+            kernel_size=[20, 20],
+            stride=[20, 20],
+            padding=[0, 0],
+            ceil_mode=False,
+            count_include_pad=False,
+            divisor_override=None,
+        )
+        return pooled.to(torch.float32)
+
+
+@register_test_case(
+    module_factory=lambda: AvgPool2dBf16LargeWindowCountExcludePadModule()
+)
+def AvgPool2dBf16LargeWindowCountExcludePadModule_basic(module, tu: TestUtils):
+    module.forward(torch.ones(1, 1, 20, 20))
