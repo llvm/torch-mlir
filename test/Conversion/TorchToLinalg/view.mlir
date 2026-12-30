@@ -308,3 +308,59 @@ func.func @gather_graph(%arg0: !torch.vtensor<[5,3],f32>, %arg1: !torch.vtensor<
   %9 = torch.aten.unflatten.int %8, %int0, %5 : !torch.vtensor<[?,3],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[?,?,3],f32>
   return %9 : !torch.vtensor<[?,?,3],f32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.view$staticEmpty
+// CHECK:         %[[EMPTY:.*]] = tensor.empty() : tensor<0x2x12xf32>
+// CHECK:         %[[RES:.*]] = torch_c.from_builtin_tensor %[[EMPTY]]
+// CHECK:         return %[[RES]]
+func.func @torch.aten.view$staticEmpty(%arg0: !torch.vtensor<[0,12],f32>) -> !torch.vtensor<[0,2,12],f32> {
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %int12 = torch.constant.int 12
+  %sizes = torch.prim.ListConstruct %int0, %int2, %int12 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.view %arg0, %sizes : !torch.vtensor<[0,12],f32>, !torch.list<int> -> !torch.vtensor<[0,2,12],f32>
+  return %0 : !torch.vtensor<[0,2,12],f32>
+}
+
+// -----
+
+// The dynamic size cannot be inferred next to a static 0 size, so the lowering
+// takes it from the size list.
+// CHECK-LABEL: func.func @torch.aten.unflatten.int$zeroAndDynamicSize
+// CHECK-SAME:    %{{.*}}: !torch.vtensor<[?,12],f32>, %[[ARG1:.*]]: !torch.int
+// CHECK-NOT:     arith.divsi
+// CHECK:         %[[N:.*]] = torch_c.to_i64 %[[ARG1]]
+// CHECK-NOT:     arith.divsi
+// CHECK:         %[[SHAPE:.*]] = tensor.from_elements %{{.*}}, %[[N]], %{{.*}} : tensor<3xi64>
+// CHECK:         tensor.reshape %{{.*}}(%[[SHAPE]]) : (tensor<?x12xf32>, tensor<3xi64>) -> tensor<0x?x12xf32>
+func.func @torch.aten.unflatten.int$zeroAndDynamicSize(%arg0: !torch.vtensor<[?,12],f32>, %arg1: !torch.int) -> !torch.vtensor<[0,?,12],f32> {
+  %int0 = torch.constant.int 0
+  %sizes = torch.prim.ListConstruct %int0, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[?,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[0,?,12],f32>
+  return %0 : !torch.vtensor<[0,?,12],f32>
+}
+
+// -----
+
+// tensor.reshape cannot infer a -1 size, so these two cases have no lowering.
+func.func @torch.aten.unflatten.int$zeroAndInferredSize(%arg0: !torch.vtensor<[0,12],f32>) -> !torch.vtensor<[0,?,12],f32> {
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %sizes = torch.prim.ListConstruct %int0, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.unflatten.int'}}
+  %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[0,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[0,?,12],f32>
+  return %0 : !torch.vtensor<[0,?,12],f32>
+}
+
+// -----
+
+func.func @torch.aten.unflatten.int$dynamicAndInferredSize(%arg0: !torch.vtensor<[?,12],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,?,12],f32> {
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %sizes = torch.prim.ListConstruct %arg1, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.unflatten.int'}}
+  %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[?,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[?,?,12],f32>
+  return %0 : !torch.vtensor<[?,?,12],f32>
+}

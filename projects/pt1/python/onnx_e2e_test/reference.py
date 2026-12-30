@@ -7,6 +7,7 @@
 import numpy as np
 from onnx.reference import ReferenceEvaluator
 from onnx.reference.ops.op_conv_integer import ConvInteger as _OnnxConvInteger
+from onnx.reference.ops.op_gru import GRU as _OnnxGRU
 from onnx.reference.ops.op_qlinear_conv import QLinearConv as _OnnxQLinearConv
 
 from .utils import has_default_domain_contrib_op
@@ -52,7 +53,55 @@ class QLinearConv(_OnnxQLinearConv):
         return super()._run(x, x_scale, x_zero_point, w, w_scale, *args, **kwargs)
 
 
-_NEW_OPS = [ConvInteger, QLinearConv]
+class GRU(_OnnxGRU):
+    """Forward GRU with spec-compliant ``layout=1`` support.
+
+    The onnx 1.17 reference reads ``batch_size = X.shape[1]`` before transposing
+    ``X`` from ``[batch, seq, input]``, squeezes ``initial_h`` on axis 0
+    instead of axis 1, and returns ``Y[:, :, -1, :]`` instead of
+    ``Y[:, -1, :, :]`` for ``Y_h``. Transpose inputs to ``layout=0`` and
+    transpose outputs back. onnx 1.23.0 is the first release with these fixes.
+
+    The onnx 1.17 reference also ignores ``direction``, ``activations`` and
+    ``clip``, so raise if a test sets one of them to a non-default value. Such
+    tests must set ``use_onnxruntime_reference``. onnx 1.23.0 supports
+    ``direction``, but still ignores the other two.
+    """
+
+    op_domain = ""
+
+    def _run(self, X, W, R, B=None, sequence_lens=None, initial_h=None, **kwargs):
+        self._check_supported(**kwargs)
+        if kwargs.get("layout", 0) != 1:
+            return super()._run(X, W, R, B, sequence_lens, initial_h, **kwargs)
+        X = np.swapaxes(X, 0, 1)
+        if initial_h is not None:
+            initial_h = np.swapaxes(initial_h, 0, 1)
+        prev_layout = self.layout
+        self.layout = 0
+        try:
+            outs = super()._run(
+                X, W, R, B, sequence_lens, initial_h, **{**kwargs, "layout": 0}
+            )
+        finally:
+            self.layout = prev_layout
+        Y = np.transpose(outs[0], [2, 0, 1, 3])
+        if len(outs) == 1:
+            return (Y,)
+        Y_h = np.swapaxes(outs[1], 0, 1)
+        return (Y, Y_h)
+
+    @staticmethod
+    def _check_supported(direction=None, activations=None, clip=None, **_):
+        if direction not in (None, "forward"):
+            raise NotImplementedError(f"GRU reference: direction={direction!r}")
+        if activations and list(activations) != ["Sigmoid", "Tanh"]:
+            raise NotImplementedError(f"GRU reference: activations={activations!r}")
+        if clip is not None:
+            raise NotImplementedError(f"GRU reference: clip={clip!r}")
+
+
+_NEW_OPS = [ConvInteger, GRU, QLinearConv]
 
 
 # Model metadata key a test sets (through
