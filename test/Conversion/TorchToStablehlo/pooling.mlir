@@ -366,3 +366,124 @@ func.func @torch.aten.avg_pool1d$asymmetric_padding(%arg0: !torch.vtensor<[1,3,3
   %3 = torch.aten.avg_pool1d %arg0, %0, %1, %2, %false, %true : !torch.vtensor<[1,3,32],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,3,17],f32>
   return %3 : !torch.vtensor<[1,3,17],f32>
 }
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.cumprod(
+// CHECK-SAME:                                  %[[ARG0:.*]]: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
+// CHECK:           %[[T0:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[2,3],f32> -> tensor<2x3xf32>
+// CHECK:           %[[CONV_IN:.*]] = stablehlo.convert %[[T0]] : (tensor<2x3xf32>) -> tensor<2x3xf64>
+// CHECK:           %[[INIT:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+// CHECK:           %[[RES:.*]] = "stablehlo.reduce_window"(%[[CONV_IN]], %[[INIT]])
+// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [2, 0]]> : tensor<2x2xi64>, window_dilations = array<i64: 1, 1>, window_dimensions = array<i64: 1, 3>, window_strides = array<i64: 1, 1>}> ({
+// CHECK:           ^bb0(%[[A0:.*]]: tensor<f64>, %[[A1:.*]]: tensor<f64>):
+// CHECK:             %[[MUL:.*]] = stablehlo.multiply %[[A0]], %[[A1]] : tensor<f64>
+// CHECK:             stablehlo.return %[[MUL]] : tensor<f64>
+// CHECK:           }) : (tensor<2x3xf64>, tensor<f64>) -> tensor<2x3xf64>
+// CHECK:           %[[CONV_OUT:.*]] = stablehlo.convert %[[RES]] : (tensor<2x3xf64>) -> tensor<2x3xf32>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[CONV_OUT]] : tensor<2x3xf32> -> !torch.vtensor<[2,3],f32>
+// CHECK:           return %[[OUT]] : !torch.vtensor<[2,3],f32>
+func.func @torch.aten.cumprod(%arg0: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
+  %int1 = torch.constant.int 1
+  %none = torch.constant.none
+  %0 = torch.aten.cumprod %arg0, %int1, %none : !torch.vtensor<[2,3],f32>, !torch.int, !torch.none -> !torch.vtensor<[2,3],f32>
+  return %0 : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.cumprod$bf16(
+// CHECK-SAME:                                       %[[ARG0:.*]]: !torch.vtensor<[2,3],bf16>) -> !torch.vtensor<[2,3],bf16> {
+// CHECK:           %[[T0:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[2,3],bf16> -> tensor<2x3xbf16>
+// CHECK:           %[[CONV_IN:.*]] = stablehlo.convert %[[T0]] : (tensor<2x3xbf16>) -> tensor<2x3xf32>
+// CHECK:           %[[INIT:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+// CHECK:           %[[RES:.*]] = "stablehlo.reduce_window"(%[[CONV_IN]], %[[INIT]])
+// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [2, 0]]> : tensor<2x2xi64>, window_dilations = array<i64: 1, 1>, window_dimensions = array<i64: 1, 3>, window_strides = array<i64: 1, 1>}> ({
+// CHECK:           ^bb0(%[[A0:.*]]: tensor<f32>, %[[A1:.*]]: tensor<f32>):
+// CHECK:             %[[MUL:.*]] = stablehlo.multiply %[[A0]], %[[A1]] : tensor<f32>
+// CHECK:             stablehlo.return %[[MUL]] : tensor<f32>
+// CHECK:           }) : (tensor<2x3xf32>, tensor<f32>) -> tensor<2x3xf32>
+// CHECK:           %[[CONV_OUT:.*]] = stablehlo.convert %[[RES]] : (tensor<2x3xf32>) -> tensor<2x3xbf16>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[CONV_OUT]] : tensor<2x3xbf16> -> !torch.vtensor<[2,3],bf16>
+// CHECK:           return %[[OUT]] : !torch.vtensor<[2,3],bf16>
+func.func @torch.aten.cumprod$bf16(%arg0: !torch.vtensor<[2,3],bf16>) -> !torch.vtensor<[2,3],bf16> {
+  %int1 = torch.constant.int 1
+  %none = torch.constant.none
+  %0 = torch.aten.cumprod %arg0, %int1, %none : !torch.vtensor<[2,3],bf16>, !torch.int, !torch.none -> !torch.vtensor<[2,3],bf16>
+  return %0 : !torch.vtensor<[2,3],bf16>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.cumprod$negative_dim_int32(
+// CHECK-SAME:                                                   %[[ARG0:.*]]: !torch.vtensor<[?,3],si32>) -> !torch.vtensor<[?,3],si64> {
+// CHECK:           %[[T0:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[?,3],si32> -> tensor<?x3xi32>
+// CHECK:           %[[CONV:.*]] = stablehlo.convert %[[T0]] : (tensor<?x3xi32>) -> tensor<?x3xi64>
+// CHECK:           %[[INIT:.*]] = stablehlo.constant dense<1> : tensor<i64>
+// CHECK:           %[[RES:.*]] = "stablehlo.reduce_window"(%[[CONV]], %[[INIT]])
+// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [2, 0]]> : tensor<2x2xi64>, window_dilations = array<i64: 1, 1>, window_dimensions = array<i64: 1, 3>, window_strides = array<i64: 1, 1>}> ({
+// CHECK:           ^bb0(%[[A0:.*]]: tensor<i64>, %[[A1:.*]]: tensor<i64>):
+// CHECK:             %[[MUL:.*]] = stablehlo.multiply %[[A0]], %[[A1]] : tensor<i64>
+// CHECK:             stablehlo.return %[[MUL]] : tensor<i64>
+// CHECK:           }) : (tensor<?x3xi64>, tensor<i64>) -> tensor<?x3xi64>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[RES]] : tensor<?x3xi64> -> !torch.vtensor<[?,3],si64>
+// CHECK:           return %[[OUT]] : !torch.vtensor<[?,3],si64>
+func.func @torch.aten.cumprod$negative_dim_int32(%arg0: !torch.vtensor<[?,3],si32>) -> !torch.vtensor<[?,3],si64> {
+  %int-1 = torch.constant.int -1
+  %none = torch.constant.none
+  %0 = torch.aten.cumprod %arg0, %int-1, %none : !torch.vtensor<[?,3],si32>, !torch.int, !torch.none -> !torch.vtensor<[?,3],si64>
+  return %0 : !torch.vtensor<[?,3],si64>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.cumprod$explicit_dtype(
+// CHECK-SAME:                                                 %[[ARG0:.*]]: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f64> {
+// CHECK:           %[[T0:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[2,3],f32> -> tensor<2x3xf32>
+// CHECK:           %[[CONV:.*]] = stablehlo.convert %[[T0]] : (tensor<2x3xf32>) -> tensor<2x3xf64>
+// CHECK:           %[[INIT:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+// CHECK:           %[[RES:.*]] = "stablehlo.reduce_window"(%[[CONV]], %[[INIT]])
+// CHECK{LITERAL}:    <{padding = dense<[[1, 0], [0, 0]]> : tensor<2x2xi64>, window_dilations = array<i64: 1, 1>, window_dimensions = array<i64: 2, 1>, window_strides = array<i64: 1, 1>}> ({
+// CHECK:           ^bb0(%[[A0:.*]]: tensor<f64>, %[[A1:.*]]: tensor<f64>):
+// CHECK:             %[[MUL:.*]] = stablehlo.multiply %[[A0]], %[[A1]] : tensor<f64>
+// CHECK:             stablehlo.return %[[MUL]] : tensor<f64>
+// CHECK:           }) : (tensor<2x3xf64>, tensor<f64>) -> tensor<2x3xf64>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[RES]] : tensor<2x3xf64> -> !torch.vtensor<[2,3],f64>
+// CHECK:           return %[[OUT]] : !torch.vtensor<[2,3],f64>
+func.func @torch.aten.cumprod$explicit_dtype(%arg0: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f64> {
+  %int0 = torch.constant.int 0
+  %int7 = torch.constant.int 7
+  %0 = torch.aten.cumprod %arg0, %int0, %int7 : !torch.vtensor<[2,3],f32>, !torch.int, !torch.int -> !torch.vtensor<[2,3],f64>
+  return %0 : !torch.vtensor<[2,3],f64>
+}
+
+// -----
+
+func.func @torch.aten.cumprod$dynamic_dim(%arg0: !torch.vtensor<[2,?],f32>) -> !torch.vtensor<[2,?],f32> {
+  %int1 = torch.constant.int 1
+  %none = torch.constant.none
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.cumprod'}}
+  %0 = torch.aten.cumprod %arg0, %int1, %none : !torch.vtensor<[2,?],f32>, !torch.int, !torch.none -> !torch.vtensor<[2,?],f32>
+  return %0 : !torch.vtensor<[2,?],f32>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @torch.aten.cumprod$bool(
+// CHECK-SAME:                                       %[[ARG0:.*]]: !torch.vtensor<[2,3],i1>) -> !torch.vtensor<[2,3],i1> {
+// CHECK:           %[[T0:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[2,3],i1> -> tensor<2x3xi1>
+// CHECK:           %[[INIT:.*]] = stablehlo.constant dense<true> : tensor<i1>
+// CHECK:           %[[RES:.*]] = "stablehlo.reduce_window"(%[[T0]], %[[INIT]])
+// CHECK{LITERAL}:    <{padding = dense<[[0, 0], [2, 0]]> : tensor<2x2xi64>, window_dilations = array<i64: 1, 1>, window_dimensions = array<i64: 1, 3>, window_strides = array<i64: 1, 1>}> ({
+// CHECK:           ^bb0(%[[A0:.*]]: tensor<i1>, %[[A1:.*]]: tensor<i1>):
+// CHECK:             %[[AND:.*]] = stablehlo.and %[[A0]], %[[A1]] : tensor<i1>
+// CHECK:             stablehlo.return %[[AND]] : tensor<i1>
+// CHECK:           }) : (tensor<2x3xi1>, tensor<i1>) -> tensor<2x3xi1>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[RES]] : tensor<2x3xi1> -> !torch.vtensor<[2,3],i1>
+// CHECK:           return %[[OUT]] : !torch.vtensor<[2,3],i1>
+func.func @torch.aten.cumprod$bool(%arg0: !torch.vtensor<[2,3],i1>) -> !torch.vtensor<[2,3],i1> {
+  %int1 = torch.constant.int 1
+  %int11 = torch.constant.int 11
+  %0 = torch.aten.cumprod %arg0, %int1, %int11 : !torch.vtensor<[2,3],i1>, !torch.int, !torch.int -> !torch.vtensor<[2,3],i1>
+  return %0 : !torch.vtensor<[2,3],i1>
+}
