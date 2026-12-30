@@ -1647,8 +1647,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         // Refer https://onnx.ai/onnx/operators/onnx__Selu.html for the default
         // alpha and gamma values.
         if (binder.tensorOperand(operand) ||
-            binder.f32FloatAttr(alpha, "alpha", 1.67326) ||
-            binder.f32FloatAttr(gamma, "gamma", 1.0507) ||
+            binder.f32FloatAttr(alpha, "alpha", 1.67326319217681884765625) ||
+            binder.f32FloatAttr(gamma, "gamma", 1.05070102214813232421875) ||
             binder.tensorResultType(resultType))
           return failure();
 
@@ -2953,7 +2953,7 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         return success();
       });
   patterns.onOp(
-      "Softsign", 22, [](OpBinder binder, ConversionPatternRewriter &rewriter) {
+      "Softsign", 1, [](OpBinder binder, ConversionPatternRewriter &rewriter) {
         Torch::ValueTensorType resultType;
         Value input;
         if (binder.tensorOperand(input) ||

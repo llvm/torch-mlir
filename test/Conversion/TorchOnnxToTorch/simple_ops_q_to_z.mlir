@@ -1195,6 +1195,17 @@ func.func @test_softsign(%arg0: !torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[
 
 // -----
 
+// CHECK-LABEL: func.func @test_softsign_opset_1
+func.func @test_softsign_opset_1(%arg0: !torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,5],f32> attributes {torch.onnx_meta.opset_version = 1 : si64} {
+  // CHECK: %[[ABS:.+]] = torch.aten.abs %arg0
+  // CHECK: %[[ADD:.+]] = torch.aten.add.Scalar %[[ABS]]
+  // CHECK: torch.aten.div.Tensor %arg0, %[[ADD]]
+  %0 = torch.operator "onnx.Softsign"(%arg0) : (!torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,5],f32>
+  return %0 : !torch.vtensor<[3,4,5],f32>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @test_selu
 func.func @test_selu(%arg0: !torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,5],f32> attributes {torch.onnx_meta.opset_version = 6 : si64} {
   // CHECK-DAG: %[[F1:.+]] = torch.constant.float 1
@@ -1202,6 +1213,19 @@ func.func @test_selu(%arg0: !torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,
   // CHECK-DAG: %[[F3:.+]] = torch.constant.float 3
   // CHECK: %[[ELU:.+]] = torch.aten.elu %arg0, %[[F2]], %[[F3]], %[[F1]]
   %0 = torch.operator "onnx.Selu"(%arg0) {torch.onnx.alpha = 2.000000e+00 : f32, torch.onnx.gamma = 3.000000e+00 : f32} : (!torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,5],f32>
+  return %0 : !torch.vtensor<[3,4,5],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @test_selu_default_attributes
+func.func @test_selu_default_attributes(%arg0: !torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,5],f32> attributes {torch.onnx_meta.opset_version = 6 : si64} {
+  // The defaults of the ONNX standard, which are f32 numbers.
+  // CHECK-DAG: %[[ALPHA:.+]] = torch.constant.float 1.6732631921768188
+  // CHECK-DAG: %[[GAMMA:.+]] = torch.constant.float 1.0507010221481323
+  // CHECK-DAG: %[[ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: torch.aten.elu %arg0, %[[ALPHA]], %[[GAMMA]], %[[ONE]]
+  %0 = torch.operator "onnx.Selu"(%arg0) : (!torch.vtensor<[3,4,5],f32>) -> !torch.vtensor<[3,4,5],f32>
   return %0 : !torch.vtensor<[3,4,5],f32>
 }
 
