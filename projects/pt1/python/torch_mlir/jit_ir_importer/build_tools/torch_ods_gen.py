@@ -920,6 +920,9 @@ def emit_ops(emitter_td: TextEmitter, registry: Registry):
     emit(
         "aten::empty.memory_format : (int[], int?, int?, Device?, bool?, int?) -> (Tensor)"
     )
+    emit(
+        "aten::empty_permuted : (int[], int[], int?, int?, Device?, bool?) -> (Tensor)"
+    )
     emit("aten::empty_strided : (int[], int[], int?, int?, Device?, bool?) -> (Tensor)")
     emit("aten::expand : (Tensor, int[], bool) -> (Tensor)")
     emit("aten::expand_as : (Tensor, Tensor) -> (Tensor)")

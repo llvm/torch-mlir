@@ -1965,6 +1965,33 @@ def EmptyStridedModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class EmptyPermutedModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([5, 3, 1], torch.float32, True), ([], torch.float32, True)])
+    def forward(self, a, b):
+        x = torch.ops.aten.empty_permuted([5, 3, 1], [0, 2, 1], dtype=torch.float32)
+        y = torch.ops.aten.empty_permuted([5, 3, 1], [2, 1, 0], dtype=torch.float32)
+        scalar = torch.ops.aten.empty_permuted([], [], dtype=torch.float32)
+        # Initialize every element before comparing allocation results or views.
+        x.copy_(a)
+        y.copy_(a)
+        scalar.copy_(b)
+        return x, y, scalar, y.transpose(0, 1).reshape(15)
+
+
+@register_test_case(module_factory=lambda: EmptyPermutedModule())
+def EmptyPermutedModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.arange(15, dtype=torch.float32).reshape(5, 3, 1), torch.tensor(2.5)
+    )
+
+
+# ==============================================================================
+
+
 class EmptyStridedSizeIntStrideModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
