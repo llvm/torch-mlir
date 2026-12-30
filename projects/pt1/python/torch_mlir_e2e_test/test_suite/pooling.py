@@ -2755,6 +2755,94 @@ def MaxUnpool2dModule_3dInput_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class MaxUnpool2dModule_overlap(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 2, 2, 6], torch.float32, True),
+            ([2, 2, 2, 6], torch.int64, True),
+        ]
+    )
+    def forward(self, x, indices):
+        return torch.ops.aten.max_unpool2d(x, indices, (3, 7))
+
+
+@register_test_case(module_factory=lambda: MaxUnpool2dModule_overlap())
+def MaxUnpool2dModule_overlap_basic(module, tu: TestUtils):
+    input = tu.rand(2, 2, 3, 7)
+    pool = torch.nn.MaxPool2d(kernel_size=(2, 2), stride=(1, 1), return_indices=True)
+    output, indices = pool(input)
+
+    module.forward(output, indices)
+
+
+# ==============================================================================
+
+
+class MaxUnpool2dModule_overlap_padding(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 2, 2, 4], torch.float32, True),
+            ([2, 2, 2, 4], torch.int64, True),
+        ]
+    )
+    def forward(self, x, indices):
+        return torch.ops.aten.max_unpool2d(x, indices, (4, 8))
+
+
+@register_test_case(module_factory=lambda: MaxUnpool2dModule_overlap_padding())
+def MaxUnpool2dModule_overlap_padding_basic(module, tu: TestUtils):
+    input = tu.rand(2, 2, 4, 8)
+    pool = torch.nn.MaxPool2d(
+        kernel_size=(3, 3), stride=(2, 2), padding=(1, 1), return_indices=True
+    )
+    output, indices = pool(input)
+
+    module.forward(output, indices)
+
+
+# ==============================================================================
+
+
+class MaxUnpool3dModule_overlap(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1, 2, 2, 4], torch.float32, True),
+            ([-1, -1, 2, 2, 4], torch.int64, True),
+        ]
+    )
+    def forward(self, x, indices):
+        return torch.ops.aten.max_unpool3d(x, indices, (3, 4, 5), (1, 2, 1), (0, 0, 0))
+
+
+@register_test_case(module_factory=lambda: MaxUnpool3dModule_overlap())
+def MaxUnpool3dModule_overlap_basic(module, tu: TestUtils):
+    input = tu.rand(2, 2, 3, 4, 5)
+    pool = torch.nn.MaxPool3d(
+        kernel_size=(2, 2, 2), stride=(1, 2, 1), padding=(0, 0, 0), return_indices=True
+    )
+    output, indices = pool(input)
+
+    module.forward(output, indices)
+
+
+# ==============================================================================
+
+
 class MaxUnpool3dModule(torch.nn.Module):
     def __init__(self):
         super().__init__()

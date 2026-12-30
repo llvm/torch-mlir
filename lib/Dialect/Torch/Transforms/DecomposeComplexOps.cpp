@@ -12665,6 +12665,213 @@ public:
 } // namespace
 
 namespace {
+// Decompose `aten.max_unpool2d` and `aten.max_unpool3d` into `aten.view`,
+// `aten.zeros`, `aten.scatter.src`, and `aten.view`:
+//
+//   src  = aten.view(self,    [leading..., prod(in_spatial)])
+//   idx  = aten.view(indices, [leading..., prod(in_spatial)])
+//   zero = aten.zeros([leading..., prod(out_spatial)], dtype=self.dtype)
+//   out  = aten.scatter.src(zero, dim=leadingDims, idx, src)
+//   res  = aten.view(out, [leading..., out_spatial...])
+//
+// This runs in O(#in) linear time and handles arbitrary stride, padding, and
+// overlapping pooling windows uniformly across all backends.
+template <typename OpTy, int64_t SpatialDims>
+class DecomposeAtenMaxUnpoolOp : public OpRewritePattern<OpTy> {
+public:
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    MLIRContext *context = op.getContext();
+    Value self = op.getSelf();
+    Value indices = op.getIndices();
+
+    auto selfType = dyn_cast<BaseTensorType>(self.getType());
+    auto indicesType = dyn_cast<BaseTensorType>(indices.getType());
+    auto resultType = dyn_cast<BaseTensorType>(op.getType());
+    if (!selfType || !indicesType || !resultType || !selfType.hasSizes() ||
+        !selfType.hasDtype() || !indicesType.hasSizes() ||
+        !indicesType.hasDtype()) {
+      return rewriter.notifyMatchFailure(
+          op, "expected ranked tensors with known dtypes");
+    }
+
+    ArrayRef<int64_t> selfSizes = selfType.getSizes();
+    ArrayRef<int64_t> indicesSizes = indicesType.getSizes();
+    int64_t rank = static_cast<int64_t>(selfSizes.size());
+    if (rank != SpatialDims + 1 && rank != SpatialDims + 2) {
+      return rewriter.notifyMatchFailure(
+          op, "unexpected input rank for max_unpool");
+    }
+    if (static_cast<int64_t>(indicesSizes.size()) != rank) {
+      return rewriter.notifyMatchFailure(
+          op, "expected self and indices to have the same rank");
+    }
+    int64_t leadingDims = rank - SpatialDims;
+
+    SmallVector<Value> outputSizeElems;
+    if (!getListConstructElements(op.getOutputSize(), outputSizeElems) ||
+        (static_cast<int64_t>(outputSizeElems.size()) != SpatialDims &&
+         static_cast<int64_t>(outputSizeElems.size()) != rank)) {
+      return rewriter.notifyMatchFailure(
+          op, "expected output_size to be a list construct of spatial dims");
+    }
+    ArrayRef<Value> outputSpatialSizes =
+        ArrayRef<Value>(outputSizeElems).take_back(SpatialDims);
+
+    // Collect leading dimension values and static sizes.
+    SmallVector<Value> leadingSizeValues;
+    SmallVector<int64_t> selfFlatStaticShape;
+    SmallVector<int64_t> indicesFlatStaticShape;
+    SmallVector<int64_t> outFlatStaticShape;
+    for (int64_t i = 0; i < leadingDims; ++i) {
+      int64_t selfDim = selfSizes[i];
+      int64_t outDim = selfDim;
+      if (resultType.hasSizes() &&
+          static_cast<int64_t>(resultType.getSizes().size()) == rank &&
+          resultType.getSizes()[i] != kUnknownSize) {
+        outDim = resultType.getSizes()[i];
+      }
+      if (selfDim != kUnknownSize) {
+        leadingSizeValues.push_back(ConstantIntOp::create(
+            rewriter, loc, rewriter.getI64IntegerAttr(selfDim)));
+      } else {
+        Value dimIdx =
+            ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(i));
+        leadingSizeValues.push_back(
+            AtenSizeIntOp::create(rewriter, loc, self, dimIdx));
+      }
+      selfFlatStaticShape.push_back(selfDim);
+      indicesFlatStaticShape.push_back(indicesSizes[i]);
+      outFlatStaticShape.push_back(outDim);
+    }
+
+    // Compute flattened input spatial size (runtime Value and static size).
+    int64_t staticSelfSpatialProd = 1;
+    bool selfSpatialAllStatic = true;
+    int64_t staticIndicesSpatialProd = 1;
+    bool indicesSpatialAllStatic = true;
+    for (int64_t i = leadingDims; i < rank; ++i) {
+      if (selfSizes[i] == kUnknownSize)
+        selfSpatialAllStatic = false;
+      else
+        staticSelfSpatialProd *= selfSizes[i];
+      if (indicesSizes[i] == kUnknownSize)
+        indicesSpatialAllStatic = false;
+      else
+        staticIndicesSpatialProd *= indicesSizes[i];
+    }
+    Value inSpatialProd;
+    if (selfSpatialAllStatic) {
+      inSpatialProd = ConstantIntOp::create(
+          rewriter, loc, rewriter.getI64IntegerAttr(staticSelfSpatialProd));
+    } else {
+      for (int64_t i = leadingDims; i < rank; ++i) {
+        Value dimVal;
+        if (selfSizes[i] != kUnknownSize) {
+          dimVal = ConstantIntOp::create(
+              rewriter, loc, rewriter.getI64IntegerAttr(selfSizes[i]));
+        } else {
+          Value dimIdx = ConstantIntOp::create(rewriter, loc,
+                                               rewriter.getI64IntegerAttr(i));
+          dimVal = AtenSizeIntOp::create(rewriter, loc, self, dimIdx);
+        }
+        inSpatialProd =
+            inSpatialProd
+                ? AtenMulIntOp::create(rewriter, loc, inSpatialProd, dimVal)
+                : dimVal;
+      }
+    }
+    selfFlatStaticShape.push_back(selfSpatialAllStatic ? staticSelfSpatialProd
+                                                       : kUnknownSize);
+    indicesFlatStaticShape.push_back(
+        indicesSpatialAllStatic ? staticIndicesSpatialProd : kUnknownSize);
+
+    // Compute flattened output spatial size (runtime Value and static size).
+    int64_t staticOutSpatialProd = 1;
+    bool outSpatialAllStatic = true;
+    for (int64_t i = 0; i < SpatialDims; ++i) {
+      int64_t staticDim = kUnknownSize;
+      if (matchPattern(outputSpatialSizes[i], m_TorchConstantInt(&staticDim))) {
+        staticOutSpatialProd *= staticDim;
+      } else if (resultType.hasSizes() &&
+                 static_cast<int64_t>(resultType.getSizes().size()) == rank &&
+                 resultType.getSizes()[leadingDims + i] != kUnknownSize) {
+        staticOutSpatialProd *= resultType.getSizes()[leadingDims + i];
+      } else {
+        outSpatialAllStatic = false;
+      }
+    }
+    Value outSpatialProd;
+    if (outSpatialAllStatic) {
+      outSpatialProd = ConstantIntOp::create(
+          rewriter, loc, rewriter.getI64IntegerAttr(staticOutSpatialProd));
+    } else {
+      for (Value dimVal : outputSpatialSizes) {
+        outSpatialProd =
+            outSpatialProd
+                ? AtenMulIntOp::create(rewriter, loc, outSpatialProd, dimVal)
+                : dimVal;
+      }
+    }
+    outFlatStaticShape.push_back(outSpatialAllStatic ? staticOutSpatialProd
+                                                     : kUnknownSize);
+
+    auto listIntType = ListType::get(IntType::get(context));
+
+    SmallVector<Value> inFlatShapeElems(leadingSizeValues.begin(),
+                                        leadingSizeValues.end());
+    inFlatShapeElems.push_back(inSpatialProd);
+    Value inFlatShapeList = PrimListConstructOp::create(
+        rewriter, loc, listIntType, inFlatShapeElems);
+
+    SmallVector<Value> outFlatShapeElems(leadingSizeValues.begin(),
+                                         leadingSizeValues.end());
+    outFlatShapeElems.push_back(outSpatialProd);
+    Value outFlatShapeList = PrimListConstructOp::create(
+        rewriter, loc, listIntType, outFlatShapeElems);
+
+    SmallVector<Value> outShapeElems(leadingSizeValues.begin(),
+                                     leadingSizeValues.end());
+    outShapeElems.append(outputSpatialSizes.begin(), outputSpatialSizes.end());
+    Value outShapeList =
+        PrimListConstructOp::create(rewriter, loc, listIntType, outShapeElems);
+
+    auto selfFlatType = cast<BaseTensorType>(selfType.getWithSizesAndDtype(
+        selfFlatStaticShape, selfType.getDtype()));
+    auto indicesFlatType =
+        cast<BaseTensorType>(indicesType.getWithSizesAndDtype(
+            indicesFlatStaticShape, indicesType.getDtype()));
+    auto outFlatType = cast<BaseTensorType>(resultType.getWithSizesAndDtype(
+        outFlatStaticShape, selfType.getDtype()));
+
+    Value srcFlat =
+        AtenViewOp::create(rewriter, loc, selfFlatType, self, inFlatShapeList);
+    Value idxFlat = AtenViewOp::create(rewriter, loc, indicesFlatType, indices,
+                                       inFlatShapeList);
+
+    Value cstNone = ConstantNoneOp::create(rewriter, loc);
+    Value dtype = getDtypeIntValueForType(rewriter, loc, selfType.getDtype());
+    Value zerosFlat =
+        AtenZerosOp::create(rewriter, loc, outFlatType, outFlatShapeList, dtype,
+                            /*layout=*/cstNone,
+                            /*device=*/cstNone,
+                            /*pin_memory=*/cstNone);
+
+    Value scatterDim = ConstantIntOp::create(
+        rewriter, loc, rewriter.getI64IntegerAttr(leadingDims));
+    Value scatteredFlat = AtenScatterSrcOp::create(
+        rewriter, loc, outFlatType, zerosFlat, scatterDim, idxFlat, srcFlat);
+
+    rewriter.replaceOpWithNewOp<AtenViewOp>(op, op.getType(), scatteredFlat,
+                                            outShapeList);
+    return success();
+  }
+};
+} // namespace
+
+namespace {
 // Decompose prims.sum into aten.sum
 class DecomposePrimsSumOp : public OpRewritePattern<PrimsSumOp> {
 public:
@@ -14436,6 +14643,10 @@ public:
     addPatternIfTargetOpIsIllegal<DecomposeAtenHannWindowPeriodicOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenScalarTensor>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenScatterValueOp>(patterns);
+    addPatternIfTargetOpIsIllegal<
+        DecomposeAtenMaxUnpoolOp<AtenMaxUnpool2dOp, 2>>(patterns);
+    addPatternIfTargetOpIsIllegal<
+        DecomposeAtenMaxUnpoolOp<AtenMaxUnpool3dOp, 3>>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenSgnOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposePrimsSumOp>(patterns);
     addPatternIfTargetOpIsIllegal<DecomposeAtenTypeAsOp>(patterns);
