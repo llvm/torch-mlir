@@ -1015,11 +1015,13 @@ func.func @forward_avg_pool2d_si32(%arg0: !torch.vtensor<[1,1,2,2],si32>) -> !to
 // CHECK:           arith.select %{{.*}}, %[[EXT]], %{{.*}} : f32
 // CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
 // CHECK:           arith.sitofp %{{.*}} : i64 to f32
-// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}} : tensor<1xf32>) outs(%{{.*}} : tensor<1x1x1xf32>)
-// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
-// CHECK:         linalg.generic {{.*}} ins(%[[AVG]] : tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1xf16>)
-// CHECK:           %[[TRUNC:.*]] = arith.truncf %{{.*}} : f32 to f16
+// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1xf32>, tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1xf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f32, %{{.*}}: f16):
+// CHECK-NEXT:      %[[DIV:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[DIV]] : f32 to f16
 // CHECK-NEXT:      linalg.yield %[[TRUNC]] : f16
+// CHECK-NEXT:    } -> tensor<1x1x1xf16>
+// CHECK-NEXT:    tensor.cast %[[AVG]]
 func.func @forward_adaptive_avg_pool1d_f16(%arg0: !torch.vtensor<[1,1,2],f16>) -> !torch.vtensor<[1,1,1],f16> {
   %int1 = torch.constant.int 1
   %0 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
@@ -1041,11 +1043,13 @@ func.func @forward_adaptive_avg_pool1d_f16(%arg0: !torch.vtensor<[1,1,2],f16>) -
 // CHECK:           arith.select %{{.*}}, %[[EXT]], %{{.*}} : f32
 // CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
 // CHECK:           arith.sitofp %{{.*}} : i64 to f32
-// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf32>)
-// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
-// CHECK:         linalg.generic {{.*}} ins(%[[AVG]] : tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf16>)
-// CHECK:           %[[TRUNC:.*]] = arith.truncf %{{.*}} : f32 to f16
+// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1xf32>, tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f32, %{{.*}}: f16):
+// CHECK-NEXT:      %[[DIV:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[DIV]] : f32 to f16
 // CHECK-NEXT:      linalg.yield %[[TRUNC]] : f16
+// CHECK-NEXT:    } -> tensor<1x1x1x1xf16>
+// CHECK-NEXT:    tensor.cast %[[AVG]]
 func.func @forward_adaptive_avg_pool2d_f16(%arg0: !torch.vtensor<[1,1,2,2],f16>) -> !torch.vtensor<[1,1,1,1],f16> {
   %int1 = torch.constant.int 1
   %0 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
@@ -1067,11 +1071,13 @@ func.func @forward_adaptive_avg_pool2d_f16(%arg0: !torch.vtensor<[1,1,2,2],f16>)
 // CHECK:           arith.select %{{.*}}, %[[EXT]], %{{.*}} : f32
 // CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
 // CHECK:           arith.sitofp %{{.*}} : i64 to f32
-// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}} : tensor<1xf32>) outs(%{{.*}} : tensor<1x1x1xf32>)
-// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
-// CHECK:         linalg.generic {{.*}} ins(%[[AVG]] : tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1xbf16>)
-// CHECK:           %[[TRUNC:.*]] = arith.truncf %{{.*}} : f32 to bf16
+// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1xf32>, tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1xbf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f32, %{{.*}}: bf16):
+// CHECK-NEXT:      %[[DIV:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[DIV]] : f32 to bf16
 // CHECK-NEXT:      linalg.yield %[[TRUNC]] : bf16
+// CHECK-NEXT:    } -> tensor<1x1x1xbf16>
+// CHECK-NEXT:    tensor.cast %[[AVG]]
 func.func @forward_adaptive_avg_pool1d_bf16(%arg0: !torch.vtensor<[1,1,2],bf16>) -> !torch.vtensor<[1,1,1],bf16> {
   %int1 = torch.constant.int 1
   %0 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
@@ -1093,11 +1099,13 @@ func.func @forward_adaptive_avg_pool1d_bf16(%arg0: !torch.vtensor<[1,1,2],bf16>)
 // CHECK:           arith.select %{{.*}}, %[[EXT]], %{{.*}} : f32
 // CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
 // CHECK:           arith.sitofp %{{.*}} : i64 to f32
-// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xf32>)
-// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
-// CHECK:         linalg.generic {{.*}} ins(%[[AVG]] : tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xbf16>)
-// CHECK:           %[[TRUNC:.*]] = arith.truncf %{{.*}} : f32 to bf16
+// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1xf32>, tensor<1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1xbf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f32, %{{.*}}: bf16):
+// CHECK-NEXT:      %[[DIV:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[DIV]] : f32 to bf16
 // CHECK-NEXT:      linalg.yield %[[TRUNC]] : bf16
+// CHECK-NEXT:    } -> tensor<1x1x1x1xbf16>
+// CHECK-NEXT:    tensor.cast %[[AVG]]
 func.func @forward_adaptive_avg_pool2d_bf16(%arg0: !torch.vtensor<[1,1,2,2],bf16>) -> !torch.vtensor<[1,1,1,1],bf16> {
   %int1 = torch.constant.int 1
   %0 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
@@ -1119,11 +1127,13 @@ func.func @forward_adaptive_avg_pool2d_bf16(%arg0: !torch.vtensor<[1,1,2,2],bf16
 // CHECK:           arith.select %{{.*}}, %[[EXT]], %{{.*}} : f32
 // CHECK:           arith.addf %{{.*}}, %{{.*}} : f32
 // CHECK:           arith.sitofp %{{.*}} : i64 to f32
-// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}} : tensor<1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1x1xf32>)
-// CHECK:           arith.divf %{{.*}}, %{{.*}} : f32
-// CHECK:         linalg.generic {{.*}} ins(%[[AVG]] : tensor<1x1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1x1xf16>)
-// CHECK:           %[[TRUNC:.*]] = arith.truncf %{{.*}} : f32 to f16
+// CHECK:         %[[AVG:.*]] = linalg.generic {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x1x1xf32>, tensor<1x1x1x1x1xf32>) outs(%{{.*}} : tensor<1x1x1x1x1xf16>)
+// CHECK-NEXT:    ^bb0(%{{.*}}: f32, %{{.*}}: f32, %{{.*}}: f16):
+// CHECK-NEXT:      %[[DIV:.*]] = arith.divf %{{.*}}, %{{.*}} : f32
+// CHECK-NEXT:      %[[TRUNC:.*]] = arith.truncf %[[DIV]] : f32 to f16
 // CHECK-NEXT:      linalg.yield %[[TRUNC]] : f16
+// CHECK-NEXT:    } -> tensor<1x1x1x1x1xf16>
+// CHECK-NEXT:    tensor.cast %[[AVG]]
 func.func @forward_adaptive_avg_pool3d_f16(%arg0: !torch.vtensor<[1,1,2,2,2],f16>) -> !torch.vtensor<[1,1,1,1,1],f16> {
   %int1 = torch.constant.int 1
   %0 = torch.prim.ListConstruct %int1, %int1, %int1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>

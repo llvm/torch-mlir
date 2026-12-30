@@ -1607,26 +1607,40 @@ public:
                           const SmallVector<AffineExpr> &outputExprs) {
 
     Location loc = op->getLoc();
-    SmallVector<AffineMap> indexingMaps1 = AffineMap::inferFromExprList(
-        {auxTensorExprs, outputExprs}, op.getContext());
+    // When the sum is accumulated in a wider type, the divide reads it as an
+    // input and writes the quotient, truncated to the output type, into a new
+    // tensor.
+    Type outElementType = outputType.getElementType();
+    SmallVector<Value> inputs = {auxTensorReturn};
+    SmallVector<ArrayRef<AffineExpr>> exprs = {auxTensorExprs};
+    Value outTensor = adaptivePoolOutput;
+    if (outElementType != elementType) {
+      inputs.push_back(adaptivePoolOutput);
+      exprs.push_back(outputExprs);
+      outTensor = tensor::EmptyOp::create(
+          rewriter, loc,
+          tensor::getMixedSizes(rewriter, loc, adaptivePoolOutput),
+          outElementType);
+    }
+    exprs.push_back(outputExprs);
+    SmallVector<AffineMap> indexingMaps1 =
+        AffineMap::inferFromExprList(exprs, op.getContext());
     SmallVector<utils::IteratorType> iteratorTypes1(
         rank, utils::IteratorType::parallel);
     auto output = linalg::GenericOp::create(
-        rewriter, loc, /*resultTensorTypes=*/adaptivePoolOutput.getType(),
-        /*inputs=*/auxTensorReturn,
-        /*outputs=*/adaptivePoolOutput,
+        rewriter, loc, /*resultTensorTypes=*/outTensor.getType(),
+        /*inputs=*/inputs,
+        /*outputs=*/outTensor,
         /*indexingMaps=*/indexingMaps1,
         /*iteratorTypes=*/iteratorTypes1,
         [&](OpBuilder &b, Location loc, ValueRange args) {
           Value q = arith::DivFOp::create(b, loc, args[1], args[0]);
+          q = convertScalarToDtype(b, loc, q, outElementType);
           linalg::YieldOp::create(b, loc, q);
         });
 
-    Value result = output.getResult(0);
-    if (outputType.getElementType() != elementType)
-      result = torch_to_linalg::convertTensorToElementType(
-          rewriter, loc, result, outputType.getElementType());
-    rewriter.replaceOpWithNewOp<tensor::CastOp>(op, outputType, result);
+    rewriter.replaceOpWithNewOp<tensor::CastOp>(op, outputType,
+                                                output.getResult(0));
     return success();
   }
 };
