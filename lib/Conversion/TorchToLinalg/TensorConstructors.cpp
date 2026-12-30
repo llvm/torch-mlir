@@ -221,8 +221,10 @@ public:
           sizes.push_back(dimSize);
           continue;
         }
+        Value dimSizeValue =
+            getValueOrCreateConstantIndexOp(rewriter, loc, dimSize);
         Value rest = rewriter.createOrFold<arith::SubIOp>(
-            loc, getValueOrCreateConstantIndexOp(rewriter, loc, dimSize),
+            loc, dimSizeValue,
             getValueOrCreateConstantIndexOp(rewriter, loc, lowCrop[dim]));
         Value size = rewriter.createOrFold<arith::SubIOp>(
             loc, rest,
