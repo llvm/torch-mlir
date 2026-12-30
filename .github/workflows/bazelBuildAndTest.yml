@@ -108,4 +108,4 @@ jobs:
           subject: GitHub Action Bazel Build and Test failed!
           body: Bazel Build job failed! See https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }} for more information.
           to: ${{ secrets.MAIL_RECEIVER }}
-          from: Torch-MLIR Bazel Build GitHub Actions
+          from: Torch-MLIR Bazel Build GitHub Actions <${{ secrets.SMTP_USERNAME }}>
