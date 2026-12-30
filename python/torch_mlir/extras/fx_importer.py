@@ -2568,6 +2568,13 @@ class GraphNodeImporter:
                 ) or SCALAR_TYPE_TO_TORCH_MLIR_TYPE.get(
                     element_type
                 ) == val_type, f"Heterogeneous lists are not supported: expected {element_type}, got {val_type}"
+            elif isinstance(operand, torch.Tensor):
+                # Buffers and parameters of a frozen program are not nodes.
+                assert (
+                    element_type == "vtensor"
+                ), f"Heterogeneous lists are not supported: expected {element_type}, got {operand_type}"
+                with loc:
+                    val = self._import_literal(operand)
             else:
                 assert (is_optional_type and operand_type is NoneType) or (
                     element_type == operand_type
