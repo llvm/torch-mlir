@@ -659,6 +659,49 @@ public:
 };
 } // namespace
 
+// Finds the position of the constant -1 size in `sizes`, if there is one. Fails
+// if the -1 size is ambiguous: next to a constant 0 size or another -1 size.
+static FailureOr<std::optional<int64_t>>
+findInferredSizePosition(ArrayRef<Value> sizes) {
+  std::optional<int64_t> inferredPos;
+  bool hasZeroSize = false;
+  for (auto [i, size] : llvm::enumerate(sizes)) {
+    int64_t sizeInt;
+    if (!matchPattern(size, m_TorchConstantInt(&sizeInt)))
+      continue;
+    if (sizeInt == -1 && inferredPos)
+      return failure();
+    if (sizeInt == -1)
+      inferredPos = i;
+    hasZeroSize |= sizeInt == 0;
+  }
+  if (inferredPos && hasZeroSize)
+    return failure();
+  return inferredPos;
+}
+
+// Computes the unflatten size at `inferredPos`: `flattenedSize` divided by the
+// product of the other sizes. Asserts at runtime that the product is positive.
+// `sizes` must have at least two elements.
+static Value inferUnflattenSize(OpBuilder &b, Location loc, Value flattenedSize,
+                                ArrayRef<Value> sizes, int64_t inferredPos) {
+  Value product;
+  for (auto [i, size] : llvm::enumerate(sizes)) {
+    if (static_cast<int64_t>(i) == inferredPos)
+      continue;
+    product = product ? arith::MulIOp::create(b, loc, product, size) : size;
+  }
+
+  Value zero = arith::ConstantIntOp::create(b, loc, 0, /*width=*/64);
+  Value isPositive =
+      arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sgt, product, zero);
+  cf::AssertOp::create(
+      b, loc, isPositive,
+      b.getStringAttr("the product of the sizes next to a -1 size must be "
+                      "positive"));
+  return arith::DivSIOp::create(b, loc, flattenedSize, product);
+}
+
 // Lower aten.unflatten.int into tensor.expand_shape
 namespace {
 class ConvertAtenUnflattenIntOp
@@ -719,14 +762,15 @@ public:
           op, "Must be able to either infer expansion dims, or retrieve them "
               "from list construct");
 
-    // Unlike aten.unflatten.int, tensor.reshape cannot infer a -1 size.
-    if (!useExpandShape && llvm::any_of(reassocSizes, [](Value size) {
-          int64_t sizeInt;
-          return matchPattern(size, m_TorchConstantInt(&sizeInt)) &&
-                 sizeInt == -1;
-        }))
-      return rewriter.notifyMatchFailure(
-          op, "unimplemented: -1 size that tensor.expand_shape cannot infer");
+    // tensor.reshape cannot infer a -1 size, so its lowering computes the size.
+    std::optional<int64_t> inferredPos;
+    if (!useExpandShape) {
+      auto maybeInferredPos = findInferredSizePosition(reassocSizes);
+      if (failed(maybeInferredPos))
+        return rewriter.notifyMatchFailure(
+            op, "a -1 size is ambiguous when another size is 0 or -1");
+      inferredPos = *maybeInferredPos;
+    }
 
     // Check if the output tensor type has all static shapes while the input
     // tensor type doesn't Note: unflatten changes the shape, so we need to
@@ -796,6 +840,9 @@ public:
                                             reassocSizes);
       SmallVector<Value> inputShape = getTensorSizes(rewriter, loc, self);
       inputShape = castIndexVectorToInt64Vector(rewriter, loc, inputShape);
+      if (inferredPos)
+        reassocSizes[*inferredPos] = inferUnflattenSize(
+            rewriter, loc, inputShape[dimInt], reassocSizes, *inferredPos);
       SmallVector<Value> outputShape(inputShape.begin(),
                                      inputShape.begin() + dimInt);
       if (inputRank > 0) {

@@ -344,7 +344,7 @@ func.func @torch.aten.unflatten.int$zeroAndDynamicSize(%arg0: !torch.vtensor<[?,
 
 // -----
 
-// tensor.reshape cannot infer a -1 size, so these two cases have no lowering.
+// A -1 size next to a static 0 size is ambiguous.
 func.func @torch.aten.unflatten.int$zeroAndInferredSize(%arg0: !torch.vtensor<[0,12],f32>) -> !torch.vtensor<[0,?,12],f32> {
   %int0 = torch.constant.int 0
   %int-1 = torch.constant.int -1
@@ -356,11 +356,52 @@ func.func @torch.aten.unflatten.int$zeroAndInferredSize(%arg0: !torch.vtensor<[0
 
 // -----
 
-func.func @torch.aten.unflatten.int$dynamicAndInferredSize(%arg0: !torch.vtensor<[?,12],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,?,12],f32> {
+// The 0 size is only in the size list, not in the result type.
+func.func @torch.aten.unflatten.int$zeroAndInferredSizeUnrefined(%arg0: !torch.vtensor<[?,12],f32>) -> !torch.vtensor<[?,?,12],f32> {
   %int0 = torch.constant.int 0
   %int-1 = torch.constant.int -1
-  %sizes = torch.prim.ListConstruct %arg1, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %sizes = torch.prim.ListConstruct %int0, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
   // expected-error @+1 {{failed to legalize operation 'torch.aten.unflatten.int'}}
   %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[?,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[?,?,12],f32>
   return %0 : !torch.vtensor<[?,?,12],f32>
+}
+
+// -----
+
+// Two -1 sizes are ambiguous.
+func.func @torch.aten.unflatten.int$twoInferredSizes(%arg0: !torch.vtensor<[?,12],f32>) -> !torch.vtensor<[?,?,12],f32> {
+  %int0 = torch.constant.int 0
+  %int-1 = torch.constant.int -1
+  %sizes = torch.prim.ListConstruct %int-1, %int-1 : (!torch.int, !torch.int) -> !torch.list<int>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.unflatten.int'}}
+  %0 = torch.aten.unflatten.int %arg0, %int0, %sizes : !torch.vtensor<[?,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[?,?,12],f32>
+  return %0 : !torch.vtensor<[?,?,12],f32>
+}
+
+// -----
+
+// The lowering computes the -1 size: size of dim 1 / (N * 2).
+// CHECK-LABEL: func.func @torch.aten.unflatten.int$dynamicAndInferredSize
+// CHECK-SAME:    %{{.*}}: !torch.vtensor<[3,?,12],f32>, %[[ARG1:.*]]: !torch.int
+// CHECK:         %[[SELF:.*]] = torch_c.to_builtin_tensor
+// CHECK:         %[[N:.*]] = torch_c.to_i64 %[[ARG1]]
+// CHECK:         %[[TWO:.*]] = arith.constant 2 : i64
+// CHECK:         %[[DIM:.*]] = tensor.dim %[[SELF]], %{{.*}} : tensor<3x?x12xf32>
+// CHECK:         %[[FLAT:.*]] = arith.index_cast %[[DIM]] : index to i64
+// CHECK-NOT:     arith.muli
+// CHECK:         %[[PRODUCT:.*]] = arith.muli %[[N]], %[[TWO]] : i64
+// CHECK-NOT:     arith.muli
+// CHECK:         %[[ZERO:.*]] = arith.constant 0 : i64
+// CHECK:         %[[POSITIVE:.*]] = arith.cmpi sgt, %[[PRODUCT]], %[[ZERO]] : i64
+// CHECK:         cf.assert %[[POSITIVE]], "the product of the sizes next to a -1 size must be positive"
+// CHECK:         %[[INFERRED:.*]] = arith.divsi %[[FLAT]], %[[PRODUCT]] : i64
+// CHECK:         %[[SHAPE:.*]] = tensor.from_elements %{{.*}}, %[[N]], %[[INFERRED]], %[[TWO]], %{{.*}} : tensor<5xi64>
+// CHECK:         tensor.reshape %[[SELF]](%[[SHAPE]]) : (tensor<3x?x12xf32>, tensor<5xi64>) -> tensor<3x?x?x2x12xf32>
+func.func @torch.aten.unflatten.int$dynamicAndInferredSize(%arg0: !torch.vtensor<[3,?,12],f32>, %arg1: !torch.int) -> !torch.vtensor<[3,?,?,2,12],f32> {
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int-1 = torch.constant.int -1
+  %sizes = torch.prim.ListConstruct %arg1, %int-1, %int2 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %0 = torch.aten.unflatten.int %arg0, %int1, %sizes : !torch.vtensor<[3,?,12],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[3,?,?,2,12],f32>
+  return %0 : !torch.vtensor<[3,?,?,2,12],f32>
 }
