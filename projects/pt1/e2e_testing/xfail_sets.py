@@ -562,6 +562,11 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "SortTensorUInt8_basic",
     # AvgPool3d lowering ignores divisor_override.
     "AvgPool3dSignedZero_basic",
+    # The avg pool lowering sums f16 and bf16 in the input type, so the sum
+    # overflows or loses precision.
+    "AvgPool2dBFloat16PrecisionModule_basic",
+    "AvgPool2dFloat16CountIncludePadFalseModule_basic",
+    "AvgPool2dFloat16LargeSumModule_basic",
     # StableHLO scatter lowering fails bufferization for these tests.
     "ScatterAddDenseFloat16Module_basic",
     "ScatterAddDenseSignedZeroModule_basic",
