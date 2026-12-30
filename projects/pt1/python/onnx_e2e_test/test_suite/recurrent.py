@@ -382,12 +382,14 @@ class OnnxLSTM_dynamicAllDims(_OnnxLstmDynamicBase):
 
 
 # ==============================================================================
-# LSTM, GRU and RNN reverse and bidirectional; hidden_size=3. X is the runtime
-# input. W/R/B and initial_h (and initial_c for LSTM) are random initializers
-# with separate values per direction, so taking the wrong direction's slice or
-# state changes the result. A -1 dim is symbolic and fed as size 2, so static
-# dims use other sizes. ONNX Runtime is the reference, as for the activation
-# tests.
+# LSTM, GRU and RNN reverse and bidirectional, and the GRU layout and
+# linear_before_reset variants; hidden_size=3. X is the runtime input. W/R/B and
+# initial_h (and initial_c for LSTM) are random initializers with separate
+# values per direction, so taking the wrong direction's slice or state changes
+# the result. A -1 dim is symbolic and fed as size 2, so static dims use other
+# sizes. ONNX Runtime is the reference, as for the activation tests, except for
+# layout=1, which its CPU kernel rejects: that test is forward and uses
+# onnx.reference.
 # ==============================================================================
 
 
@@ -397,32 +399,36 @@ class _RecurrentDirectionTest(OnnxTestCase):
     _DIRECTION = "reverse"
     # Run-time batch size: the static batch, or 2 for a symbolic batch.
     _BATCH, _INPUT, _HIDDEN = 3, 5, 3
+    _LAYOUT = 0
+    _LINEAR_BEFORE_RESET = 0
 
     def _graph(self):
         num_dir = 2 if self._DIRECTION == "bidirectional" else 1
         gates = _GATES[self._OP] * self._HIDDEN
         rng = np.random.default_rng(13)
+        state_shape = (
+            (self._BATCH, num_dir, self._HIDDEN)
+            if self._LAYOUT == 1
+            else (num_dir, self._BATCH, self._HIDDEN)
+        )
         arrays = {
             "W": rng.standard_normal((num_dir, gates, self._INPUT)),
             "R": rng.standard_normal((num_dir, gates, self._HIDDEN)),
             "B": rng.standard_normal((num_dir, 2 * gates)),
-            "initial_h": rng.standard_normal((num_dir, self._BATCH, self._HIDDEN)),
+            "initial_h": rng.standard_normal(state_shape),
         }
         inputs = ["X", "W", "R", "B", "", "initial_h"]
         outputs = ["Y", "Y_h"]
         if self._OP == "LSTM":
-            arrays["initial_c"] = rng.standard_normal(
-                (num_dir, self._BATCH, self._HIDDEN)
-            )
+            arrays["initial_c"] = rng.standard_normal(state_shape)
             inputs.append("initial_c")
             outputs.append("Y_c")
-        node = onnx.helper.make_node(
-            self._OP,
-            inputs,
-            outputs,
-            hidden_size=self._HIDDEN,
-            direction=self._DIRECTION,
-        )
+        attrs = {"hidden_size": self._HIDDEN, "direction": self._DIRECTION}
+        if self._LAYOUT:
+            attrs["layout"] = self._LAYOUT
+        if self._LINEAR_BEFORE_RESET:
+            attrs["linear_before_reset"] = self._LINEAR_BEFORE_RESET
+        node = onnx.helper.make_node(self._OP, inputs, outputs, **attrs)
         initializers = [
             onnx.numpy_helper.from_array(a.astype(np.float32), name=name)
             for name, a in arrays.items()
@@ -532,5 +538,28 @@ class OnnxGRU_bidirectional_dynamicBatch(_RecurrentDirectionTest):
     _BATCH = 2
 
     @annotate_inputs([("X", torch.float32, [4, -1, 5])])
+    def graph(self):
+        return self._graph()
+
+
+@register_onnx_test
+class OnnxGRU_bidirectional_linearBeforeReset(_RecurrentDirectionTest):
+    _OP, _DIRECTION = "GRU", "bidirectional"
+    _LINEAR_BEFORE_RESET = 1
+
+    @annotate_inputs([("X", torch.float32, [4, 3, 5])])
+    def graph(self):
+        return self._graph()
+
+
+# ONNX Runtime's CPU GRU kernel rejects layout=1, so use onnx.reference
+# (with the layout=1 fix in reference.py).
+@register_onnx_test
+class OnnxGRU_layout1(_RecurrentDirectionTest):
+    use_onnxruntime_reference = False
+    _OP, _DIRECTION = "GRU", "forward"
+    _LAYOUT = 1
+
+    @annotate_inputs([("X", torch.float32, [3, 4, 5])])
     def graph(self):
         return self._graph()

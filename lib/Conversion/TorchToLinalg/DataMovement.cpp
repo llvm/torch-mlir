@@ -659,6 +659,49 @@ public:
 };
 } // namespace
 
+// Finds the position of the constant -1 size in `sizes`, if there is one. Fails
+// if the -1 size is ambiguous: next to a constant 0 size or another -1 size.
+static FailureOr<std::optional<int64_t>>
+findInferredSizePosition(ArrayRef<Value> sizes) {
+  std::optional<int64_t> inferredPos;
+  bool hasZeroSize = false;
+  for (auto [i, size] : llvm::enumerate(sizes)) {
+    int64_t sizeInt;
+    if (!matchPattern(size, m_TorchConstantInt(&sizeInt)))
+      continue;
+    if (sizeInt == -1 && inferredPos)
+      return failure();
+    if (sizeInt == -1)
+      inferredPos = i;
+    hasZeroSize |= sizeInt == 0;
+  }
+  if (inferredPos && hasZeroSize)
+    return failure();
+  return inferredPos;
+}
+
+// Computes the unflatten size at `inferredPos`: `flattenedSize` divided by the
+// product of the other sizes. Asserts at runtime that the product is positive.
+// `sizes` must have at least two elements.
+static Value inferUnflattenSize(OpBuilder &b, Location loc, Value flattenedSize,
+                                ArrayRef<Value> sizes, int64_t inferredPos) {
+  Value product;
+  for (auto [i, size] : llvm::enumerate(sizes)) {
+    if (static_cast<int64_t>(i) == inferredPos)
+      continue;
+    product = product ? arith::MulIOp::create(b, loc, product, size) : size;
+  }
+
+  Value zero = arith::ConstantIntOp::create(b, loc, 0, /*width=*/64);
+  Value isPositive =
+      arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sgt, product, zero);
+  cf::AssertOp::create(
+      b, loc, isPositive,
+      b.getStringAttr("the product of the sizes next to a -1 size must be "
+                      "positive"));
+  return arith::DivSIOp::create(b, loc, flattenedSize, product);
+}
+
 // Lower aten.unflatten.int into tensor.expand_shape
 namespace {
 class ConvertAtenUnflattenIntOp
@@ -705,12 +748,29 @@ public:
         numDynamicReassocDims++;
     }
 
+    // tensor.expand_shape can infer one dynamic reassociation dim, but not next
+    // to a static 0 size: it divides by the product of the static sizes.
+    bool hasZeroReassocDim =
+        llvm::is_contained(outputSizes.slice(dimInt, numSizes), 0);
+    bool useExpandShape = numDynamicReassocDims == 0 ||
+                          (numDynamicReassocDims == 1 && !hasZeroReassocDim);
+
     SmallVector<Value> reassocSizes;
     if (!getListConstructElements(op.getSizes(), reassocSizes) &&
-        numDynamicReassocDims > 1)
+        !useExpandShape)
       return rewriter.notifyMatchFailure(
           op, "Must be able to either infer expansion dims, or retrieve them "
               "from list construct");
+
+    // tensor.reshape cannot infer a -1 size, so its lowering computes the size.
+    std::optional<int64_t> inferredPos;
+    if (!useExpandShape) {
+      auto maybeInferredPos = findInferredSizePosition(reassocSizes);
+      if (failed(maybeInferredPos))
+        return rewriter.notifyMatchFailure(
+            op, "a -1 size is ambiguous when another size is 0 or -1");
+      inferredPos = *maybeInferredPos;
+    }
 
     // Check if the output tensor type has all static shapes while the input
     // tensor type doesn't Note: unflatten changes the shape, so we need to
@@ -758,12 +818,11 @@ public:
     }
 
     Value expand;
-    // When there are less than two dynamic reassociation dims, this will lower
-    // to tensor.expand_shape. Otherwise, this lowers to tensor.reshape.
+    // Lower to tensor.expand_shape if possible, or to tensor.reshape otherwise.
     // TODO: in the numDynamicReassocDims >= 2 case, lower to expand_shape with
     // explicitly provided outputShape once
     // https://github.com/iree-org/iree/issues/17760 is resolved.
-    if (numDynamicReassocDims < 2) {
+    if (useExpandShape) {
       SmallVector<ReassociationIndices> reassociations(inputRank);
       if (inputRank > 0) {
         for (int i = 0; i < dimInt; ++i)
@@ -781,6 +840,9 @@ public:
                                             reassocSizes);
       SmallVector<Value> inputShape = getTensorSizes(rewriter, loc, self);
       inputShape = castIndexVectorToInt64Vector(rewriter, loc, inputShape);
+      if (inferredPos)
+        reassocSizes[*inferredPos] = inferUnflattenSize(
+            rewriter, loc, inputShape[dimInt], reassocSizes, *inferredPos);
       SmallVector<Value> outputShape(inputShape.begin(),
                                      inputShape.begin() + dimInt);
       if (inputRank > 0) {
@@ -1060,6 +1122,13 @@ public:
           .replaceOpWithNewOp<tensor::CollapseShapeOp>(
               op, resultType, input, ArrayRef<ReassociationIndices>())
           .getResult();
+      return success();
+    }
+
+    // A static empty result has no elements to reassociate.
+    if (resultType.hasStaticShape() && resultType.getNumElements() == 0) {
+      rewriter.replaceOpWithNewOp<tensor::EmptyOp>(op, resultType.getShape(),
+                                                   resultType.getElementType());
       return success();
     }
 

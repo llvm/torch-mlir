@@ -185,11 +185,12 @@ func.func @test_rnn_default_activation(%arg0: !torch.vtensor<[3,2,4],f32>, %arg1
 
 // -----
 
-// Without an activations attribute, GRU uses Sigmoid for z and r and Tanh for h.
+// Without an activations attribute, GRU uses Sigmoid for packed [z, r] and
+// Tanh for h.
 // CHECK-LABEL: func.func @test_gru_default_activations
-// CHECK:         torch.aten.sigmoid
-// CHECK:         torch.aten.sigmoid
-// CHECK:         torch.aten.tanh
+// CHECK:         torch.aten.sigmoid {{.*}} -> !torch.vtensor<[2,6],f32>
+// CHECK-NOT:     torch.aten.sigmoid
+// CHECK:         torch.aten.tanh {{.*}} -> !torch.vtensor<[2,3],f32>
 func.func @test_gru_default_activations(%arg0: !torch.vtensor<[3,2,4],f32>, %arg1: !torch.vtensor<[1,9,4],f32>, %arg2: !torch.vtensor<[1,9,3],f32>) -> (!torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>) attributes {torch.onnx_meta.opset_version = 22 : si64} {
   %0:2 = torch.operator "onnx.GRU"(%arg0, %arg1, %arg2) {torch.onnx.hidden_size = 3 : si64} : (!torch.vtensor<[3,2,4],f32>, !torch.vtensor<[1,9,4],f32>, !torch.vtensor<[1,9,3],f32>) -> (!torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>)
   return %0#0, %0#1 : !torch.vtensor<[3,1,2,3],f32>, !torch.vtensor<[1,2,3],f32>
