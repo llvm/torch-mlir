@@ -2914,7 +2914,8 @@ class RefTracker:
     def track(self, referrent: Any) -> RefMapping:
         ref_id = id(referrent)
         existing = self._refs.get(ref_id)
-        if existing:
+        # Python can reuse an object's id after its weak reference expires.
+        if existing and existing._referrent() is referrent:
             return existing
         info = RefMapping(referrent)
         # Finalizer is removed due to a memory leak

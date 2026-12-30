@@ -17,7 +17,7 @@ from torch.fx.passes.shape_prop import _extract_tensor_metadata
 
 from torch_mlir import fx, ir
 from torch_mlir.dialects import torch as torch_dialect
-from torch_mlir.extras.fx_importer import FxImporter
+from torch_mlir.extras.fx_importer import FxImporter, RefTracker
 
 
 def import_literals(tensors, *, fake_mode=False, allow_non_fake_inputs=False):
@@ -184,18 +184,40 @@ class TensorLiteralTest(unittest.TestCase):
                 self.assertEqual(resource_bytes(module), [])
 
     def test_boolean_import(self):
-        tensor = torch.tensor([True, False, True])
-        expected = str(import_literals([tensor]))
+        tensors = [
+            torch.tensor([True, False, True]),
+            torch.tensor([False, False, True]),
+        ]
+        module = import_literals(tensors)
+        expected_bytes = [b"\x01\x00\x01", b"\x00\x00\x01"]
+        self.assertEqual(resource_bytes(module), expected_bytes)
+        expected = str(module)
         for allow_non_fake_inputs in (False, True):
             with self.subTest(allow_non_fake_inputs=allow_non_fake_inputs):
                 module = import_literals(
-                    [tensor],
+                    tensors,
                     fake_mode=True,
                     allow_non_fake_inputs=allow_non_fake_inputs,
                 )
+                self.assertEqual(resource_bytes(module), expected_bytes)
                 actual = str(module)
                 self.assertIn("!torch.vtensor<[3],i1>", actual)
                 self.assertEqual(actual, expected)
+
+    def test_expired_literal_reference(self):
+        tracker = RefTracker()
+        tensor = torch.tensor([1.0, 2.0])
+        mapping = tracker.track(tensor)
+        mapping.value = object()
+        self.assertIs(tracker.track(tensor), mapping)
+        tensor_id = id(tensor)
+        del tensor
+        self.assertIsNone(mapping._referrent())
+        # Simulate Python reusing the expired tensor's id deterministically.
+        with patch("torch_mlir.extras.fx_importer.id", return_value=tensor_id):
+            replacement = tracker.track(torch.tensor([3.0, 4.0]))
+        self.assertIsNot(replacement, mapping)
+        self.assertTrue(replacement.is_empty)
 
     def test_fake_and_meta_keep_existing_conversion(self):
         for dtype in (torch.float32, torch.bool):
