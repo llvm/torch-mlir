@@ -3131,3 +3131,97 @@ func.func @_embedding_bag_non_const_padding(%weight: !torch.vtensor<[10,4],f32>,
   %0:4 = torch.aten._embedding_bag %weight, %indices, %offsets, %false, %int0, %false, %none, %false, %padding_idx : !torch.vtensor<[10,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.bool, !torch.int, !torch.bool, !torch.none, !torch.bool, !torch.int -> !torch.vtensor<[3,4],f32>, !torch.vtensor<[7],si64>, !torch.vtensor<[3],si64>, !torch.vtensor<[3],si64>
   return %0#0 : !torch.vtensor<[3,4],f32>
 }
+
+// -----
+
+// CHECK-LABEL:  func.func @max_unpool2d_static(
+// CHECK-SAME:     %[[SELF:[^:]+]]: !torch.vtensor<[2,2,2,4],f32>,
+// CHECK-SAME:     %[[INDICES:[^:]+]]: !torch.vtensor<[2,2,2,4],si64>) -> !torch.vtensor<[2,2,4,8],f32> {
+// CHECK-NOT:      torch.aten.max_unpool2d
+// CHECK-DAG:      %[[ZEROS:.*]] = torch.vtensor.literal(dense<0.000000e+00> : tensor<2x2x32xf32>) : !torch.vtensor<[2,2,32],f32>
+// CHECK-DAG:      %[[INT2:.*]] = torch.constant.int 2
+// CHECK-DAG:      %[[INT4:.*]] = torch.constant.int 4
+// CHECK-DAG:      %[[INT8:.*]] = torch.constant.int 8
+// CHECK:          %[[IN_SHAPE:.*]] = torch.prim.ListConstruct %[[INT2]], %[[INT2]], %[[INT8]] : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+// CHECK:          %[[OUT_SHAPE:.*]] = torch.prim.ListConstruct %[[INT2]], %[[INT2]], %[[INT4]], %[[INT8]] : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+// CHECK:          %[[SRC_FLAT:.*]] = torch.aten.view %[[SELF]], %[[IN_SHAPE]] : !torch.vtensor<[2,2,2,4],f32>, !torch.list<int> -> !torch.vtensor<[2,2,8],f32>
+// CHECK:          %[[IDX_FLAT:.*]] = torch.aten.view %[[INDICES]], %[[IN_SHAPE]] : !torch.vtensor<[2,2,2,4],si64>, !torch.list<int> -> !torch.vtensor<[2,2,8],si64>
+// CHECK:          %[[SCATTER:.*]] = torch.aten.scatter.src %[[ZEROS]], %[[INT2]], %[[IDX_FLAT]], %[[SRC_FLAT]] : !torch.vtensor<[2,2,32],f32>, !torch.int, !torch.vtensor<[2,2,8],si64>, !torch.vtensor<[2,2,8],f32> -> !torch.vtensor<[2,2,32],f32>
+// CHECK:          %[[RES:.*]] = torch.aten.view %[[SCATTER]], %[[OUT_SHAPE]] : !torch.vtensor<[2,2,32],f32>, !torch.list<int> -> !torch.vtensor<[2,2,4,8],f32>
+// CHECK:          return %[[RES]] : !torch.vtensor<[2,2,4,8],f32>
+func.func @max_unpool2d_static(%arg0: !torch.vtensor<[2,2,2,4],f32>, %arg1: !torch.vtensor<[2,2,2,4],si64>) -> !torch.vtensor<[2,2,4,8],f32> {
+  %int4 = torch.constant.int 4
+  %int8 = torch.constant.int 8
+  %0 = torch.prim.ListConstruct %int4, %int8 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.max_unpool2d %arg0, %arg1, %0 : !torch.vtensor<[2,2,2,4],f32>, !torch.vtensor<[2,2,2,4],si64>, !torch.list<int> -> !torch.vtensor<[2,2,4,8],f32>
+  return %1 : !torch.vtensor<[2,2,4,8],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @max_unpool2d_3d_input(
+// CHECK-SAME:     %[[SELF:[^:]+]]: !torch.vtensor<[2,2,4],f32>,
+// CHECK-SAME:     %[[INDICES:[^:]+]]: !torch.vtensor<[2,2,4],si64>) -> !torch.vtensor<[2,4,8],f32> {
+// CHECK-NOT:      torch.aten.max_unpool2d
+// CHECK-DAG:      %[[ZEROS:.*]] = torch.vtensor.literal(dense<0.000000e+00> : tensor<2x32xf32>) : !torch.vtensor<[2,32],f32>
+// CHECK-DAG:      %[[DIM1:.*]] = torch.constant.int 1
+// CHECK:          %[[SRC_FLAT:.*]] = torch.aten.view %[[SELF]], %{{.*}} : !torch.vtensor<[2,2,4],f32>, !torch.list<int> -> !torch.vtensor<[2,8],f32>
+// CHECK:          %[[IDX_FLAT:.*]] = torch.aten.view %[[INDICES]], %{{.*}} : !torch.vtensor<[2,2,4],si64>, !torch.list<int> -> !torch.vtensor<[2,8],si64>
+// CHECK:          %[[SCATTER:.*]] = torch.aten.scatter.src %[[ZEROS]], %[[DIM1]], %[[IDX_FLAT]], %[[SRC_FLAT]] : !torch.vtensor<[2,32],f32>, !torch.int, !torch.vtensor<[2,8],si64>, !torch.vtensor<[2,8],f32> -> !torch.vtensor<[2,32],f32>
+// CHECK:          %[[RES:.*]] = torch.aten.view %[[SCATTER]], %{{.*}} : !torch.vtensor<[2,32],f32>, !torch.list<int> -> !torch.vtensor<[2,4,8],f32>
+// CHECK:          return %[[RES]] : !torch.vtensor<[2,4,8],f32>
+func.func @max_unpool2d_3d_input(%arg0: !torch.vtensor<[2,2,4],f32>, %arg1: !torch.vtensor<[2,2,4],si64>) -> !torch.vtensor<[2,4,8],f32> {
+  %int4 = torch.constant.int 4
+  %int8 = torch.constant.int 8
+  %0 = torch.prim.ListConstruct %int4, %int8 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.max_unpool2d %arg0, %arg1, %0 : !torch.vtensor<[2,2,4],f32>, !torch.vtensor<[2,2,4],si64>, !torch.list<int> -> !torch.vtensor<[2,4,8],f32>
+  return %1 : !torch.vtensor<[2,4,8],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @max_unpool2d_overlap_dynamic_nc(
+// CHECK-SAME:     %[[SELF:[^:]+]]: !torch.vtensor<[?,?,2,6],f32>,
+// CHECK-SAME:     %[[INDICES:[^:]+]]: !torch.vtensor<[?,?,2,6],si64>) -> !torch.vtensor<[?,?,3,7],f32> {
+// CHECK-NOT:      torch.aten.max_unpool2d
+// CHECK:          %[[D0:.*]] = torch.aten.size.int %[[SELF]], %{{.*}} : !torch.vtensor<[?,?,2,6],f32>, !torch.int -> !torch.int
+// CHECK:          %[[D1:.*]] = torch.aten.size.int %[[SELF]], %{{.*}} : !torch.vtensor<[?,?,2,6],f32>, !torch.int -> !torch.int
+// CHECK:          %[[SRC_FLAT:.*]] = torch.aten.view %[[SELF]], %{{.*}} : !torch.vtensor<[?,?,2,6],f32>, !torch.list<int> -> !torch.vtensor<[?,?,12],f32>
+// CHECK:          %[[IDX_FLAT:.*]] = torch.aten.view %[[INDICES]], %{{.*}} : !torch.vtensor<[?,?,2,6],si64>, !torch.list<int> -> !torch.vtensor<[?,?,12],si64>
+// CHECK:          %[[ZEROS:.*]] = torch.aten.zeros %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.list<int>, !torch.int, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[?,?,21],f32>
+// CHECK:          %[[SCATTER:.*]] = torch.aten.scatter.src %[[ZEROS]], %{{.*}}, %[[IDX_FLAT]], %[[SRC_FLAT]] : !torch.vtensor<[?,?,21],f32>, !torch.int, !torch.vtensor<[?,?,12],si64>, !torch.vtensor<[?,?,12],f32> -> !torch.vtensor<[?,?,21],f32>
+// CHECK:          %[[RES:.*]] = torch.aten.view %[[SCATTER]], %{{.*}} : !torch.vtensor<[?,?,21],f32>, !torch.list<int> -> !torch.vtensor<[?,?,3,7],f32>
+// CHECK:          return %[[RES]] : !torch.vtensor<[?,?,3,7],f32>
+func.func @max_unpool2d_overlap_dynamic_nc(%arg0: !torch.vtensor<[?,?,2,6],f32>, %arg1: !torch.vtensor<[?,?,2,6],si64>) -> !torch.vtensor<[?,?,3,7],f32> {
+  %int3 = torch.constant.int 3
+  %int7 = torch.constant.int 7
+  %0 = torch.prim.ListConstruct %int3, %int7 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.max_unpool2d %arg0, %arg1, %0 : !torch.vtensor<[?,?,2,6],f32>, !torch.vtensor<[?,?,2,6],si64>, !torch.list<int> -> !torch.vtensor<[?,?,3,7],f32>
+  return %1 : !torch.vtensor<[?,?,3,7],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @max_unpool3d_overlap_dynamic_nc(
+// CHECK-SAME:     %[[SELF:[^:]+]]: !torch.vtensor<[?,?,2,2,4],f32>,
+// CHECK-SAME:     %[[INDICES:[^:]+]]: !torch.vtensor<[?,?,2,2,4],si64>) -> !torch.vtensor<[?,?,3,4,5],f32> {
+// CHECK-NOT:      torch.aten.max_unpool3d
+// CHECK:          %[[SRC_FLAT:.*]] = torch.aten.view %[[SELF]], %{{.*}} : !torch.vtensor<[?,?,2,2,4],f32>, !torch.list<int> -> !torch.vtensor<[?,?,16],f32>
+// CHECK:          %[[IDX_FLAT:.*]] = torch.aten.view %[[INDICES]], %{{.*}} : !torch.vtensor<[?,?,2,2,4],si64>, !torch.list<int> -> !torch.vtensor<[?,?,16],si64>
+// CHECK:          %[[ZEROS:.*]] = torch.aten.zeros %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : !torch.list<int>, !torch.int, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[?,?,60],f32>
+// CHECK:          %[[SCATTER:.*]] = torch.aten.scatter.src %[[ZEROS]], %{{.*}}, %[[IDX_FLAT]], %[[SRC_FLAT]] : !torch.vtensor<[?,?,60],f32>, !torch.int, !torch.vtensor<[?,?,16],si64>, !torch.vtensor<[?,?,16],f32> -> !torch.vtensor<[?,?,60],f32>
+// CHECK:          %[[RES:.*]] = torch.aten.view %[[SCATTER]], %{{.*}} : !torch.vtensor<[?,?,60],f32>, !torch.list<int> -> !torch.vtensor<[?,?,3,4,5],f32>
+// CHECK:          return %[[RES]] : !torch.vtensor<[?,?,3,4,5],f32>
+func.func @max_unpool3d_overlap_dynamic_nc(%arg0: !torch.vtensor<[?,?,2,2,4],f32>, %arg1: !torch.vtensor<[?,?,2,2,4],si64>) -> !torch.vtensor<[?,?,3,4,5],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %int4 = torch.constant.int 4
+  %int5 = torch.constant.int 5
+  %output_size = torch.prim.ListConstruct %int3, %int4, %int5 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int1, %int2, %int1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0, %int0, %int0 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.max_unpool3d %arg0, %arg1, %output_size, %stride, %padding : !torch.vtensor<[?,?,2,2,4],f32>, !torch.vtensor<[?,?,2,2,4],si64>, !torch.list<int>, !torch.list<int>, !torch.list<int> -> !torch.vtensor<[?,?,3,4,5],f32>
+  return %1 : !torch.vtensor<[?,?,3,4,5],f32>
+}
