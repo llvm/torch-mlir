@@ -1421,14 +1421,20 @@ public:
         cast<RankedTensorType>(input.getType()).getShape());
     auto weightShape = makeShapeTorchCompatible(
         cast<RankedTensorType>(weight.getType()).getShape());
+    // A grouped transposed weight is already expanded to G,F/G,C/G,H,W (see
+    // expandWeight); otherwise it is F,C/G,H,W.
+    int64_t numLeadingDims = (transposed && numGroups > 1) ? 3 : 2;
     if (inShape[1] == numGroups && weightShape[0] == numGroups &&
         weightShape[1] == 1) {
-      // Collapse weight shape (C/G == 1)
-      SmallVector<ReassociationIndices> collapsedDims = {{0, 1}};
-      SmallVector<int64_t> collapsedShape{weightShape[0] * weightShape[1]};
+      // Collapse the leading weight dims (all but one are 1) into C.
+      ReassociationIndices leadingDims;
+      for (int64_t i = 0; i < numLeadingDims; ++i)
+        leadingDims.push_back(i);
+      SmallVector<ReassociationIndices> collapsedDims = {leadingDims};
+      SmallVector<int64_t> collapsedShape{numGroups};
       for (unsigned i = 0; i < numSpatialDims; i++) {
-        collapsedDims.push_back({i + 2});
-        collapsedShape.push_back(weightShape[i + 2]);
+        collapsedDims.push_back({i + numLeadingDims});
+        collapsedShape.push_back(weightShape[i + numLeadingDims]);
       }
       Type collapsedType = RankedTensorType::get(
           makeShapeLLVMCompatible(collapsedShape), weightDTy);
