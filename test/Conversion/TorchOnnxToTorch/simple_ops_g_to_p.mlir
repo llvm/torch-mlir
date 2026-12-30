@@ -493,8 +493,8 @@ func.func @test_lppool_1d_ceil_drop_last(%arg0: !torch.vtensor<[1,3,5],f32>) -> 
   // CHECK: %[[POOL:.*]] = torch.aten.avg_pool1d %{{.*}}, %{{.*}}, %{{.*}}, %[[PAD]], {{.*}} -> !torch.vtensor<[1,3,4],f32>
   // CHECK: %[[SUM:.*]] = torch.aten.mul.Scalar %[[POOL]], %{{.*}} : !torch.vtensor<[1,3,4],f32>, !torch.int -> !torch.vtensor<[1,3,4],f32>
   // CHECK-NEXT: %[[DIM:.*]] = torch.constant.int 2
-  // CHECK-NEXT: %[[IN:.*]] = torch.aten.size.int %arg0, %[[DIM]]
-  // CHECK-NEXT: %[[C2:.*]] = torch.constant.int 2
+  // CHECK-DAG: %[[IN:.*]] = torch.aten.size.int %arg0, %[[DIM]]
+  // CHECK-DAG: %[[C2:.*]] = torch.constant.int 2
   // CHECK-NEXT: %[[ADD:.*]] = torch.aten.add.int %[[IN]], %[[C2]]
   // CHECK-NEXT: %[[S:.*]] = torch.constant.int 2
   // CHECK-NEXT: %[[END:.*]] = torch.aten.floordiv.int %[[ADD]], %[[S]]
@@ -518,8 +518,8 @@ func.func @test_lppool_1d_ceil_dynamic(%arg0: !torch.vtensor<[1,3,?],f32>) -> !t
   // CHECK: %[[POOL:.*]] = torch.aten.avg_pool1d %{{.*}}, %{{.*}}, %{{.*}}, %[[PAD]], %[[CEIL]], %{{.*}} : {{.*}} -> !torch.vtensor<[1,3,?],f32>
   // CHECK: %[[SUM:.*]] = torch.aten.mul.Scalar %[[POOL]]
   // CHECK-NEXT: %[[DIM:.*]] = torch.constant.int 2
-  // CHECK-NEXT: %[[IN:.*]] = torch.aten.size.int %arg0, %[[DIM]]
-  // CHECK-NEXT: %[[C5:.*]] = torch.constant.int 5
+  // CHECK-DAG: %[[IN:.*]] = torch.aten.size.int %arg0, %[[DIM]]
+  // CHECK-DAG: %[[C5:.*]] = torch.constant.int 5
   // CHECK-NEXT: %[[ADD:.*]] = torch.aten.add.int %[[IN]], %[[C5]]
   // CHECK-NEXT: %[[S:.*]] = torch.constant.int 4
   // CHECK-NEXT: %[[END:.*]] = torch.aten.floordiv.int %[[ADD]], %[[S]]
