@@ -85,11 +85,11 @@ func.func @resize_rank1(%x: !torch.vtensor<[2],f32>, %scales: !torch.vtensor<[1]
 
 // -----
 
-func.func @resize_rank2(%x: !torch.vtensor<[2,3],f32>, %scales: !torch.vtensor<[2],f32>)
+func.func @resize_rank2_wrong_scales_length(%x: !torch.vtensor<[2,3],f32>, %scales: !torch.vtensor<[4],f32>)
     -> !torch.vtensor<[2,3],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
   %none = torch.constant.none
   // expected-error @below {{failed to legalize operation 'torch.operator' that was explicitly marked illegal}}
   %result = torch.operator "onnx.Resize"(%x, %none, %scales)
-      : (!torch.vtensor<[2,3],f32>, !torch.none, !torch.vtensor<[2],f32>) -> !torch.vtensor<[2,3],f32>
+      : (!torch.vtensor<[2,3],f32>, !torch.none, !torch.vtensor<[4],f32>) -> !torch.vtensor<[2,3],f32>
   return %result : !torch.vtensor<[2,3],f32>
 }

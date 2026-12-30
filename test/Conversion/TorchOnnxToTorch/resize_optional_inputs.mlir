@@ -100,3 +100,43 @@ func.func @sizes_unranked_scales(
       -> !torch.vtensor<[1,1,4,6],f32>
   return %result : !torch.vtensor<[1,1,4,6],f32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @resize_rank2_scales(
+// CHECK: %[[MODE:.+]] = torch.constant.str "nearest_half_pixel,round_prefer_floor"
+// CHECK-NOT: torch.runtime.assert
+// CHECK: %[[SCALES:.+]] = torch.prim.ListConstruct {{.*}} : (!torch.float, !torch.float) -> !torch.list<float>
+// CHECK: %[[CHW:.+]] = torch.aten.unsqueeze %arg0, {{.*}} -> !torch.vtensor<[1,2,3],f32>
+// CHECK: %[[NCHW:.+]] = torch.aten.unsqueeze %[[CHW]], {{.*}} -> !torch.vtensor<[1,1,2,3],f32>
+// CHECK: %[[RESIZED:.+]] = torch.aten.__interpolate.size_list_scale_list %[[NCHW]], %{{[^, ]+}}, %[[SCALES]], %[[MODE]]
+// CHECK-SAME: -> !torch.vtensor<[1,1,2,6],f32>
+// CHECK: %[[HW:.+]] = torch.prims.squeeze %[[RESIZED]], {{.*}} -> !torch.vtensor<[2,6],f32>
+// CHECK: return %[[HW]]
+func.func @resize_rank2_scales(%x: !torch.vtensor<[2,3],f32>, %scales: !torch.vtensor<[2],f32>)
+    -> !torch.vtensor<[2,6],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  %none = torch.constant.none
+  %result = torch.operator "onnx.Resize"(%x, %none, %scales, %none)
+      : (!torch.vtensor<[2,3],f32>, !torch.none, !torch.vtensor<[2],f32>, !torch.none)
+      -> !torch.vtensor<[2,6],f32>
+  return %result : !torch.vtensor<[2,6],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @resize_rank2_sizes(
+// CHECK: %[[MODE:.+]] = torch.constant.str "bilinear"
+// CHECK-NOT: torch.runtime.assert
+// CHECK: %[[SIZES:.+]] = torch.prim.ListConstruct {{.*}} : (!torch.int, !torch.int) -> !torch.list<int>
+// CHECK: %[[NCHW:.+]] = torch.aten.unsqueeze {{.*}} -> !torch.vtensor<[1,1,?,?],f32>
+// CHECK: %[[RESIZED:.+]] = torch.aten.__interpolate.size_list_scale_list %[[NCHW]], %[[SIZES]], %{{[^, ]+}}, %[[MODE]]
+// CHECK-SAME: -> !torch.vtensor<[1,1,1,?],f32>
+// CHECK: torch.prims.squeeze %[[RESIZED]], {{.*}} -> !torch.vtensor<[1,?],f32>
+func.func @resize_rank2_sizes(%x: !torch.vtensor<[?,?],f32>, %sizes: !torch.vtensor<[2],si64>)
+    -> !torch.vtensor<[1,?],f32> attributes {torch.onnx_meta.opset_version = 17 : si64} {
+  %none = torch.constant.none
+  %result = torch.operator "onnx.Resize"(%x, %none, %none, %sizes) {torch.onnx.mode = "linear"}
+      : (!torch.vtensor<[?,?],f32>, !torch.none, !torch.none, !torch.vtensor<[2],si64>)
+      -> !torch.vtensor<[1,?],f32>
+  return %result : !torch.vtensor<[1,?],f32>
+}

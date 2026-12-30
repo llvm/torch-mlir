@@ -116,3 +116,26 @@ class OnnxResize_nearestAsymmetricFloor_sizesEmptyScales(
             onnx.numpy_helper.from_array(np.array([], dtype=np.float32), name="empty")
         )
         return nodes, outputs, initializers
+
+
+@register_onnx_test
+class OnnxResize_nearestAsymmetricFloor_rank2Scales(_ResizeNearestFloor):
+    # Both dimensions are spatial, with a different scale for each.
+    resize_input = "scales"
+    resize_value = np.array([2.0, 3.0], dtype=np.float32)
+
+    @annotate_inputs([("x", torch.float32, [2, 3])])
+    def graph(self):
+        return super().graph()
+
+
+@register_onnx_test
+class OnnxResize_linear_rank2Sizes(OnnxTestCase):
+    # The output height of one must survive removal of the batch and channel.
+    @annotate_inputs([("x", torch.float32, [2, 3])])
+    def graph(self):
+        node = onnx.helper.make_node(
+            "Resize", ["x", "", "", "sizes"], ["y"], mode="linear"
+        )
+        sizes = onnx.numpy_helper.from_array(np.array([1, 5], dtype=np.int64), "sizes")
+        return [node], ["y"], [sizes]

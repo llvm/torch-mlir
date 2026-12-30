@@ -3324,14 +3324,6 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             binder.f32FloatAttr(cubic_coeff_a, "cubic_coeff_a", -0.75))
           return failure();
 
-        int64_t const /*  */ batchDim = 0;
-        int64_t const /**/ channelDim = 1;
-
-        SmallVector<int64_t> nonResizableDims{
-            batchDim,
-            channelDim,
-        };
-
         if (operands.size() < 3 || operands.size() > 4)
           return rewriter.notifyMatchFailure(binder.op,
                                              "expected 3 or 4 Resize inputs");
@@ -3343,16 +3335,20 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         auto sizesOfInputTensor = inputTensorType.getSizes();
         auto sizesOfOutputTensor = outputTensorType.getSizes();
         auto rankOfInputTensor = sizesOfInputTensor.size();
-        if (rankOfInputTensor < 3 ||
+        if (rankOfInputTensor < 2 ||
             sizesOfOutputTensor.size() != rankOfInputTensor)
           return rewriter.notifyMatchFailure(
               binder.op,
-              "expected matching Resize input and output ranks of at least 3");
+              "expected matching Resize input and output ranks of at least 2");
 
+        // A rank-2 input has only spatial dimensions. Higher ranks reserve
+        // the first two dimensions for batch and channel.
+        bool isRank2 = rankOfInputTensor == 2;
+        int64_t firstSpatialDim = isRank2 ? 0 : 2;
         auto unknownSize = Torch::kUnknownSize;
 
         // Compile-time check for dimensions of static size
-        for (auto &eachDim : nonResizableDims) {
+        for (int64_t eachDim = 0; eachDim < firstSpatialDim; ++eachDim) {
           auto eachSizeOfInputTensor = sizesOfInputTensor[eachDim];
           auto eachSizeOfOutputTensor = sizesOfOutputTensor[eachDim];
 
@@ -3440,61 +3436,46 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
               binder.op, "expected scales/sizes to be 1-D tensors with one "
                          "element per input dimension");
 
-        auto loc = binder.getLoc();
-
-        Value cstFalse = Torch::ConstantBoolOp::create(rewriter, loc, false);
-        Value cstTrue = Torch::ConstantBoolOp::create(rewriter, loc, true);
-        Value modeStrValue;
-
-        Value alignCorners =
-            coordTfMode == "align_corners" ? cstTrue : cstFalse;
+        std::string modeStr = mode;
         if (mode == "cubic") {
-          std::string modeStr = "cubic";
           if (coordTfMode != "half_pixel")
             modeStr = modeStr + "_" + coordTfMode;
-          modeStrValue = Torch::ConstantStrOp::create(rewriter, loc, modeStr);
-        }
-
-        // supported modes:
-        // bilinear (half_pixel), bilinear with align_corners,
-        // bilinear_pytorch_half_pixel, bilinear_asymmetric nearest
-        // (asymmetric), nearest with align_corners, nearest_half_pixel,
-        // nearest_pytorch_half_pixel
-        if (mode == "linear") {
-          std::string modeStr;
-          switch (rankOfInputTensor) {
-          case 3:
+        } else if (mode == "linear") {
+          switch (rankOfInputTensor - firstSpatialDim) {
+          case 1:
             modeStr = "linear";
             break;
-          case 4:
+          case 2:
             modeStr = "bilinear";
             break;
-          case 5:
+          case 3:
             modeStr = "trilinear";
             break;
           default:
             return failure();
           }
-          // Confusingly enough, the default coordTfMode for pytorch bilinear
-          // mode is apparently half_pixel, NOT pytorch_half_pixel
+          // PyTorch uses half_pixel for bilinear interpolation by default.
           if (coordTfMode != "half_pixel" && coordTfMode != "align_corners")
             modeStr = (modeStr + "_") + coordTfMode;
-          modeStrValue = Torch::ConstantStrOp::create(rewriter, loc, modeStr);
-        }
-        if (mode == "nearest") {
-          std::string modeStr = "nearest";
-          // The default coordTfMode for pytorch with mode = nearest is
-          // apparently asymmetric
+        } else if (mode == "nearest") {
+          // PyTorch uses asymmetric coordinates for nearest interpolation.
           if (coordTfMode != "asymmetric" && coordTfMode != "align_corners")
             modeStr = (modeStr + "_") + coordTfMode;
           if (nearest_mode != "floor" && nearest_mode != "")
             modeStr = modeStr + "," + nearest_mode;
-          modeStrValue = Torch::ConstantStrOp::create(rewriter, loc, modeStr);
+        } else {
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "unsupported Resize mode");
         }
 
+        auto loc = binder.getLoc();
+        Value cstFalse = Torch::ConstantBoolOp::create(rewriter, loc, false);
+        Value cstTrue = Torch::ConstantBoolOp::create(rewriter, loc, true);
+        Value alignCorners =
+            coordTfMode == "align_corners" ? cstTrue : cstFalse;
+        Value modeStrValue =
+            Torch::ConstantStrOp::create(rewriter, loc, modeStr);
         Type boolType = rewriter.getType<Torch::BoolType>();
-
-        int64_t assumedForemostSpatialDim = 1 + nonResizableDims.back();
 
         Value supportedScaleFactors;
         Value supportedSizes;
@@ -3508,7 +3489,7 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
               rewriter, loc, rewriter.getF64FloatAttr(1.0));
 
           // run-time scale factor check for dynamic sizes
-          for (auto &eachDim : nonResizableDims) {
+          for (int64_t eachDim = 0; eachDim < firstSpatialDim; ++eachDim) {
             Value eachProposedScaleFactor = extractTorchScalar(
                 loc, eachDim, proposedScaleFactors, rewriter);
 
@@ -3523,16 +3504,17 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             Torch::RuntimeAssertOp::create(
                 rewriter, loc, eachScaleFactorIsIdentity,
                 rewriter.getStringAttr(errorMessageForEachDim));
-          };
+          }
 
           supportedScaleFactors = createScalarSublist(
-              loc, proposedScaleFactors, assumedForemostSpatialDim, rewriter);
+              loc, proposedScaleFactors, firstSpatialDim, rewriter);
           supportedSizes = noneVal;
         } else {
           Value proposedSizes = resizeInput;
 
           // run-time target size check for dynamic sizes
-          for (auto &eachDimAsInt : nonResizableDims) {
+          for (int64_t eachDimAsInt = 0; eachDimAsInt < firstSpatialDim;
+               ++eachDimAsInt) {
             Value eachDimAsValue =
                 Torch::ConstantIntOp::create(rewriter, loc, eachDimAsInt);
 
@@ -3553,20 +3535,38 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
             Torch::RuntimeAssertOp::create(
                 rewriter, loc, eachProposedSizeIsTrivial,
                 rewriter.getStringAttr(errorMessageForEachDim));
-          };
+          }
 
           supportedScaleFactors = noneVal;
-          supportedSizes = createScalarSublist(
-              loc, proposedSizes, assumedForemostSpatialDim, rewriter);
+          supportedSizes = createScalarSublist(loc, proposedSizes,
+                                               firstSpatialDim, rewriter);
         }
 
-        rewriter
-            .replaceOpWithNewOp<Torch::Aten__InterpolateSizeListScaleListOp>(
-                binder.op, outputTensorType, inputTensor, supportedSizes,
-                supportedScaleFactors, modeStrValue,
-                /* AnyTorchOptionalBoolType:$align_corners */ alignCorners,
-                /* AnyTorchOptionalBoolType:$recompute_scale_factor */ noneVal,
-                /*Torch_BoolType:$antialias*/ cstFalse);
+        Type interpolateType = outputTensorType;
+        if (isRank2) {
+          // Interpolate expects [N, C, H, W] for two spatial dimensions.
+          auto prependOnes = [](Torch::BaseTensorType type, unsigned count) {
+            SmallVector<int64_t> shape(type.getSizes());
+            shape.insert(shape.begin(), count, 1);
+            return type.getWithSizesAndDtype(shape, type.getOptionalDtype());
+          };
+          Value zero = Torch::ConstantIntOp::create(rewriter, loc, 0);
+          for (unsigned i = 1; i <= 2; ++i)
+            inputTensor = Torch::AtenUnsqueezeOp::create(
+                rewriter, loc, prependOnes(inputTensorType, i), inputTensor,
+                zero);
+          interpolateType = prependOnes(outputTensorType, 2);
+        }
+
+        Value result = Torch::Aten__InterpolateSizeListScaleListOp::create(
+            rewriter, loc, interpolateType, inputTensor, supportedSizes,
+            supportedScaleFactors, modeStrValue, alignCorners,
+            /*recompute_scale_factor=*/noneVal, /*antialias=*/cstFalse);
+        if (isRank2)
+          result = Torch::PrimsSqueezeOp::create(
+              rewriter, loc, outputTensorType, result,
+              createConstantIntList(binder, rewriter, {0, 1}));
+        rewriter.replaceOp(binder.op, result);
         return success();
       });
   patterns.onOp(
