@@ -112,6 +112,7 @@ from ..ir import (
     Attribute,
     Block,
     BlockArgument,
+    BoolAttr,
     Context,
     DenseElementsAttr,
     DenseResourceElementsAttr,
@@ -2307,6 +2308,23 @@ class GraphNodeImporter:
         operation = _emit_operation(
             mlir_op_name, result_types=result_types, operands=operands, loc=loc
         )
+
+        if mlir_op_name == "torch.aten.upsample_nearest2d":
+            input_node = (
+                node.args[0] if node.args else node.kwargs.get(schema.arguments[0].name)
+            )
+            if isinstance(input_node, torch_fx.Node):
+                x = input_node.meta.get("val")
+                if (
+                    isinstance(x, TorchFakeTensor)
+                    and x.device.type == "cpu"
+                    and x.layout == torch.strided
+                    and x.ndim == 4
+                    and all(type(dim) is int for dim in (*x.shape, *x.stride()))
+                ):
+                    operation.attributes["torch.nearest2d_cpu_channels_last"] = (
+                        BoolAttr.get(x.is_contiguous(memory_format=torch.channels_last))
+                    )
 
         # Record value mapping.
         for i, value in enumerate(operation.results):
