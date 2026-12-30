@@ -112,6 +112,13 @@ if(TORCH_MLIR_ENABLE_PYTORCH_EXTENSIONS)
   list(APPEND _source_components TorchMLIRPythonTorchExtensionsSources)
 endif()
 
+# The type stubs (.pyi) that MLIR generates for the `_mlir` extension. MLIR
+# declares them as a target that is not a child of MLIRPythonSources, so the
+# MLIRPythonSources entry above does not bring them in.
+if(TARGET MLIRPythonExtension.Core.type_stub_gen)
+  list(APPEND _source_components MLIRPythonExtension.Core.type_stub_gen)
+endif()
+
 add_mlir_python_common_capi_library(TorchMLIRAggregateCAPI
   INSTALL_COMPONENT TorchMLIRPythonModules
   INSTALL_DESTINATION python_packages/torch_mlir/torch_mlir/_mlir_libs
