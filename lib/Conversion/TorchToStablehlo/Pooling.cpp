@@ -27,6 +27,31 @@ using namespace mlir::torch;
 using namespace mlir::torch::Torch;
 using namespace mlir::torch::torch_to_stablehlo;
 
+// reduce_window rounds its output size down. For one spatial dim, returns the
+// padding ceil_mode adds after the input's trailing padding so that the output
+// size is PyTorch's.
+static int64_t getCeilModeExtraPadding(int64_t inputSize, int64_t padding,
+                                       int64_t kernelSize, int64_t stride,
+                                       int64_t dilation) {
+  // With stride 1 there is nothing to round.
+  if (stride == 1)
+    return 0;
+  int64_t windowSize = dilation * (kernelSize - 1) + 1;
+  // For a dynamic dim, stride - 1 rounds the output size up, and
+  // window - padding - 1 stops a window from starting in the trailing padding.
+  // The smaller one is right for every input size.
+  if (ShapedType::isDynamic(inputSize))
+    return std::min(stride - 1, windowSize - padding - 1);
+  int64_t paddedSize = inputSize + 2 * padding;
+  // PyTorch's pooling_output_shape, including its truncating division.
+  int64_t outputSize = (paddedSize - windowSize + stride - 1) / stride + 1;
+  // PyTorch drops a last window that starts in the trailing padding.
+  if ((outputSize - 1) * stride >= inputSize + padding)
+    --outputSize;
+  return std::max<int64_t>((outputSize - 1) * stride + windowSize - paddedSize,
+                           0);
+}
+
 static Value createInitialValueForAtenPoolingOp(Operation *op, Type elementTy,
                                                 PatternRewriter &rewriter,
                                                 bool allowNonFinites) {
@@ -136,26 +161,9 @@ LogicalResult ConvertAtenOp<AtenMaxPool1dWithIndicesOp>::matchAndRewrite(
   stablehloPadding[stablehloPadding.size() - 2] = padding[0];
 
   if (ceilMode) {
-    // Match PyTorch output shape with extra padding. See
-    // https://github.com/pytorch/pytorch/blob/c5de6ff079e3e5b453d6ff5190c90f02db458928/aten/src/ATen/native/Pool.h#L79
-    const int64_t inputSize = inputShape[inputRank - 1];
-    const int64_t numerator =
-        (inputSize + 2 * padding[0] - dilation[0] * (kernelSize[0] - 1) - 1);
-    const int64_t floor_output_size = (numerator) / stride[0] + 1;
-    const int64_t adj = (stride[0] - 1);
-    int64_t ceil_output_size = std::ceil((numerator + adj) / stride[0]) + 1;
-
-    // Ensure last pooling starts inside input
-    if ((ceil_output_size - 1) * stride[0] >= inputSize + padding[0]) {
-      ceil_output_size--;
-    }
-
-    // Add extra padding to make output size same as torch
-    if (ceil_output_size > floor_output_size) {
-      const int64_t sizeDiff = ceil_output_size - floor_output_size;
-      const int64_t extraPadding = sizeDiff * stride[0];
-      stablehloPadding[stablehloPadding.size() - 1] += extraPadding;
-    }
+    stablehloPadding[stablehloPadding.size() - 1] +=
+        getCeilModeExtraPadding(inputShape[inputRank - 1], padding[0],
+                                kernelSize[0], stride[0], dilation[0]);
   }
 
   Value initVal = createInitialValueForAtenPoolingOp(op, inputElemTy, rewriter,
@@ -321,6 +329,14 @@ LogicalResult ConvertAtenOp<AtenMaxPool2dWithIndicesOp>::matchAndRewrite(
   stablehloPadding[stablehloPadding.size() - 3] = padding[0];
   stablehloPadding[stablehloPadding.size() - 2] = padding[1];
   stablehloPadding[stablehloPadding.size() - 1] = padding[1];
+
+  if (ceilMode) {
+    for (int64_t i = 0; i < 2; i++) {
+      int64_t dim = inputRank - 2 + i;
+      stablehloPadding[2 * dim + 1] += getCeilModeExtraPadding(
+          inputShape[dim], padding[i], kernelSize[i], stride[i], dilation[i]);
+    }
+  }
 
   auto windowDimensions = rewriter.getDenseI64ArrayAttr(stablehloKernelSize);
   auto windowStrides = rewriter.getDenseI64ArrayAttr(stablehloStride);
@@ -514,42 +530,17 @@ public:
     const size_t spatialIdxStart = inputRank - Dim;
 
     for (int i = 0; i < Dim; i++) {
-      const size_t frontPadIdx = (spatialIdxStart + i) * 2;
-      const size_t backPadIdx = (spatialIdxStart + i) * 2 + 1;
+      const size_t dim = spatialIdxStart + i;
 
       // torch padding is symmetric
-      stablehloPadding[frontPadIdx] = padding[i];
-      stablehloPadding[backPadIdx] = padding[i];
+      stablehloPadding[2 * dim] = padding[i];
+      stablehloPadding[2 * dim + 1] = padding[i];
 
+      // Only trailing padding: leading padding would shift every window.
       if (ceilMode) {
-        // Match PyTorch output shape with extra padding. See
-        // https://github.com/pytorch/pytorch/blob/c5de6ff079e3e5b453d6ff5190c90f02db458928/aten/src/ATen/native/Pool.h#L79
-        // PyTorch output size formula:
-        // 1. Calculate base output size:
-        // output = (input + 2*pad - dilation*(kernel-1) - 1+adj) / stride + 1
-        // where adj = (stride-1) if ceil_mode else 0
-        // 2. Apply edge case correction:
-        // if ((output-1) * stride >= input + pad_l) --output;
-
-        const int64_t inputSize = inputTy.getDimSize(spatialIdxStart + i);
-        const int64_t numerator = (inputSize + 2 * padding[i] -
-                                   dilation[i] * (kernelSize[i] - 1) - 1);
-        const int64_t floor_output_size = (numerator) / stride[i] + 1;
-        const int64_t adj = (stride[i] - 1);
-        int64_t ceil_output_size = std::ceil((numerator + adj) / stride[i]) + 1;
-
-        // Ensure last pooling starts inside input
-        if ((ceil_output_size - 1) * stride[i] >= inputSize + padding[i]) {
-          ceil_output_size--;
-        }
-
-        // Add extra padding to make output size same as torch
-        if (ceil_output_size > floor_output_size) {
-          const int64_t sizeDiff = ceil_output_size - floor_output_size;
-          const int64_t extraPadding = sizeDiff * stride[i];
-          stablehloPadding[frontPadIdx] += extraPadding / 2;
-          stablehloPadding[backPadIdx] += extraPadding - extraPadding / 2;
-        }
+        stablehloPadding[2 * dim + 1] +=
+            getCeilModeExtraPadding(inputTy.getDimSize(dim), padding[i],
+                                    kernelSize[i], stride[i], dilation[i]);
       }
     }
 
@@ -681,28 +672,55 @@ public:
       assert(false && "Unsupported pooling dimension");
     }
 
+    // The cells ceil_mode's last window reads past the explicit padding.
+    SmallVector<int64_t> overhangPadding(inputRank * 2, 0);
+    bool hasOverhang = false;
+    if (ceilMode) {
+      for (int64_t i = 0; i < Dim; i++) {
+        int64_t dim = inputRank - Dim + i;
+        int64_t extraPadding = getCeilModeExtraPadding(
+            inputTy.getDimSize(dim), padding[i], kernelSize[i], stride[i],
+            /*dilation=*/1);
+        overhangPadding[2 * dim + 1] = extraPadding;
+        hasOverhang |= extraPadding > 0;
+      }
+    }
+    SmallVector<int64_t> windowPadding(stablehloPadding);
+    for (auto [total, overhang] :
+         llvm::zip_equal(windowPadding, overhangPadding))
+      total += overhang;
+
+    // Sum and divide in at least f32, as PyTorch does: a bf16 sum of ones stops
+    // at 256.
+    Type accumElemTy = inputElemTy;
+    if (auto floatTy = dyn_cast<mlir::FloatType>(inputElemTy);
+        floatTy && floatTy.getWidth() < 32)
+      accumElemTy = rewriter.getF32Type();
+    input = hlo::promoteType(rewriter, op.getLoc(), input, accumElemTy);
+    auto accumTy = RankedTensorType::get(outShape, accumElemTy);
+
     const auto &options = ConvertAtenOp<AtenOpT>::getOptions();
     Value initVal = createInitialValueForAtenPoolingOp(
-        op, inputElemTy, rewriter, options.allowNonFinites);
+        op, accumElemTy, rewriter, options.allowNonFinites);
 
     auto windowDimensions = rewriter.getDenseI64ArrayAttr(stablehloKernelSize);
     auto windowStrides = rewriter.getDenseI64ArrayAttr(stablehloStride);
     DenseI64ArrayAttr baseDilations;
     auto windowDilations = rewriter.getDenseI64ArrayAttr(stablehloDilation);
-    DenseIntElementsAttr pad = DenseIntElementsAttr::get(
-        RankedTensorType::get(
-            {static_cast<int64_t>(inputRank), static_cast<int64_t>(2)},
-            rewriter.getI64Type()),
-        stablehloPadding);
+    auto padType = RankedTensorType::get(
+        {static_cast<int64_t>(inputRank), static_cast<int64_t>(2)},
+        rewriter.getI64Type());
+    DenseIntElementsAttr pad =
+        DenseIntElementsAttr::get(padType, windowPadding);
 
     auto reduceWindowSum = stablehlo::ReduceWindowOp::create(
-        rewriter, op->getLoc(), outTy, input, initVal, windowDimensions,
+        rewriter, op->getLoc(), accumTy, input, initVal, windowDimensions,
         windowStrides, baseDilations, windowDilations, pad);
 
     Block &sumBlock = reduceWindowSum.getBody().emplaceBlock();
 
     // Add bb argument
-    auto blockArgumentType = RankedTensorType::get({}, inputElemTy);
+    auto blockArgumentType = RankedTensorType::get({}, accumElemTy);
     sumBlock.addArgument(blockArgumentType, op->getLoc());
     sumBlock.addArgument(blockArgumentType, op->getLoc());
     auto firstArg = *sumBlock.args_begin();
@@ -717,8 +735,9 @@ public:
       stablehlo::ReturnOp::create(rewriter, op->getLoc(), sumResult);
     }
 
-    // Use kernel size as the divisor
-    if (countIncludePad) {
+    // Use kernel size as the divisor, unless a window reads an overhang cell,
+    // which PyTorch never counts.
+    if (countIncludePad && !hasOverhang) {
       Value divisor;
       if (Dim == 1) {
         divisor =
@@ -736,39 +755,55 @@ public:
       } else {
         assert(false && "Unsupported pooling dimension");
       }
-      divisor = hlo::promoteType(rewriter, op.getLoc(), divisor,
-                                 outTy.getElementType());
+      divisor = hlo::promoteType(rewriter, op.getLoc(), divisor, accumElemTy);
       DenseI64ArrayAttr bcastDimensions;
-      rewriter.replaceOpWithNewOp<mlir::chlo::BroadcastDivOp>(
-          op, outTy, reduceWindowSum.getResult(0), divisor, bcastDimensions);
+      Value average = mlir::chlo::BroadcastDivOp::create(
+          rewriter, op->getLoc(), accumTy, reduceWindowSum.getResult(0),
+          divisor, bcastDimensions);
+      rewriter.replaceOp(op, hlo::promoteType(rewriter, op.getLoc(), average,
+                                              outTy.getElementType()));
       return success();
     }
 
-    // Use another mhlo.ReduceWindowOp to get the divisor
-    Value windowSizeConst =
-        hlo::getConstTensor<float>(rewriter, op, {1.0}, {}).value();
-    windowSizeConst = hlo::promoteType(rewriter, op.getLoc(), windowSizeConst,
-                                       outTy.getElementType());
+    // Use another mhlo.ReduceWindowOp to get the divisor. It counts in the
+    // sum's type: a bf16 count stops at 256, and an f64 input needs an f64
+    // count.
+    Value one = hlo::getConstTensor<float>(rewriter, op, {1.0}, {}).value();
+    one = hlo::promoteType(rewriter, op.getLoc(), one, accumElemTy);
     auto inputShapeVec = *hlo::getDimIndexOfTensor(rewriter, op, input);
     auto inputShapeTensor = mlir::tensor::FromElementsOp::create(
         rewriter, op->getLoc(), inputShapeVec);
 
-    windowSizeConst = stablehlo::DynamicBroadcastInDimOp::create(
+    Value windowSizeConst = stablehlo::DynamicBroadcastInDimOp::create(
         rewriter, op->getLoc(),
-        RankedTensorType::get(inputTy.getShape(), outTy.getElementType()),
-        windowSizeConst, inputShapeTensor, rewriter.getDenseI64ArrayAttr({}));
+        RankedTensorType::get(inputTy.getShape(), accumElemTy), one,
+        inputShapeTensor, rewriter.getDenseI64ArrayAttr({}));
 
-    Value zero = createInitialValueForAtenPoolingOp(op, inputElemTy, rewriter,
+    // reduce_window pads with zeros, so count_include_pad needs the explicit
+    // padding to hold ones already, leaving only the overhang to reduce_window.
+    DenseIntElementsAttr countPad = pad;
+    if (countIncludePad) {
+      SmallVector<int64_t> low, high, interior(inputRank, 0);
+      for (int64_t dim = 0; dim < inputRank; dim++) {
+        low.push_back(stablehloPadding[2 * dim]);
+        high.push_back(stablehloPadding[2 * dim + 1]);
+      }
+      windowSizeConst = stablehlo::PadOp::create(
+          rewriter, op->getLoc(), windowSizeConst, one, low, high, interior);
+      countPad = DenseIntElementsAttr::get(padType, overhangPadding);
+    }
+
+    Value zero = createInitialValueForAtenPoolingOp(op, accumElemTy, rewriter,
                                                     options.allowNonFinites);
     auto reduceWindowSize = stablehlo::ReduceWindowOp::create(
-        rewriter, op->getLoc(), RankedTensorType::get(outShape, inputElemTy),
-        windowSizeConst, zero, windowDimensions, windowStrides, baseDilations,
-        windowDilations, pad);
+        rewriter, op->getLoc(), accumTy, windowSizeConst, zero,
+        windowDimensions, windowStrides, baseDilations, windowDilations,
+        countPad);
 
     Block &sizeBlock = reduceWindowSize.getBody().emplaceBlock();
 
     // Add bb argument
-    blockArgumentType = RankedTensorType::get({}, inputElemTy);
+    blockArgumentType = RankedTensorType::get({}, accumElemTy);
     sizeBlock.addArgument(blockArgumentType, op->getLoc());
     sizeBlock.addArgument(blockArgumentType, op->getLoc());
     firstArg = *sizeBlock.args_begin();
@@ -783,8 +818,11 @@ public:
       stablehlo::ReturnOp::create(rewriter, op->getLoc(), sumResult);
     }
 
-    rewriter.replaceOpWithNewOp<stablehlo::DivOp>(
-        op, outTy, reduceWindowSum.getResult(0), reduceWindowSize.getResult(0));
+    Value average = stablehlo::DivOp::create(rewriter, op->getLoc(), accumTy,
+                                             reduceWindowSum.getResult(0),
+                                             reduceWindowSize.getResult(0));
+    rewriter.replaceOp(op, hlo::promoteType(rewriter, op.getLoc(), average,
+                                            outTy.getElementType()));
     return success();
   }
 };

@@ -402,6 +402,8 @@ TORCHDYNAMO_CRASHING_SET = {
 }
 
 FX_IMPORTER_XFAIL_SET = {
+    "AvgPool2dBf16LargeWindowCountExcludePadModule_basic",
+    "AvgPool2dBf16LargeWindowModule_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # Torch-to-Linalg nearest2d rounds explicit scales up to integers and
@@ -587,10 +589,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "ElementwiseClampIntToFloatModule_basic",
     "ElementwiseRshiftScalarSignedInt8Module_basic",
     "LinalgVectorNormRank0Module_basic",
-    "MaxPool1dCeilModeTrueModule_basic",
-    "MaxPool1dStaticCeilModeTrueModule_basic",
     # Partial ceil-mode windows infer an incorrect output shape.
-    "MaxPool2dWithIndicesUnpaddedModule_basic",
     "MaxUnpool3dModulePad0_basic",
     "MaxUnpool3dModule_basic",
     "MaxUnpool2dModule_basic",
@@ -680,13 +679,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "AtenTopKSmallestModule_basic",
     "AtenTopKZeroKStaticModule_basic",
     "Aten_EmbeddingBagExample_basic",
-    "AvgPool2dCeilPadNonUnitaryStrides_basic",
-    "AvgPool2dCeilScalarKernelStride_basic",
-    "AvgPool2dCeilNoPadStridedIncludePadding_basic",
-    "AvgPool2dCeilPaddingStridedIncludePadding_basic",
-    "AvgPool2dDiffKernelsStridesNoPadCeilPadNotIncluded_basic",
-    "AvgPool3dDiffKernelsStridesNoPadCeilPadNotIncluded_basic",
-    "AvgPool3dDiffKernelsStridesPadCeilPadNotIncluded_basic",
     "AvgPool2dDivisorOverrideModule_basic",
     "BernoulliTensorModule_basic",
     "BincountMinlengthModule_basic",
@@ -787,15 +779,10 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "IntFloatModule_basic",
     "IntImplicitModule_basic",
     "LenStrModule_basic",
-    "MaxPool2dCeilModeTrueModule_basic",
-    "MaxPool2dStaticCeilModeTrueModule_basic",
-    "MaxPool2dStaticCeilModeTrueReduceOutputModule_basic",
     "MaxPool2dWithIndicesBackwardDynamic3DModule_basic",
     "MaxPool2dWithIndicesBackwardDynamic4DModule_basic",
     "MaxPool2dWithIndicesBackwardStatic3DModule_basic",
     "MaxPool2dWithIndicesBackwardStatic4DModule_basic",
-    "MaxPool3dCeilModeTrueModule_basic",
-    "MaxPool3dStaticCeilModeTrueModule_basic",
     "MaxPool3dWithIndicesAllNegativeValuesModule_basic",
     "MaxPool3dWithIndicesAllOnesModule_basic",
     "MaxPool3dWithIndicesCeilModeTrueModule_basic",
@@ -951,8 +938,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "AtenSymConstrainRange_basic",
     "AtenSymConstrainRangeForSize_basic",
     "Aten_AssertScalar_basic",
-    "AvgPool2dCeilModeFullDimIndivisibleByStrideModule_basic",
-    "MaxPool2dCeilModeFullDimIndivisibleByStrideModule_basic",
     # error: argument must be a memref of f32, f64, i32, i64, i8, i1, c32, c64, but got 'memref<3x5xbf16>'
     "ElementwiseClampMaxModule_bfloat16",
     "ElementwiseClampMinModule_bfloat16",
@@ -2837,6 +2822,10 @@ LTC_XFAIL_SET = {
 }
 
 ONNX_XFAIL_SET = {
+    "AvgPool2dBf16LargeWindowCountExcludePadModule_basic",
+    "AvgPool2dBf16LargeWindowModule_basic",
+    "AvgPool1dCeilModeOverhangModule_basic",
+    "AvgPool3dCeilModeOverhangModule_basic",
     # The onnx.Cast lowering does not support int16 targets.
     "ElementwiseGtUInt8Int8Module_basic",
     # The ONNX importer does not legalize Cast from ui8 to si16 or a ui8
@@ -3415,6 +3404,8 @@ if torch_version_for_comparison() > version.parse("2.4.0.dev"):
 
 
 ONNX_CRASHING_SET = LINALG_CRASHING_SET | {
+    "MaxPool1dWithIndicesCeilModeOverhangModule_basic",
+    "MaxPool2dWithIndicesCeilModeOverhangModule_basic",
     # ONNX-imported diagonal/as_strided hits SIGABRT before report_results runs.
     "AtenAsStridedAfterDiagonalModule_basic",
     # ONNX empty-slice/as_strided gathers from a 0-length tensor and aborts.
@@ -3975,6 +3966,10 @@ ONNX_TOSA_CRASHING_SET = {
 }
 
 ONNX_TOSA_XFAIL_SET = {
+    "AvgPool1dCeilModeOverhangModule_basic",
+    "AvgPool3dCeilModeOverhangModule_basic",
+    "MaxPool1dWithIndicesCeilModeOverhangModule_basic",
+    "MaxPool2dWithIndicesCeilModeOverhangModule_basic",
     # ONNX conversion produces six stride values for avg_pool3d.
     "AvgPool3dSignedZero_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.
