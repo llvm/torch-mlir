@@ -41,7 +41,7 @@ import torch.export
 import torch.fx as torch_fx
 from torch.fx.passes.shape_prop import TensorMetadata
 
-from .fx_as_strided import rewrite_as_strided
+from .fx_as_strided import _indices, rewrite_as_strided
 
 from torch import (
     dtype as TorchDtype,
@@ -1468,6 +1468,14 @@ class ContextCache:
         return self._symbolic_guards
 
 
+@dataclass(frozen=True)
+class _Afv2Mutation:
+    base_index: int
+    base: Value
+    view: Value
+    write_back: Callable[[Value, Value], Value]
+
+
 class GraphNodeImporter:
     """Imports graph nodes into an MLIR function.
 
@@ -2096,6 +2104,396 @@ class GraphNodeImporter:
         # Record value mappings for remainder.
         for i, value in enumerate(operation.results):
             self.bind_node_value(node, value, i + bind_none)
+
+    def _import_hop_auto_functionalized_v2(
+        self, loc: Location, node: torch_fx.Node, hop: HigherOrderOperator
+    ):
+        # Mutated views are returned by the target op, then scattered back to
+        # their bases. _only_clone_these_bases only affects eager cloning.
+        # See: torch/_higher_order_ops/auto_functionalize.py
+        (op_overload,) = node.args
+        if not isinstance(op_overload, TorchOpOverload):
+            raise NotImplementedError(
+                "auto_functionalized_v2 over a HigherOrderOperator is not supported"
+            )
+        schema = op_overload._schema
+        assert isinstance(schema, FunctionSchema)
+        kwargs = node.kwargs
+        num_bases = len(kwargs.get("_all_bases", ()))
+        is_out_op = num_bases == 0 and any(
+            f"_{p.name}_size" in kwargs and f"_{p.name}_base_index" not in kwargs
+            for p in schema.arguments
+        )
+
+        node_val = node.meta["val"]
+        is_tuple_result = isinstance(node_val, (tuple, list))
+        vals = list(node_val) if is_tuple_result else [node_val]
+        if len(vals) < num_bases:
+            raise NotImplementedError(
+                "auto_functionalized_v2 result metadata has fewer values than _all_bases"
+            )
+        returns = vals[: len(vals) - num_bases]
+        has_void_return = len(schema.returns) == 0 or (
+            len(schema.returns) == 1
+            and isinstance(schema.returns[0].type, torch.NoneType)
+        )
+        bind_none = int(has_void_return)
+        if has_void_return:
+            assert len(returns) == 1 and returns[0] is None, returns
+        else:
+            if not is_out_op and any(r.alias_info is not None for r in schema.returns):
+                raise NotImplementedError(
+                    "auto_functionalized_v2 ops returning aliases of mutated "
+                    "inputs are not supported"
+                )
+            if any(v is None for v in returns):
+                raise NotImplementedError(
+                    "auto_functionalized_v2 with a None Optional[Tensor] return "
+                    "is not supported"
+                )
+        actual_return_types = [
+            self._cc.value_info_to_type(v) for v in returns[bind_none:]
+        ]
+
+        operands: List[Value] = []
+        mutations: List[_Afv2Mutation] = []
+        for parameter in schema.arguments:
+            name = parameter.name
+            if name in kwargs:
+                operand = self._import_argument(loc, kwargs[name], parameter.type)
+            elif f"_{name}_base_index" in kwargs or f"_{name}_length" in kwargs:
+                operand = self._import_afv2_mutable_arg(
+                    loc, name, parameter.type, kwargs, mutations
+                )
+            elif is_out_op and f"_{name}_size" in kwargs:
+                operand = self._import_afv2_out_arg(loc, name, kwargs)
+            elif parameter.has_default_value():
+                operand = self._import_default_value(
+                    loc, parameter.default_value, parameter.type
+                )
+            else:
+                raise NotImplementedError(
+                    f"auto_functionalized_v2 missing metadata for argument '{name}'"
+                )
+            operands.append(operand)
+
+        self._afv2_check_bases(mutations, num_bases)
+        op_result_types = actual_return_types + [m.view.type for m in mutations]
+        operation = _emit_operation(
+            _get_mlir_op_name_for_schema(schema),
+            result_types=op_result_types,
+            operands=operands,
+            loc=loc,
+        )
+
+        op_results = list(operation.results)
+        num_actual = len(actual_return_types)
+        updated_bases = {
+            m.base_index: m.write_back(m.base, updated_view)
+            for m, updated_view in zip(mutations, op_results[num_actual:])
+        }
+        if not is_tuple_result:
+            assert num_bases == 0 and len(op_results) == 1
+            self.bind_node_value(node, op_results[0])
+            return
+
+        self._multi_result_nodes.add(node)
+        if bind_none:
+            self.bind_node_value(node, None, 0)
+        for i, value in enumerate(op_results[:num_actual]):
+            self.bind_node_value(node, value, i + bind_none)
+        for base_index in range(num_bases):
+            self.bind_node_value(
+                node, updated_bases[base_index], len(returns) + base_index
+            )
+
+    def _afv2_check_bases(self, mutations, num_bases):
+        indices = [m.base_index for m in mutations]
+        if len(indices) != len(set(indices)):
+            raise NotImplementedError(
+                "auto_functionalized_v2 does not support multiple mutated views "
+                "sharing the same base tensor"
+            )
+        if set(indices) != set(range(num_bases)):
+            raise NotImplementedError(
+                "auto_functionalized_v2 has bases not covered by any mutable argument"
+            )
+
+    def _import_afv2_out_arg(self, loc, name, kwargs):
+        prefix = f"_{name}"
+        for key in ("size", "stride", "dtype", "device"):
+            if f"{prefix}_{key}" not in kwargs:
+                raise NotImplementedError(
+                    f"auto_functionalized_v2 out= argument '{name}' is missing "
+                    f"metadata '{prefix}_{key}'"
+                )
+        dtype = kwargs[f"{prefix}_dtype"]
+        device = kwargs[f"{prefix}_device"]
+        if not isinstance(dtype, torch.dtype) or not isinstance(device, torch.device):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires static dtype/device for out= '{name}'"
+            )
+        shape, size_value = self._import_afv2_int_list(
+            loc, kwargs[f"{prefix}_size"], f"{prefix}_size"
+        )
+        _, stride_value = self._import_afv2_int_list(
+            loc, kwargs[f"{prefix}_stride"], f"{prefix}_stride"
+        )
+        with loc:
+            constants = [
+                self._import_literal(value) for value in (dtype, None, device, False)
+            ]
+        result_type = self._cc.get_vtensor_type(torch.Size(shape), dtype)
+        return Operation.create(
+            "torch.aten.empty_strided",
+            results=[result_type],
+            operands=[size_value, stride_value, *constants],
+            loc=loc,
+        ).result
+
+    def _afv2_int_val(self, value, what: str):
+        val = value.meta.get("val") if isinstance(value, torch_fx.Node) else value
+        if type(val) is int or isinstance(val, torch.SymInt):
+            return val
+        raise NotImplementedError(
+            f"auto_functionalized_v2 requires static or symbolic {what}"
+        )
+
+    def _import_afv2_int(self, loc: Location, value, what: str) -> Value:
+        self._afv2_int_val(value, what)
+        if isinstance(value, torch_fx.Node):
+            return self._import_argument(loc, value, None)
+        if type(value) is int:
+            with loc:
+                return self._import_literal(value)
+        sym_name = str(value)
+        if sym_name in self._symbol_to_value:
+            return self.resolve_symbol_value(sym_name)
+        raise NotImplementedError(
+            f"auto_functionalized_v2 requires {what} to be a static int or an "
+            f"FX node (got unbound symbolic expression '{value}')"
+        )
+
+    def _import_afv2_int_list(self, loc, values, what):
+        py_values = [self._afv2_int_val(value, what) for value in values]
+        operands = [self._import_afv2_int(loc, value, what) for value in values]
+        result_type = IrType.parse(PY_TYPE_TO_TORCH_LIST_TYPE[int], context=self._c)
+        list_value = Operation.create(
+            "torch.prim.ListConstruct",
+            results=[result_type],
+            operands=operands,
+            loc=loc,
+        ).result
+        return py_values, list_value
+
+    def _import_afv2_mutable_arg(self, loc, name, arg_type, kwargs, mutations):
+        if isinstance(arg_type, torch.OptionalType):
+            arg_type = arg_type.getElementType()
+        prefix = f"_{name}"
+        if isinstance(arg_type, torch.TensorType):
+            return self._import_afv2_tensor(loc, prefix, kwargs, mutations)
+        if not isinstance(arg_type, torch.ListType):
+            raise NotImplementedError(
+                f"Unsupported mutable argument type for auto_functionalized_v2: {arg_type}"
+            )
+        length = kwargs[f"{prefix}_length"]
+        if length is None:
+            with loc:
+                return self._import_literal(None)
+        element_type = arg_type.getElementType()
+        optional_elements = isinstance(element_type, torch.OptionalType)
+        if optional_elements:
+            element_type = element_type.getElementType()
+        if not isinstance(element_type, torch.TensorType):
+            raise NotImplementedError(
+                "Unsupported mutable list argument type for "
+                f"auto_functionalized_v2: {arg_type}"
+            )
+        elements = [
+            self._import_afv2_tensor(loc, f"{prefix}_{i}", kwargs, mutations)
+            for i in range(length)
+        ]
+        list_type = (
+            PY_TYPE_TO_TORCH_OPTIONAL_LIST_TYPE["vtensor"]
+            if optional_elements
+            else PY_TYPE_TO_TORCH_LIST_TYPE["vtensor"]
+        )
+        return Operation.create(
+            "torch.prim.ListConstruct",
+            results=[IrType.parse(list_type, context=self._c)],
+            operands=elements,
+            loc=loc,
+        ).result
+
+    def _import_afv2_tensor(self, loc, prefix, kwargs, mutations):
+        base_index = kwargs[f"{prefix}_base_index"]
+        if base_index is None:
+            with loc:
+                return self._import_literal(None)
+        base_node = kwargs["_all_bases"][base_index]
+        base = self._import_argument(loc, base_node, None)
+        if f"{prefix}_slice_dim" in kwargs and f"{prefix}_alias" not in kwargs:
+            return self._import_afv2_slice(
+                loc, base, base_node, prefix, kwargs, mutations
+            )
+        if f"{prefix}_storage_offset" in kwargs and f"{prefix}_alias" not in kwargs:
+            return self._import_afv2_as_strided(
+                loc, base, base_node, prefix, kwargs, mutations
+            )
+        mutations.append(
+            _Afv2Mutation(base_index, base, base, lambda _base, updated: updated)
+        )
+        return base
+
+    def _afv2_base_value(self, base_node, prefix):
+        base_value = getattr(base_node, "meta", {}).get("val", base_node)
+        if not isinstance(base_value, torch.Tensor):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires tensor metadata to reconstruct "
+                f"view '{prefix}'"
+            )
+        return base_value
+
+    def _import_afv2_slice(self, loc, base, base_node, prefix, kwargs, mutations):
+        dim = kwargs[f"{prefix}_slice_dim"]
+        start = kwargs[f"{prefix}_slice_start"]
+        end = kwargs[f"{prefix}_slice_end"]
+        if type(dim) is not int:
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires a static slice dim for '{prefix}'"
+            )
+        base_value = self._afv2_base_value(base_node, prefix)
+        view_shape = list(base_value.size())
+        if not (-len(view_shape) <= dim < len(view_shape)):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 slice dim is out of range for '{prefix}'"
+            )
+        normalized_dim = dim + len(view_shape) if dim < 0 else dim
+        view_shape[normalized_dim] = self._afv2_slice_len(
+            view_shape[normalized_dim], start, end, prefix
+        )
+        with loc:
+            bounds = [self._import_literal(dim)]
+        what = f"slice bounds for '{prefix}'"
+        bounds.extend(self._import_afv2_int(loc, value, what) for value in (start, end))
+        with loc:
+            bounds.append(self._import_literal(1))
+        result_type = self._cc.get_vtensor_type(
+            torch.Size(view_shape), base_value.dtype
+        )
+        view = Operation.create(
+            "torch.aten.slice.Tensor",
+            results=[result_type],
+            operands=[base, *bounds],
+            loc=loc,
+        ).result
+
+        def write_back(base, updated_view):
+            return Operation.create(
+                "torch.aten.slice_scatter",
+                results=[base.type],
+                operands=[base, updated_view, *bounds],
+                loc=loc,
+            ).result
+
+        mutations.append(
+            _Afv2Mutation(kwargs[f"{prefix}_base_index"], base, view, write_back)
+        )
+        return view
+
+    def _afv2_slice_len(self, length, start, end, prefix: str):
+        start_val = self._afv2_int_val(start, f"slice bounds for '{prefix}'")
+        end_val = self._afv2_int_val(end, f"slice bounds for '{prefix}'")
+        if type(start_val) is int and type(end_val) is int:
+            if type(length) is int:
+                start_val = start_val + length if start_val < 0 else start_val
+                end_val = end_val + length if end_val < 0 else end_val
+                start_val = max(0, min(start_val, length))
+                end_val = max(0, min(end_val, length))
+                return max(0, end_val - start_val)
+            # Only a provably empty static slice has a static length on a dynamic base.
+            return 0 if start_val == end_val and start_val >= 0 else length
+        return end_val - start_val
+
+    def _import_afv2_as_strided(self, loc, base, base_node, prefix, kwargs, mutations):
+        base_value = self._afv2_base_value(base_node, prefix)
+        size = self._afv2_static_ints(kwargs[f"{prefix}_size"], f"{prefix}_size")
+        stride = self._afv2_static_ints(kwargs[f"{prefix}_stride"], f"{prefix}_stride")
+        offset = self._afv2_static_ints((kwargs[f"{prefix}_storage_offset"],), prefix)[
+            0
+        ]
+        base_shape = self._afv2_static_ints(base_value.size(), f"{prefix} base shape")
+        base_stride = self._afv2_static_ints(
+            base_value.stride(), f"{prefix} base stride"
+        )
+        base_offset = self._afv2_static_ints((base_value.storage_offset(),), prefix)[0]
+        if len(base_shape) == 0:
+            raise NotImplementedError(
+                "auto_functionalized_v2 does not support as_strided views of a "
+                f"0-D base tensor for '{prefix}'"
+            )
+        if len(size) != len(stride) or any(s < 0 for s in size):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 has invalid as_strided metadata for '{prefix}'"
+            )
+        try:
+            with unset_fake_temporarily():
+                indices = _indices(
+                    base_shape, base_stride, base_offset, size, stride, offset
+                )
+                linear = torch.zeros_like(indices[0])
+                for dim_size, coord in zip(base_shape, indices):
+                    linear = linear * dim_size + coord
+                flat = linear.reshape(-1)
+                if flat.numel() > 0 and torch.unique(flat).numel() != flat.numel():
+                    raise NotImplementedError(
+                        "auto_functionalized_v2 does not support self-overlapping "
+                        f"as_strided view '{prefix}'"
+                    )
+        except ValueError as e:
+            raise NotImplementedError(
+                f"auto_functionalized_v2 cannot reconstruct view '{prefix}': {e}"
+            ) from e
+        with loc:
+            index_values = [self._import_literal(index) for index in indices]
+        index_type = IrType.parse(
+            PY_TYPE_TO_TORCH_OPTIONAL_LIST_TYPE["vtensor"], context=self._c
+        )
+        index_list = Operation.create(
+            "torch.prim.ListConstruct",
+            results=[index_type],
+            operands=index_values,
+            loc=loc,
+        ).result
+        result_type = self._cc.get_vtensor_type(torch.Size(size), base_value.dtype)
+        view = Operation.create(
+            "torch.aten.index.Tensor",
+            results=[result_type],
+            operands=[base, index_list],
+            loc=loc,
+        ).result
+
+        def write_back(base, updated_view):
+            with loc:
+                accumulate = self._import_literal(False)
+            return Operation.create(
+                "torch.aten.index_put",
+                results=[base.type],
+                operands=[base, index_list, updated_view, accumulate],
+                loc=loc,
+            ).result
+
+        mutations.append(
+            _Afv2Mutation(kwargs[f"{prefix}_base_index"], base, view, write_back)
+        )
+        return view
+
+    def _afv2_static_ints(self, values, what):
+        if any(type(value) is not int for value in values):
+            raise NotImplementedError(
+                f"auto_functionalized_v2 requires static {what} to reconstruct views"
+            )
+        return tuple(values)
 
     def _import_hop_flex_attention(
         self, loc: Location, node: torch_fx.Node, hop: HigherOrderOperator
