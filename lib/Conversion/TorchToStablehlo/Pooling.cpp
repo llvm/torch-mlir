@@ -765,18 +765,18 @@ public:
       return success();
     }
 
-    // Use another mhlo.ReduceWindowOp to get the divisor. It counts in f32,
-    // since a bf16 count stops at 256.
-    Type countElemTy = rewriter.getF32Type();
-    Value windowSizeConst =
-        hlo::getConstTensor<float>(rewriter, op, {1.0}, {}).value();
+    // Use another mhlo.ReduceWindowOp to get the divisor. It counts in the
+    // sum's type: a bf16 count stops at 256, and an f64 input needs an f64
+    // count.
+    Value one = hlo::getConstTensor<float>(rewriter, op, {1.0}, {}).value();
+    one = hlo::promoteType(rewriter, op.getLoc(), one, accumElemTy);
     auto inputShapeVec = *hlo::getDimIndexOfTensor(rewriter, op, input);
     auto inputShapeTensor = mlir::tensor::FromElementsOp::create(
         rewriter, op->getLoc(), inputShapeVec);
 
-    windowSizeConst = stablehlo::DynamicBroadcastInDimOp::create(
+    Value windowSizeConst = stablehlo::DynamicBroadcastInDimOp::create(
         rewriter, op->getLoc(),
-        RankedTensorType::get(inputTy.getShape(), countElemTy), windowSizeConst,
+        RankedTensorType::get(inputTy.getShape(), accumElemTy), one,
         inputShapeTensor, rewriter.getDenseI64ArrayAttr({}));
 
     // reduce_window pads with zeros, so count_include_pad needs the explicit
@@ -788,23 +788,22 @@ public:
         low.push_back(stablehloPadding[2 * dim]);
         high.push_back(stablehloPadding[2 * dim + 1]);
       }
-      Value one = hlo::getConstTensor<float>(rewriter, op, {1.0}, {}).value();
       windowSizeConst = stablehlo::PadOp::create(
           rewriter, op->getLoc(), windowSizeConst, one, low, high, interior);
       countPad = DenseIntElementsAttr::get(padType, overhangPadding);
     }
 
-    Value zero = createInitialValueForAtenPoolingOp(op, countElemTy, rewriter,
+    Value zero = createInitialValueForAtenPoolingOp(op, accumElemTy, rewriter,
                                                     options.allowNonFinites);
     auto reduceWindowSize = stablehlo::ReduceWindowOp::create(
-        rewriter, op->getLoc(), RankedTensorType::get(outShape, countElemTy),
-        windowSizeConst, zero, windowDimensions, windowStrides, baseDilations,
-        windowDilations, countPad);
+        rewriter, op->getLoc(), accumTy, windowSizeConst, zero,
+        windowDimensions, windowStrides, baseDilations, windowDilations,
+        countPad);
 
     Block &sizeBlock = reduceWindowSize.getBody().emplaceBlock();
 
     // Add bb argument
-    blockArgumentType = RankedTensorType::get({}, countElemTy);
+    blockArgumentType = RankedTensorType::get({}, accumElemTy);
     sizeBlock.addArgument(blockArgumentType, op->getLoc());
     sizeBlock.addArgument(blockArgumentType, op->getLoc());
     firstArg = *sizeBlock.args_begin();
@@ -819,10 +818,9 @@ public:
       stablehlo::ReturnOp::create(rewriter, op->getLoc(), sumResult);
     }
 
-    Value count = hlo::promoteType(rewriter, op.getLoc(),
-                                   reduceWindowSize.getResult(0), accumElemTy);
-    Value average = stablehlo::DivOp::create(
-        rewriter, op->getLoc(), accumTy, reduceWindowSum.getResult(0), count);
+    Value average = stablehlo::DivOp::create(rewriter, op->getLoc(), accumTy,
+                                             reduceWindowSum.getResult(0),
+                                             reduceWindowSize.getResult(0));
     rewriter.replaceOp(op, hlo::promoteType(rewriter, op.getLoc(), average,
                                             outTy.getElementType()));
     return success();

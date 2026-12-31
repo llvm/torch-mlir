@@ -419,6 +419,26 @@ func.func @avg_pool2d$ceil_bf16(%arg0: !torch.vtensor<[1,1,4,4],bf16>) -> !torch
 
 // -----
 
+// An f64 input keeps the count in f64, since f32 has no 16777217.
+// CHECK-LABEL: func.func @avg_pool1d$f64_count(
+// CHECK: %[[SUM:.*]] = "stablehlo.reduce_window"
+// CHECK: %[[COUNT:.*]] = "stablehlo.reduce_window"
+// CHECK: }) : (tensor<1x1x6xf64>, tensor<f64>) -> tensor<1x1x2xf64>
+// CHECK-NEXT: stablehlo.divide %[[SUM]], %[[COUNT]] : tensor<1x1x2xf64>
+func.func @avg_pool1d$f64_count(%arg0: !torch.vtensor<[1,1,6],f64>) -> !torch.vtensor<[1,1,2],f64> {
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %int3 = torch.constant.int 3
+  %false = torch.constant.bool false
+  %kernel = torch.prim.ListConstruct %int3 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %int2 : (!torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %0 = torch.aten.avg_pool1d %arg0, %kernel, %stride, %padding, %false, %false : !torch.vtensor<[1,1,6],f64>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool -> !torch.vtensor<[1,1,2],f64>
+  return %0 : !torch.vtensor<[1,1,2],f64>
+}
+
+// -----
+
 // A dynamic dim is padded by min(stride - 1, window - padding - 1).
 // CHECK-LABEL: func.func @avg_pool1d$ceil_dynamic(
 // CHECK: "stablehlo.reduce_window"{{.*}}padding = dense<{{\[}}[0, 0], [0, 0], [1, 2]]>
