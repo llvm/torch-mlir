@@ -11849,9 +11849,12 @@ LogicalResult ConvertAtenOp<AtenThresholdBackwardOp>::matchAndRewriteImpl(
       dyn_cast<TensorType>(typeConverter->convertType(op.getType()));
   auto resultElemTy = resultType.getElementType();
 
+  // Rank-matched all-ones shape keeps the constant static when self has
+  // dynamic dims; tosa.greater_equal broadcasts it.
+  SmallVector<int64_t> constTypeShape(selfType.getRank(), 1);
   Value threshold;
   if (failed(torchScalarToTosaTensor(rewriter, op, op.getThreshold(), threshold,
-                                     selfElemTy, selfShape)))
+                                     selfElemTy, constTypeShape)))
     return rewriter.notifyMatchFailure(op,
                                        "Threshold must be a constant scalar");
 
