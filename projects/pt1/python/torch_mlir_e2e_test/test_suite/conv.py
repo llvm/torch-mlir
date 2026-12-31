@@ -1376,6 +1376,42 @@ def UpSampleNearest2dFloat32Scale_basic(module, tu: TestUtils):
     module.forward(torch.arange(2, dtype=torch.float32).reshape(1, 1, 1, 2))
 
 
+class UpSampleNearest2dLargeOutput(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([1, 1, 2, 125], torch.float32, True)])
+    def forward(self, input):
+        # Output H + W is 129, so PyTorch steps through the doubled H with
+        # scales_h: the last row but one reads row 0, not row 1.
+        return torch.ops.aten.upsample_nearest2d(
+            input, output_size=[4, 125], scales_h=2.25, scales_w=None
+        )
+
+
+@register_test_case(module_factory=lambda: UpSampleNearest2dLargeOutput())
+def UpSampleNearest2dLargeOutput_basic(module, tu: TestUtils):
+    module.forward(torch.arange(250, dtype=torch.float32).reshape(1, 1, 2, 125))
+
+
+class InterpolateNearest2dScaleFactor(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([1, 2, 3, 5], torch.float32, True)])
+    def forward(self, input):
+        return torch.nn.functional.interpolate(
+            input, scale_factor=(2.3, 1.7), mode="nearest"
+        )
+
+
+@register_test_case(module_factory=lambda: InterpolateNearest2dScaleFactor())
+def InterpolateNearest2dScaleFactor_basic(module, tu: TestUtils):
+    module.forward(torch.arange(30, dtype=torch.float32).reshape(1, 2, 3, 5))
+
+
 class UpSampleNearest1dVecNoneShape(torch.nn.Module):
     def __init__(self):
         super().__init__()

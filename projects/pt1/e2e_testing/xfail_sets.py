@@ -16,6 +16,8 @@ from torch_mlir_e2e_test.test_suite import COMMON_TORCH_MLIR_LOWERING_XFAILS
 print(f"TORCH_VERSION_FOR_COMPARISON =", torch_version_for_comparison())
 
 LINALG_XFAIL_SET = COMMON_TORCH_MLIR_LOWERING_XFAILS | {
+    # Linalg nearest upsampling reads other source indices than PyTorch.
+    "InterpolateNearest2dScaleFactor_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # TorchScript importer fails: required keyword attribute 'unused' is undefined
@@ -85,6 +87,9 @@ LINALG_CRASHING_SET = {
 }
 
 TORCHDYNAMO_XFAIL_SET = {
+    # TorchDynamo decomposes these into aten._unsafe_index, which is unsupported.
+    "InterpolateNearest2dScaleFactor_basic",
+    "UpSampleNearest2dLargeOutput_basic",
     #### General TorchDynamo/PyTorch errors
     # torch._dynamo.exc.Unsupported: Tensor.item
     "CumsumModule_basic",
@@ -402,6 +407,8 @@ TORCHDYNAMO_CRASHING_SET = {
 }
 
 FX_IMPORTER_XFAIL_SET = {
+    # Linalg nearest upsampling reads other source indices than PyTorch.
+    "InterpolateNearest2dScaleFactor_basic",
     # Negative AvgPool3d divisors produce -0 instead of eager's +0.
     "AvgPool3dSignedZero_basic",
     # Torch-to-Linalg nearest2d rounds explicit scales up to integers and
@@ -922,8 +929,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "UnsafeViewCollapseDynamicWithAtenSizeIntModule_basic",
     "UpSampleNearest2dBackwardScalesNone_basic",
     "UpSampleNearest2dBackward_basic",
-    "UpSampleNearest2dVecNoneScales_basic",
-    "UpSampleNearest2dVecNoneShape_basic",
     "ViewCollapseDynamicWithAtenSizeIntModule_basic",
     "ViewSizeFromOtherTensor_basic",
     "Unfold_Module_basic",
@@ -933,18 +938,9 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "Unfold_Module_Dynamic_basic",
     "CrossEntropyLossModule_basic",
     "CrossEntropyLossNoReductionModule_basic",
-    "InterpolateDynamicModule_sizes_nearest",
     "NmsModule_basic",
     "IscloseStaticModuleTrue_basic",
     "IscloseStaticModule_basic",
-    "UpSampleNearest2dDynamicFactor_basic",
-    "UpSampleNearest2dDynamicSize_basic",
-    "UpSampleNearest2dFloat32Scale_basic",
-    "UpSampleNearest2dFractionalScales_basic",
-    "UpSampleNearest2dSizeCompatibility_basic",
-    "UpSampleNearest2dStaticFactor_basic",
-    "UpSampleNearest2dStaticSize_basic",
-    "UpSampleNearest2d_basic",
     "BernoulliFloatModule_basic",
     "UniformModule_basic",
     "UniformStaticShapeModule_basic",
@@ -996,6 +992,7 @@ FX_IMPORTER_STABLEHLO_CRASHING_SET = {
 }
 
 STABLEHLO_PASS_SET = {
+    "UpSampleNearest2dLargeOutput_basic",
     "AtenAsStridedAfterAliasDetachModule_basic",
     "AtenAsStridedAfterBroadcastToModule_basic",
     "AtenAsStridedAfterChainedViewsModule_basic",
@@ -2837,6 +2834,9 @@ LTC_XFAIL_SET = {
 }
 
 ONNX_XFAIL_SET = {
+    # onnx.Resize reads other source indices than PyTorch for these scales.
+    "InterpolateNearest2dScaleFactor_basic",
+    "UpSampleNearest2dLargeOutput_basic",
     # The onnx.Cast lowering does not support int16 targets.
     "ElementwiseGtUInt8Int8Module_basic",
     # The ONNX importer does not legalize Cast from ui8 to si16 or a ui8
@@ -3483,6 +3483,10 @@ ONNX_CRASHING_SET -= {
 }
 
 FX_IMPORTER_TOSA_XFAIL_SET = {
+    # The TOSA conversion fails to legalize this __interpolate.
+    "InterpolateNearest2dScaleFactor_basic",
+    # TOSA nearest upsampling does not match PyTorch for these scales.
+    "UpSampleNearest2dLargeOutput_basic",
     "ArgsortTensorInteger_basic",
     "AtenSymConstrainRangeForSize_basic",
     "AtenSymConstrainRange_basic",
@@ -3975,6 +3979,9 @@ ONNX_TOSA_CRASHING_SET = {
 }
 
 ONNX_TOSA_XFAIL_SET = {
+    # onnx.Resize reads other source indices than PyTorch for these scales.
+    "InterpolateNearest2dScaleFactor_basic",
+    "UpSampleNearest2dLargeOutput_basic",
     # ONNX conversion produces six stride values for avg_pool3d.
     "AvgPool3dSignedZero_basic",
     # PyTorch's ONNX exporter does not support aten::addbmm.

@@ -21,9 +21,12 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
+#include <cmath>
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -1552,6 +1555,202 @@ LogicalResult ConvertAtenOp<AtenGridSamplerOp>::matchAndRewrite(
   return success();
 }
 
+namespace {
+// Returns the constant scale factor in `scale`, or nullopt if `scale` is None.
+FailureOr<std::optional<double>> matchOptionalScale(Value scale) {
+  if (isa<Torch::NoneType>(scale.getType()))
+    return std::optional<double>();
+
+  double factor;
+  if (!matchPattern(scale, m_TorchConstantFloat(&factor)))
+    return failure();
+  return std::optional<double>(factor);
+}
+
+// Returns which input index each output index copies along H or W, stepping in
+// `StepT` as PyTorch does. Clamped, since `scale` may not match the sizes.
+template <typename StepT>
+SmallVector<int64_t> computeNearestSourceIndices(int64_t inputSize,
+                                                 int64_t outputSize,
+                                                 std::optional<double> scale) {
+  const bool hasScale = scale && *scale > 0.0;
+  const StepT step = hasScale ? static_cast<StepT>(1.0 / *scale)
+                              : static_cast<StepT>(inputSize) / outputSize;
+  return llvm::map_to_vector(llvm::seq(outputSize), [&](int64_t i) {
+    // PyTorch floors in float, even after a double step.
+    const float position = static_cast<float>(static_cast<StepT>(i) * step);
+    return std::min(static_cast<int64_t>(std::floor(position)), inputSize - 1);
+  });
+}
+
+// Returns the source indices of an axis as PyTorch's channels-last kernel reads
+// them (`nearest_idx` in UpSample.h).
+SmallVector<int64_t>
+computeChannelsLastSourceIndices(int64_t inputSize, int64_t outputSize,
+                                 std::optional<double> scale) {
+  const bool isScaleIgnored =
+      outputSize == inputSize || outputSize == 2 * inputSize;
+  if (!isScaleIgnored)
+    return computeNearestSourceIndices<float>(inputSize, outputSize, scale);
+
+  // Divide in integers: a float step rounds indices above 2^24.
+  const int64_t ratio = outputSize == inputSize ? 1 : 2;
+  return llvm::map_to_vector(llvm::seq(outputSize),
+                             [&](int64_t i) { return i / ratio; });
+}
+
+// Returns the source indices of H and of W, in that order, computing each axis
+// with `computeAxis`.
+SmallVector<SmallVector<int64_t>> computeSourceIndicesPerAxis(
+    ArrayRef<int64_t> inputSizes, ArrayRef<int64_t> outputSizes,
+    ArrayRef<std::optional<double>> scales,
+    llvm::function_ref<SmallVector<int64_t>(int64_t, int64_t,
+                                            std::optional<double>)>
+        computeAxis) {
+  SmallVector<SmallVector<int64_t>> spatialSourceIndices;
+  for (auto [inputSize, outputSize, scale] :
+       llvm::zip_equal(inputSizes, outputSizes, scales)) {
+    spatialSourceIndices.push_back(computeAxis(inputSize, outputSize, scale));
+  }
+  return spatialSourceIndices;
+}
+
+// Returns the source indices for H and W of the NCHW `inputTy`, or failure if
+// they depend on its memory format, which Torch IR doesn't record.
+FailureOr<SmallVector<SmallVector<int64_t>>>
+computeSpatialSourceIndices(RankedTensorType inputTy,
+                            ArrayRef<int64_t> outputSizes,
+                            ArrayRef<std::optional<double>> scales) {
+  // PyTorch runs its channels-last kernel for a small output, and for a
+  // channels-last input with more than 3 channels (UpSampleKernel.cpp).
+  constexpr int64_t kMaxSmallSizeSum = 128;
+  constexpr int64_t kMaxGenericChannels = 3;
+
+  ArrayRef<int64_t> inputSizes = inputTy.getShape().drop_front(2);
+  const SmallVector<SmallVector<int64_t>> channelsLastIndices =
+      computeSourceIndicesPerAxis(inputSizes, outputSizes, scales,
+                                  computeChannelsLastSourceIndices);
+  if (outputSizes[0] + outputSizes[1] <= kMaxSmallSizeSum)
+    return channelsLastIndices;
+
+  // The generic kernel steps in double for f64.
+  const SmallVector<SmallVector<int64_t>> genericIndices =
+      computeSourceIndicesPerAxis(inputSizes, outputSizes, scales,
+                                  inputTy.getElementType().isF64()
+                                      ? computeNearestSourceIndices<double>
+                                      : computeNearestSourceIndices<float>);
+  const bool canBeChannelsLast =
+      inputTy.isDynamicDim(1) || inputTy.getDimSize(1) > kMaxGenericChannels;
+  if (canBeChannelsLast && genericIndices != channelsLastIndices)
+    return failure();
+  return genericIndices;
+}
+
+// Replaces `op` with gathers along H and W of the NCHW `input`, skipping any
+// axis that does not change. `scales` is {H, W}.
+LogicalResult convertNearestUpsample2d(Operation *op, Value input,
+                                       ArrayRef<std::optional<double>> scales,
+                                       Type convertedOutputTy,
+                                       size_t dimSizeIndexBits,
+                                       ConversionPatternRewriter &rewriter) {
+  // 1-D and 3-D inputs follow different PyTorch rules.
+  auto inputTy = dyn_cast<RankedTensorType>(input.getType());
+  auto outputTy = dyn_cast_if_present<RankedTensorType>(convertedOutputTy);
+  const bool areRanked = inputTy && outputTy;
+  if (!areRanked)
+    return rewriter.notifyMatchFailure(op, "expected ranked tensors");
+
+  const bool is2d =
+      inputTy.getRank() == 4 && outputTy.getRank() == 4 && scales.size() == 2;
+  if (!is2d)
+    return rewriter.notifyMatchFailure(
+        op, "expected 4-D tensors and a scale for each of H and W");
+
+  // Skip N and C.
+  ArrayRef<int64_t> inputSizes = inputTy.getShape().drop_front(2);
+  ArrayRef<int64_t> outputSizes = outputTy.getShape().drop_front(2);
+  const bool hasStaticSizes = !ShapedType::isDynamicShape(inputSizes) &&
+                              !ShapedType::isDynamicShape(outputSizes);
+  if (!hasStaticSizes)
+    return rewriter.notifyMatchFailure(op, "H and W must be static");
+
+  const FailureOr<SmallVector<SmallVector<int64_t>>> spatialSourceIndices =
+      computeSpatialSourceIndices(inputTy, outputSizes, scales);
+  if (failed(spatialSourceIndices))
+    return rewriter.notifyMatchFailure(
+        op, "source indices depend on the input's memory format");
+
+  Value output = input;
+  for (auto [i, inputSize, outputSize, sourceIndices] :
+       llvm::enumerate(inputSizes, outputSizes, *spatialSourceIndices)) {
+    if (llvm::equal(sourceIndices, llvm::seq(inputSize)))
+      continue;
+
+    Value indices = *hlo::getConstTensor<int64_t>(rewriter, op, sourceIndices,
+                                                  /*shape=*/{outputSize});
+    output = gatherTensorAlongSingleAxis(rewriter, op, output, indices, i + 2,
+                                         dimSizeIndexBits);
+  }
+
+  rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, outputTy, output);
+  return success();
+}
+} // namespace
+
+// AtenUpsampleNearest2dOp
+template <>
+LogicalResult ConvertAtenOp<AtenUpsampleNearest2dOp>::matchAndRewrite(
+    AtenUpsampleNearest2dOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  auto scaleH = matchOptionalScale(op.getScalesH());
+  auto scaleW = matchOptionalScale(op.getScalesW());
+  const bool areScalesKnown = succeeded(scaleH) && succeeded(scaleW);
+  if (!areScalesKnown)
+    return rewriter.notifyMatchFailure(op, "scales must be constant or None");
+
+  return convertNearestUpsample2d(op, adaptor.getSelf(), {*scaleH, *scaleW},
+                                  getTypeConverter()->convertType(op.getType()),
+                                  options.dimSizeIndexBits, rewriter);
+}
+
+// Aten__InterpolateSizeListScaleListOp
+template <>
+LogicalResult
+ConvertAtenOp<Aten__InterpolateSizeListScaleListOp>::matchAndRewrite(
+    Aten__InterpolateSizeListScaleListOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  std::string mode;
+  const bool isNearest =
+      matchPattern(op.getMode(), m_TorchConstantStr(mode)) && mode == "nearest";
+  if (!isNearest)
+    return rewriter.notifyMatchFailure(op, "only mode=nearest is supported");
+
+  bool isScaleRecomputed = false;
+  Value recompute = op.getRecomputeScaleFactor();
+  const bool isRecomputeKnown =
+      isa<Torch::NoneType>(recompute.getType()) ||
+      matchPattern(recompute, m_TorchConstantBool(&isScaleRecomputed));
+  if (!isRecomputeKnown)
+    return rewriter.notifyMatchFailure(
+        op, "recompute_scale_factor must be constant or None");
+
+  // No scale factor, or a recomputed one, means the sizes set the scale.
+  SmallVector<std::optional<double>> scales(2);
+  const bool isScaleFromSizes =
+      isa<Torch::NoneType>(op.getScaleFactor().getType()) || isScaleRecomputed;
+  if (!isScaleFromSizes) {
+    SmallVector<double> scaleFactors;
+    if (!matchPattern(op.getScaleFactor(),
+                      m_TorchListOfConstantFloats(scaleFactors)))
+      return rewriter.notifyMatchFailure(op, "scale_factor must be constant");
+    scales.assign(scaleFactors.begin(), scaleFactors.end());
+  }
+
+  return convertNearestUpsample2d(op, adaptor.getInput(), scales,
+                                  getTypeConverter()->convertType(op.getType()),
+                                  options.dimSizeIndexBits, rewriter);
+}
+
 void mlir::torch::torch_to_stablehlo::
     populateGatherScatterOpPatternsAndLegality(
         TypeConverter &typeConverter, RewritePatternSet &patterns,
@@ -1569,6 +1768,8 @@ void mlir::torch::torch_to_stablehlo::
   INSERT_ATENOP_PATTERN(AtenIndexTensorHackedTwinOp);
   INSERT_ATENOP_PATTERN(AtenIndexPutHackedTwinOp);
   INSERT_ATENOP_PATTERN(AtenGridSamplerOp);
+  INSERT_ATENOP_PATTERN(AtenUpsampleNearest2dOp);
+  INSERT_ATENOP_PATTERN(Aten__InterpolateSizeListScaleListOp);
 #undef INSERT_ATENOP_PATTERN
 
 #define INSERT_ATEN_SCATTER_PATTERN(AtenOp, reduceType)                        \
