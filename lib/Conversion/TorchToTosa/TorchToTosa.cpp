@@ -13607,6 +13607,103 @@ LogicalResult ConvertAtenOp<AtenCumsumOp>::matchAndRewriteImpl(
   return success();
 }
 
+// Legalization for aten.cumprod.
+template <>
+LogicalResult ConvertAtenOp<AtenCumprodOp>::matchAndRewriteImpl(
+    AtenCumprodOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  Value self = adaptor.getSelf();
+  auto selfType = dyn_cast<RankedTensorType>(self.getType());
+  auto resultType =
+      dyn_cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+  if (!selfType || !resultType || !selfType.hasStaticShape() ||
+      selfType.getShape() != resultType.getShape())
+    return rewriter.notifyMatchFailure(op, "expected matching static shapes");
+  if (llvm::is_contained(selfType.getShape(), 0))
+    return rewriter.notifyMatchFailure(op, "empty tensors are not supported");
+
+  Type inputElementType = selfType.getElementType();
+  Type resultElementType = resultType.getElementType();
+  if (!inputElementType.isF32() && !inputElementType.isF16() &&
+      !inputElementType.isBF16())
+    return rewriter.notifyMatchFailure(op, "expected f32, f16 or bf16 input");
+  // FP32 results require FP64 accumulation for CPU overflow/underflow recovery.
+  if (!resultElementType.isF16() && !resultElementType.isBF16())
+    return rewriter.notifyMatchFailure(op,
+                                       "only f16 and bf16 results supported");
+
+  if (isa<Torch::NoneType>(op.getDtype().getType())) {
+    if (inputElementType != resultElementType)
+      return rewriter.notifyMatchFailure(op, "expected input dtype for result");
+  } else {
+    int64_t dtype;
+    if (!matchPattern(op.getDtype(), m_TorchConstantInt(&dtype)) ||
+        dtype != static_cast<int64_t>(getScalarTypeForType(resultElementType)))
+      return rewriter.notifyMatchFailure(op, "expected constant result dtype");
+  }
+  int64_t dim;
+  if (!matchPattern(op.getDim(), m_TorchConstantInt(&dim)))
+    return rewriter.notifyMatchFailure(op, "dim must be constant");
+  int64_t rank = selfType.getRank();
+  int64_t dimRank = std::max<int64_t>(rank, 1);
+  dim = toPositiveDim(dim, dimRank);
+  if (!isValidDim(dim, dimRank))
+    return rewriter.notifyMatchFailure(op, "dim out of range");
+
+  // Bridge f16/bf16 conversions through f32 for TOSA runtime compatibility.
+  if (inputElementType != resultElementType && !inputElementType.isF32()) {
+    auto widened = tosa::tosaCastTensorToType(
+        rewriter, self, selfType.clone(rewriter.getF32Type()));
+    if (!widened)
+      return rewriter.notifyMatchFailure(op, "failed to widen input to f32");
+    self = *widened;
+  }
+  // The requested dtype applies before accumulation, including narrowing casts.
+  auto input = tosa::tosaCastTensorToType(rewriter, self, resultType);
+  if (!input)
+    return rewriter.notifyMatchFailure(op, "failed to cast input to dtype");
+  if (rank == 0 || selfType.getDimSize(dim) == 1) {
+    rewriter.replaceOp(op, *input);
+    return success();
+  }
+
+  // Keep low-precision prefixes in f32 until storing the final result. Use
+  // sequential products: reassociation changes overflow and zero behavior.
+  auto loc = op.getLoc();
+  auto accumulatorType = selfType.clone(rewriter.getF32Type());
+  auto accumulatorInput =
+      tosa::tosaCastTensorToType(rewriter, *input, accumulatorType);
+  if (!accumulatorInput)
+    return rewriter.notifyMatchFailure(op, "failed to cast input to f32");
+
+  SmallVector<int64_t> sliceShape(selfType.getShape());
+  sliceShape[dim] = 1;
+  auto sliceType = RankedTensorType::get(sliceShape, rewriter.getF32Type());
+  Value sliceSize = tosa::getTosaConstShape(rewriter, loc, sliceShape);
+  SmallVector<int64_t> start(rank, 0);
+  SmallVector<Value> prefixes;
+  Value running;
+  for (int64_t index = 0, size = selfType.getDimSize(dim); index < size;
+       ++index) {
+    start[dim] = index;
+    Value next = tosa::SliceOp::create(
+        rewriter, loc, sliceType, *accumulatorInput,
+        tosa::getTosaConstShape(rewriter, loc, start), sliceSize);
+    running = running ? tosa::createMulOpAndCast(rewriter, op, sliceType,
+                                                 running, next, /*shift=*/0)
+                            .getResult()
+                      : next;
+    prefixes.push_back(running);
+  }
+  Value concatenated =
+      tosa::ConcatOp::create(rewriter, loc, accumulatorType, prefixes, dim);
+  auto result = tosa::tosaCastTensorToType(rewriter, concatenated, resultType);
+  if (!result)
+    return rewriter.notifyMatchFailure(op, "failed to cast result to dtype");
+  rewriter.replaceOp(op, *result);
+  return success();
+}
+
 template <typename OpTy>
 class ConvertCastEquivalentOp : public TorchToTosaOpConversionPattern<OpTy> {
   using TorchToTosaOpConversionPattern<OpTy>::TorchToTosaOpConversionPattern;
@@ -14494,6 +14591,7 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   INSERT_ATENOP_PATTERN(AtenTanOp);
   INSERT_ATENOP_PATTERN(AtenUnfoldOp);
   INSERT_ATENOP_PATTERN(AtenCumsumOp);
+  INSERT_ATENOP_PATTERN(AtenCumprodOp);
   INSERT_ATENOP_PATTERN(AtenQuantizePerTensorOp);
 #undef INSERT_ATENOP_PATTERN
 

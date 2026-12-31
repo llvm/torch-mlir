@@ -6286,6 +6286,31 @@ def CumprodStaticNegativeDimModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(2, 7, 4))
 
 
+class CumprodStaticLowPrecisionModule(torch.nn.Module):
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3], torch.float32, True),
+            ([16], torch.float32, True),
+        ]
+    )
+    def forward(self, half_values, bfloat_values):
+        # Keep NumPy-compatible boundaries while computing in FP16/BF16.
+        half_result = torch.cumprod(half_values.to(torch.float16), dim=0)
+        bfloat_result = torch.cumprod(bfloat_values.to(torch.bfloat16), dim=-1)
+        return half_result.to(torch.float32), bfloat_result.to(torch.float32)
+
+
+@register_test_case(module_factory=lambda: CumprodStaticLowPrecisionModule())
+def CumprodStaticLowPrecisionModule_basic(module, tu: TestUtils):
+    # Retain the accumulator after FP16 output overflow and BF16 rounding.
+    module.forward(
+        torch.tensor([256.0, 256.0, 1.0 / 256.0], dtype=torch.float32),
+        torch.full((16,), 1.0 + 2**-7, dtype=torch.float32),
+    )
+
+
 class CumprodInputDtypeInt32Module(torch.nn.Module):
     def __init__(self):
         super().__init__()
