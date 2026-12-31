@@ -33,3 +33,20 @@ func.func @torch.aten.max.dim$basic(%arg0: tensor<3x2x3xf32>) -> tensor<3x2x1xf3
   %1 = torch_c.to_builtin_tensor %values : !torch.vtensor<[3,2,1],f32> -> tensor<3x2x1xf32>
   return %1 : tensor<3x2x1xf32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @empty_memory_format_xpu() -> tensor<8x8xi1>
+// CHECK: %[[EMPTY:.*]] = tensor.empty() : tensor<8x8xi1>
+// CHECK-NEXT: return %[[EMPTY]] : tensor<8x8xi1>
+func.func @empty_memory_format_xpu() -> !torch.vtensor<[8,8],i1> {
+  %size = torch.constant.int 8
+  %shape = torch.prim.ListConstruct %size, %size : (!torch.int, !torch.int) -> !torch.list<int>
+  %dtype = torch.constant.int 11
+  %layout = torch.constant.int 0
+  %device = torch.constant.device "xpu:0"
+  %pin_memory = torch.constant.bool false
+  %memory_format = torch.constant.none
+  %result = torch.aten.empty.memory_format %shape, %dtype, %layout, %device, %pin_memory, %memory_format : !torch.list<int>, !torch.int, !torch.int, !torch.Device, !torch.bool, !torch.none -> !torch.vtensor<[8,8],i1>
+  return %result : !torch.vtensor<[8,8],i1>
+}
