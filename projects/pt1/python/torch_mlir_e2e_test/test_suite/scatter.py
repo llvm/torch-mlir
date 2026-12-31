@@ -495,6 +495,26 @@ def IndexPut3DIntNonAccumulateModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class IndexAddInplaceStaticModule(torch.nn.Module):
+    @export
+    @annotate_args(
+        [
+            None,
+            ([5, 5], torch.float32, True),
+            ([5], torch.int64, True),
+            ([5, 5], torch.float32, True),
+        ]
+    )
+    def forward(self, input, index, source):
+        return input.index_add_(-1, index, source, alpha=2)
+
+
+@register_test_case(module_factory=lambda: IndexAddInplaceStaticModule())
+def IndexAddInplaceStaticModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(5, 5), torch.tensor([2, 0, 1, 3, 4]), tu.rand(5, 5))
+    module.forward(tu.rand(5, 5), torch.tensor([2, 0, 2, 0, 2]), tu.rand(5, 5))
+
+
 class IndexPut1DFloatAccumulateModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
