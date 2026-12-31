@@ -26,6 +26,7 @@ from .utils import (
 # compiler where each backend can "own" its set of legal ops.
 BACKEND_LEGAL_OPS = {
     OutputType.TOSA: [
+        "aten.empty_strided",
         "aten.flatten.using_ints",
         "aten.native_layer_norm",
         "aten.linear",

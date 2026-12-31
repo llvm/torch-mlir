@@ -3791,6 +3791,117 @@ func.func @torch.aten.empty.memory_format$basic() -> !torch.vtensor<[3,4],si64> 
 
 // -----
 
+// CHECK-LABEL: func.func @torch.aten.empty_strided$static_layouts()
+// CHECK: %[[SCALAR_ZERO:.*]] = tosa.const values(dense<0> : tensor<i32>) : () -> tensor<i32>
+// CHECK: %[[SCALAR_CAST:.*]] = tosa.cast %[[SCALAR_ZERO]] input_unsigned(false) : (tensor<i32>) -> tensor<f32>
+// CHECK: %[[SCALAR:.*]] = torch_c.from_builtin_tensor %[[SCALAR_CAST]] : tensor<f32> -> !torch.vtensor<[],f32>
+// CHECK: %[[GAPPED_ZERO:.*]] = tosa.const values(dense<0> : tensor<5xi32>) : () -> tensor<5xi32>
+// CHECK: %[[GAPPED_CAST:.*]] = tosa.cast %[[GAPPED_ZERO]] input_unsigned(false) : (tensor<5xi32>) -> tensor<5xf32>
+// CHECK: %[[GAPPED:.*]] = torch_c.from_builtin_tensor %[[GAPPED_CAST]] : tensor<5xf32> -> !torch.vtensor<[5],f32>
+// CHECK: %[[OVERLAP_ZERO:.*]] = tosa.const values(dense<0> : tensor<5x5xi32>) : () -> tensor<5x5xi32>
+// CHECK: %[[OVERLAP_CAST:.*]] = tosa.cast %[[OVERLAP_ZERO]] input_unsigned(false) : (tensor<5x5xi32>) -> tensor<5x5xf16>
+// CHECK: %[[OVERLAP:.*]] = torch_c.from_builtin_tensor %[[OVERLAP_CAST]] : tensor<5x5xf16> -> !torch.vtensor<[5,5],f16>
+// CHECK: %[[BROADCAST_ZERO:.*]] = tosa.const values(dense<0> : tensor<5x5x5xi32>) : () -> tensor<5x5x5xi32>
+// CHECK: %[[BROADCAST_CAST:.*]] = tosa.cast %[[BROADCAST_ZERO]] input_unsigned(false) : (tensor<5x5x5xi32>) -> tensor<5x5x5xbf16>
+// CHECK: %[[BROADCAST:.*]] = torch_c.from_builtin_tensor %[[BROADCAST_CAST]] : tensor<5x5x5xbf16> -> !torch.vtensor<[5,5,5],bf16>
+// CHECK: return %[[SCALAR]], %[[GAPPED]], %[[OVERLAP]], %[[BROADCAST]]
+func.func @torch.aten.empty_strided$static_layouts() -> (!torch.vtensor<[],f32>, !torch.vtensor<[5],f32>, !torch.vtensor<[5,5],f16>, !torch.vtensor<[5,5,5],bf16>) {
+  %none = torch.constant.none
+  %c0 = torch.constant.int 0
+  %c1 = torch.constant.int 1
+  %c2 = torch.constant.int 2
+  %c4 = torch.constant.int 4
+  %c5 = torch.constant.int 5
+  %empty = torch.prim.ListConstruct : () -> !torch.list<int>
+  %size1 = torch.prim.ListConstruct %c5 : (!torch.int) -> !torch.list<int>
+  %stride1 = torch.prim.ListConstruct %c4 : (!torch.int) -> !torch.list<int>
+  %size2 = torch.prim.ListConstruct %c5, %c5 : (!torch.int, !torch.int) -> !torch.list<int>
+  %stride2 = torch.prim.ListConstruct %c2, %c1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %size3 = torch.prim.ListConstruct %c5, %c5, %c5 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %stride3 = torch.prim.ListConstruct %c2, %c0, %c1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %scalar = torch.aten.empty_strided %empty, %empty, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[],f32>
+  %gapped = torch.aten.empty_strided %size1, %stride1, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[5],f32>
+  %overlap = torch.aten.empty_strided %size2, %stride2, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[5,5],f16>
+  %broadcast = torch.aten.empty_strided %size3, %stride3, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[5,5,5],bf16>
+  return %scalar, %gapped, %overlap, %broadcast : !torch.vtensor<[],f32>, !torch.vtensor<[5],f32>, !torch.vtensor<[5,5],f16>, !torch.vtensor<[5,5,5],bf16>
+}
+
+// -----
+
+func.func @torch.aten.empty_strided$rank_mismatch() -> !torch.vtensor<[5],f32> {
+  %c5 = torch.constant.int 5
+  %size = torch.prim.ListConstruct %c5 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct : () -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_strided' that was explicitly marked illegal}}
+  %out = torch.aten.empty_strided %size, %stride, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[5],f32>
+  return %out : !torch.vtensor<[5],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_strided$negative_stride() -> !torch.vtensor<[5],f32> {
+  %c5 = torch.constant.int 5
+  %negative = torch.constant.int -1
+  %size = torch.prim.ListConstruct %c5 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %negative : (!torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_strided' that was explicitly marked illegal}}
+  %out = torch.aten.empty_strided %size, %stride, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[5],f32>
+  return %out : !torch.vtensor<[5],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_strided$nonconstant_stride(%stride: !torch.list<int>) -> !torch.vtensor<[5],f32> {
+  %c5 = torch.constant.int 5
+  %size = torch.prim.ListConstruct %c5 : (!torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_strided' that was explicitly marked illegal}}
+  %out = torch.aten.empty_strided %size, %stride, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[5],f32>
+  return %out : !torch.vtensor<[5],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_strided$storage_span_overflow() -> !torch.vtensor<[5],f32> {
+  %c5 = torch.constant.int 5
+  %maximum = torch.constant.int 9223372036854775807
+  %size = torch.prim.ListConstruct %c5 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %maximum : (!torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_strided' that was explicitly marked illegal}}
+  %out = torch.aten.empty_strided %size, %stride, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[5],f32>
+  return %out : !torch.vtensor<[5],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_strided$shape_mismatch() -> !torch.vtensor<[5],f32> {
+  %c4 = torch.constant.int 4
+  %size = torch.prim.ListConstruct %c4 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %c4 : (!torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_strided' that was explicitly marked illegal}}
+  %out = torch.aten.empty_strided %size, %stride, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[5],f32>
+  return %out : !torch.vtensor<[5],f32>
+}
+
+// -----
+
+func.func @torch.aten.empty_strided$zero_volume() -> !torch.vtensor<[0],f32> {
+  %c0 = torch.constant.int 0
+  %c4 = torch.constant.int 4
+  %size = torch.prim.ListConstruct %c0 : (!torch.int) -> !torch.list<int>
+  %stride = torch.prim.ListConstruct %c4 : (!torch.int) -> !torch.list<int>
+  %none = torch.constant.none
+  // expected-error @below {{failed to legalize operation 'torch.aten.empty_strided' that was explicitly marked illegal}}
+  %out = torch.aten.empty_strided %size, %stride, %none, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.none, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[0],f32>
+  return %out : !torch.vtensor<[0],f32>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @torch.aten.scatter.src$basic(
 // CHECK-SAME:                                            %[[VAL_0:.*]]: !torch.vtensor<[10,8,6],f32>,
 // CHECK-SAME:                                            %[[VAL_1:.*]]: !torch.vtensor<[2,4,3],si64>,
