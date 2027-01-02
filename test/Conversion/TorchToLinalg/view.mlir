@@ -45,7 +45,11 @@ func.func @torch.aten.view$dynamictest(%arg0: !torch.vtensor<[?,?],f32>) -> !tor
 // CHECK-LABEL: func.func @torch.aten.view$dynamictest2(
 // CHECK-SAME:      %[[ARG:.*]]: !torch.vtensor<[?,6,?],f32>) -> !torch.vtensor<[?,2,3,?],f32>
 // CHECK:        %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,6,?],f32> -> tensor<?x6x?xf32>
-// CHECK:        %[[EXPAND:.*]] = tensor.reshape %[[BUILTIN_TENSOR]]
+// CHECK:        %[[C0:.*]] = arith.constant 0 : index
+// CHECK:        %[[DIM0:.*]] = tensor.dim %[[BUILTIN_TENSOR]], %[[C0]] : tensor<?x6x?xf32>
+// CHECK:        %[[C2:.*]] = arith.constant 2 : index
+// CHECK:        %[[DIM2:.*]] = tensor.dim %[[BUILTIN_TENSOR]], %[[C2]] : tensor<?x6x?xf32>
+// CHECK:        %[[EXPAND:.*]] = tensor.expand_shape %[[BUILTIN_TENSOR]] {{\[\[}}0], [1, 2], [3]] output_shape [%[[DIM0]], 2, 3, %[[DIM2]]] : tensor<?x6x?xf32> into tensor<?x2x3x?xf32>
 // CHECK:        %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[EXPAND]] : tensor<?x2x3x?xf32> -> !torch.vtensor<[?,2,3,?],f32>
 // CHECK:        return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,2,3,?],f32>
 
@@ -192,8 +196,15 @@ func.func @torch.aten.view$singleUnknownMatches0(%arg0: !torch.vtensor<[10,3,?,2
 // CHECK: func.func @torch.aten.view$combineConcepts(
 // CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[8,?,?,?,2,1,3],f32>) -> !torch.vtensor<[2,2,2,?,?,?,6],f32>
 // CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[8,?,?,?,2,1,3],f32> -> tensor<8x?x?x?x2x1x3xf32>
-// CHECK: %[[RESHAPE:.*]] = tensor.reshape %[[BUILTIN_TENSOR]]
-// CHECK: %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[RESHAPE]] : tensor<2x2x2x?x?x?x6xf32> -> !torch.vtensor<[2,2,2,?,?,?,6],f32>
+// CHECK:   %[[COLLAPSE:.*]] = tensor.collapse_shape %[[BUILTIN_TENSOR]] {{\[\[}}0], [1], [2], [3], [4, 5, 6]] : tensor<8x?x?x?x2x1x3xf32> into tensor<8x?x?x?x6xf32>
+// CHECK:   %[[C1:.*]] = arith.constant 1 : index
+// CHECK:   %[[DIM1:.*]] = tensor.dim %[[COLLAPSE]], %[[C1]] : tensor<8x?x?x?x6xf32>
+// CHECK:   %[[C2:.*]] = arith.constant 2 : index
+// CHECK:   %[[DIM2:.*]] = tensor.dim %[[COLLAPSE]], %[[C2]] : tensor<8x?x?x?x6xf32>
+// CHECK:   %[[C3:.*]] = arith.constant 3 : index
+// CHECK:   %[[DIM3:.*]] = tensor.dim %[[COLLAPSE]], %[[C3]] : tensor<8x?x?x?x6xf32>
+// CHECK:   %[[EXPAND:.*]] = tensor.expand_shape %[[COLLAPSE]] {{\[\[}}0, 1, 2], [3], [4], [5], [6]] output_shape [2, 2, 2, %[[DIM1]], %[[DIM2]], %[[DIM3]], 6] : tensor<8x?x?x?x6xf32> into tensor<2x2x2x?x?x?x6xf32>
+// CHECK: %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[EXPAND]] : tensor<2x2x2x?x?x?x6xf32> -> !torch.vtensor<[2,2,2,?,?,?,6],f32>
 // CHECK: return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[2,2,2,?,?,?,6],f32>
 
 func.func @torch.aten.view$combineConcepts(%arg0 : !torch.vtensor<[8,?,?,?,2,1,3], f32>) -> !torch.vtensor<[2,2,2,?,?,?,6], f32>
@@ -236,13 +247,14 @@ func.func @torch.aten.view$multiDynamicsInSourceOfCollapse (%arg0 : !torch.vtens
 // CHECK-LABEL: func.func @torch.aten.view$castingView
 // CHECK-SAME:   %[[ARG:.*]]: !torch.vtensor<[?,?,?],f32>) -> !torch.vtensor<[3,4,5],f32>
 
-// The current lowring only succeeds if the input (arg0) has shape [3,4,5],
-// determined at runtime. This is a bit limiting, and we'll probably want to
-// improve that in the future. For now we check that there are 2 runtime
-// asserts on the sizes of dimensions 0 and 1 (size of dimension 2 implied).
-
-// CHECK-COUNT-2:    cf.assert {{.*}} "mismatching contracting dimension
-// CHECK: return {{.*}} : !torch.vtensor<[3,4,5],f32>
+// Any input of 60 elements views as [3,4,5], so all dims form one group of
+// static size 60.
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,?,?],f32> -> tensor<?x?x?xf32>
+// CHECK:     %[[COLLAPSE:.*]] = tensor.collapse_shape %[[BUILTIN_TENSOR]] {{\[\[}}0, 1, 2]] : tensor<?x?x?xf32> into tensor<?xf32>
+// CHECK:     %[[CAST:.*]] = tensor.cast %[[COLLAPSE]] : tensor<?xf32> to tensor<60xf32>
+// CHECK:     %[[EXPAND:.*]] = tensor.expand_shape %[[CAST]] {{\[\[}}0, 1, 2]] output_shape [3, 4, 5] : tensor<60xf32> into tensor<3x4x5xf32>
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[EXPAND]] : tensor<3x4x5xf32> -> !torch.vtensor<[3,4,5],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[3,4,5],f32>
 
 func.func @torch.aten.view$castingView (%arg0 : !torch.vtensor<[?,?,?], f32>) -> !torch.vtensor<[3,4,5], f32>
   attributes {torch.assume_strict_symbolic_shapes}
@@ -307,4 +319,268 @@ func.func @gather_graph(%arg0: !torch.vtensor<[5,3],f32>, %arg1: !torch.vtensor<
   %8 = torch.aten.index_select %arg0, %int0, %7 : !torch.vtensor<[5,3],f32>, !torch.int, !torch.vtensor<[?],si64> -> !torch.vtensor<[?,3],f32>
   %9 = torch.aten.unflatten.int %8, %int0, %5 : !torch.vtensor<[?,3],f32>, !torch.int, !torch.list<int> -> !torch.vtensor<[?,?,3],f32>
   return %9 : !torch.vtensor<[?,?,3],f32>
+}
+
+// -----
+
+// The size of output dim 0 is unknown, so the trailing dims are grouped first
+// and the leading dims collapse into it.
+// CHECK-LABEL: func.func @torch.aten.view$collapseIntoUnknownSize(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,2,?,8],f32>) -> !torch.vtensor<[?,8],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,2,?,8],f32> -> tensor<?x2x?x8xf32>
+// CHECK:     %[[COLLAPSE:.*]] = tensor.collapse_shape %[[BUILTIN_TENSOR]] {{\[\[}}0, 1, 2], [3]] : tensor<?x2x?x8xf32> into tensor<?x8xf32>
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[COLLAPSE]] : tensor<?x8xf32> -> !torch.vtensor<[?,8],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,8],f32>
+
+func.func @torch.aten.view$collapseIntoUnknownSize(%arg0: !torch.vtensor<[?,2,?,8],f32>) -> !torch.vtensor<[?,8],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %int8 = torch.constant.int 8
+  %0 = torch.aten.size.int %arg0, %int0 : !torch.vtensor<[?,2,?,8],f32>, !torch.int -> !torch.int
+  %1 = torch.aten.mul.int %int2, %0 : !torch.int, !torch.int -> !torch.int
+  %2 = torch.aten.size.int %arg0, %int2 : !torch.vtensor<[?,2,?,8],f32>, !torch.int -> !torch.int
+  %3 = torch.aten.mul.int %2, %1 : !torch.int, !torch.int -> !torch.int
+  %4 = torch.prim.ListConstruct %3, %int8 : (!torch.int, !torch.int) -> !torch.list<int>
+  %5 = torch.aten.view %arg0, %4 : !torch.vtensor<[?,2,?,8],f32>, !torch.list<int> -> !torch.vtensor<[?,8],f32>
+  return %5 : !torch.vtensor<[?,8],f32>
+}
+
+// -----
+
+// Neither the leading nor the trailing dims need to hold as many elements on
+// both sides, e.g. for an input of shape [5,4,2], so all dims form one group.
+// CHECK-LABEL: func.func @torch.aten.view$expandIntoUnknownSize(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,4,?],f32>) -> !torch.vtensor<[?,4,5],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,4,?],f32> -> tensor<?x4x?xf32>
+// CHECK:     %[[COLLAPSE:.*]] = tensor.collapse_shape %[[BUILTIN_TENSOR]] {{\[\[}}0, 1, 2]] : tensor<?x4x?xf32> into tensor<?xf32>
+// CHECK:     %[[C0:.*]] = arith.constant 0 : index
+// CHECK:     %[[DIM:.*]] = tensor.dim %[[COLLAPSE]], %[[C0]] : tensor<?xf32>
+// CHECK:     %[[C20:.*]] = arith.constant 20 : index
+// CHECK:     %[[SIZE:.*]] = arith.divsi %[[DIM]], %[[C20]] : index
+// CHECK:     %[[EXPAND:.*]] = tensor.expand_shape %[[COLLAPSE]] {{\[\[}}0, 1, 2]] output_shape [%[[SIZE]], 4, 5] : tensor<?xf32> into tensor<?x4x5xf32>
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[EXPAND]] : tensor<?x4x5xf32> -> !torch.vtensor<[?,4,5],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,4,5],f32>
+
+func.func @torch.aten.view$expandIntoUnknownSize(%arg0: !torch.vtensor<[?,4,?],f32>) -> !torch.vtensor<[?,4,5],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int4 = torch.constant.int 4
+  %int5 = torch.constant.int 5
+  %int-1 = torch.constant.int -1
+  %0 = torch.prim.ListConstruct %int-1, %int4, %int5 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.view %arg0, %0 : !torch.vtensor<[?,4,?],f32>, !torch.list<int> -> !torch.vtensor<[?,4,5],f32>
+  return %1 : !torch.vtensor<[?,4,5],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.view$negativeSizeIntDim(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,?,?],f32>) -> !torch.vtensor<[?,?],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,?,?],f32> -> tensor<?x?x?xf32>
+// CHECK:     %[[COLLAPSE:.*]] = tensor.collapse_shape %[[BUILTIN_TENSOR]] {{\[\[}}0, 1], [2]] : tensor<?x?x?xf32> into tensor<?x?xf32>
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[COLLAPSE]] : tensor<?x?xf32> -> !torch.vtensor<[?,?],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,?],f32>
+
+func.func @torch.aten.view$negativeSizeIntDim(%arg0: !torch.vtensor<[?,?,?],f32>) -> !torch.vtensor<[?,?],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int-1 = torch.constant.int -1
+  %0 = torch.aten.size.int %arg0, %int-1 : !torch.vtensor<[?,?,?],f32>, !torch.int -> !torch.int
+  %1 = torch.prim.ListConstruct %int-1, %0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.view %arg0, %1 : !torch.vtensor<[?,?,?],f32>, !torch.list<int> -> !torch.vtensor<[?,?],f32>
+  return %2 : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// An out-of-range `aten.size.int` dim gives an unknown size.
+// CHECK-LABEL: func.func @torch.aten.view$outOfRangeSizeIntDim(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,4],f32>) -> !torch.vtensor<[?,2],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,4],f32> -> tensor<?x4xf32>
+// CHECK:     %[[COLLAPSE:.*]] = tensor.collapse_shape %[[BUILTIN_TENSOR]] {{\[\[}}0, 1]] : tensor<?x4xf32> into tensor<?xf32>
+// CHECK:     %[[C0:.*]] = arith.constant 0 : index
+// CHECK:     %[[DIM:.*]] = tensor.dim %[[COLLAPSE]], %[[C0]] : tensor<?xf32>
+// CHECK:     %[[C2:.*]] = arith.constant 2 : index
+// CHECK:     %[[SIZE:.*]] = arith.divsi %[[DIM]], %[[C2]] : index
+// CHECK:     %[[EXPAND:.*]] = tensor.expand_shape %[[COLLAPSE]] {{\[\[}}0, 1]] output_shape [%[[SIZE]], 2] : tensor<?xf32> into tensor<?x2xf32>
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[EXPAND]] : tensor<?x2xf32> -> !torch.vtensor<[?,2],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,2],f32>
+
+func.func @torch.aten.view$outOfRangeSizeIntDim(%arg0: !torch.vtensor<[?,4],f32>) -> !torch.vtensor<[?,2],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int2 = torch.constant.int 2
+  %0 = torch.aten.size.int %arg0, %int2 : !torch.vtensor<[?,4],f32>, !torch.int -> !torch.int
+  %1 = torch.prim.ListConstruct %0, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.view %arg0, %1 : !torch.vtensor<[?,4],f32>, !torch.list<int> -> !torch.vtensor<[?,2],f32>
+  return %2 : !torch.vtensor<[?,2],f32>
+}
+
+// -----
+
+// A negative size other than -1 is no static size.
+// CHECK-LABEL: func.func @torch.aten.view$negativeSize(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,4],f32>) -> !torch.vtensor<[?,2],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,4],f32> -> tensor<?x4xf32>
+// CHECK:     %[[COLLAPSE:.*]] = tensor.collapse_shape %[[BUILTIN_TENSOR]] {{\[\[}}0, 1]] : tensor<?x4xf32> into tensor<?xf32>
+// CHECK:     %[[C0:.*]] = arith.constant 0 : index
+// CHECK:     %[[DIM:.*]] = tensor.dim %[[COLLAPSE]], %[[C0]] : tensor<?xf32>
+// CHECK:     %[[C2:.*]] = arith.constant 2 : index
+// CHECK:     %[[SIZE:.*]] = arith.divsi %[[DIM]], %[[C2]] : index
+// CHECK:     %[[EXPAND:.*]] = tensor.expand_shape %[[COLLAPSE]] {{\[\[}}0, 1]] output_shape [%[[SIZE]], 2] : tensor<?xf32> into tensor<?x2xf32>
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[EXPAND]] : tensor<?x2xf32> -> !torch.vtensor<[?,2],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,2],f32>
+
+func.func @torch.aten.view$negativeSize(%arg0: !torch.vtensor<[?,4],f32>) -> !torch.vtensor<[?,2],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int-2 = torch.constant.int -2
+  %int2 = torch.constant.int 2
+  %0 = torch.prim.ListConstruct %int-2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.view %arg0, %0 : !torch.vtensor<[?,4],f32>, !torch.list<int> -> !torch.vtensor<[?,2],f32>
+  return %1 : !torch.vtensor<[?,2],f32>
+}
+
+// -----
+
+// Input dim 0 may hold no elements, which allows any size for output dim 1.
+// CHECK-LABEL: func.func @torch.aten.view$unknownSizeNextToDynamicDim(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,1,5],f32>, %{{.*}}: !torch.int) -> !torch.vtensor<[?,?],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,1,5],f32> -> tensor<?x1x5xf32>
+// CHECK:     %[[RESHAPE:.*]] = tensor.reshape %[[BUILTIN_TENSOR]]
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[RESHAPE]] : tensor<?x?xf32> -> !torch.vtensor<[?,?],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,?],f32>
+
+func.func @torch.aten.view$unknownSizeNextToDynamicDim(%arg0: !torch.vtensor<[?,1,5],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,?],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int0 = torch.constant.int 0
+  %0 = torch.aten.size.int %arg0, %int0 : !torch.vtensor<[?,1,5],f32>, !torch.int -> !torch.int
+  %1 = torch.prim.ListConstruct %0, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.view %arg0, %1 : !torch.vtensor<[?,1,5],f32>, !torch.list<int> -> !torch.vtensor<[?,?],f32>
+  return %2 : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// Output dim 0 has an unknown size and no group in front of it to join.
+// CHECK-LABEL: func.func @torch.aten.view$leadingUnknownSize(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,?],f32>, %{{.*}}: !torch.int) -> !torch.vtensor<[?,?,?],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,?],f32> -> tensor<?x?xf32>
+// CHECK:     %[[RESHAPE:.*]] = tensor.reshape %[[BUILTIN_TENSOR]]
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[RESHAPE]] : tensor<?x?x?xf32> -> !torch.vtensor<[?,?,?],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,?,?],f32>
+
+func.func @torch.aten.view$leadingUnknownSize(%arg0: !torch.vtensor<[?,?],f32>, %arg1: !torch.int) -> !torch.vtensor<[?,?,?],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.size.int %arg0, %int0 : !torch.vtensor<[?,?],f32>, !torch.int -> !torch.int
+  %1 = torch.aten.size.int %arg0, %int1 : !torch.vtensor<[?,?],f32>, !torch.int -> !torch.int
+  %2 = torch.prim.ListConstruct %arg1, %0, %1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.view %arg0, %2 : !torch.vtensor<[?,?],f32>, !torch.list<int> -> !torch.vtensor<[?,?,?],f32>
+  return %3 : !torch.vtensor<[?,?,?],f32>
+}
+
+// -----
+
+// Input dim 0 may hold no elements, which allows any size for input dim 2.
+// CHECK-LABEL: func.func @torch.aten.view$trailingDynamicDim(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?,4,?],f32>) -> !torch.vtensor<[?,4],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?,4,?],f32> -> tensor<?x4x?xf32>
+// CHECK:     %[[RESHAPE:.*]] = tensor.reshape %[[BUILTIN_TENSOR]]
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[RESHAPE]] : tensor<?x4xf32> -> !torch.vtensor<[?,4],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[?,4],f32>
+
+func.func @torch.aten.view$trailingDynamicDim(%arg0: !torch.vtensor<[?,4,?],f32>) -> !torch.vtensor<[?,4],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int0 = torch.constant.int 0
+  %int4 = torch.constant.int 4
+  %0 = torch.aten.size.int %arg0, %int0 : !torch.vtensor<[?,4,?],f32>, !torch.int -> !torch.int
+  %1 = torch.prim.ListConstruct %0, %int4 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.view %arg0, %1 : !torch.vtensor<[?,4,?],f32>, !torch.list<int> -> !torch.vtensor<[?,4],f32>
+  return %2 : !torch.vtensor<[?,4],f32>
+}
+
+// -----
+
+// The number of elements does not fit in 32 bits.
+// CHECK-LABEL: func.func @torch.aten.view$expandLargeStaticSize(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[?],f32>) -> !torch.vtensor<[65536,65536],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[?],f32> -> tensor<?xf32>
+// CHECK:     %[[CAST:.*]] = tensor.cast %[[BUILTIN_TENSOR]] : tensor<?xf32> to tensor<4294967296xf32>
+// CHECK:     %[[EXPAND:.*]] = tensor.expand_shape %[[CAST]] {{\[\[}}0, 1]] output_shape [65536, 65536] : tensor<4294967296xf32> into tensor<65536x65536xf32>
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[EXPAND]] : tensor<65536x65536xf32> -> !torch.vtensor<[65536,65536],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[65536,65536],f32>
+
+func.func @torch.aten.view$expandLargeStaticSize(%arg0: !torch.vtensor<[?],f32>) -> !torch.vtensor<[65536,65536],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int65536 = torch.constant.int 65536
+  %0 = torch.prim.ListConstruct %int65536, %int65536 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.view %arg0, %0 : !torch.vtensor<[?],f32>, !torch.list<int> -> !torch.vtensor<[65536,65536],f32>
+  return %1 : !torch.vtensor<[65536,65536],f32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @torch.aten.view$zeroSizeWithDynamicDim(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[0,?],f32>) -> !torch.vtensor<[0],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[0,?],f32> -> tensor<0x?xf32>
+// CHECK:     %[[RESHAPE:.*]] = tensor.reshape %[[BUILTIN_TENSOR]]
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[RESHAPE]] : tensor<0xf32> -> !torch.vtensor<[0],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[0],f32>
+
+func.func @torch.aten.view$zeroSizeWithDynamicDim(%arg0: !torch.vtensor<[0,?],f32>) -> !torch.vtensor<[0],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int0 = torch.constant.int 0
+  %0 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %1 = torch.aten.view %arg0, %0 : !torch.vtensor<[0,?],f32>, !torch.list<int> -> !torch.vtensor<[0],f32>
+  return %1 : !torch.vtensor<[0],f32>
+}
+
+// -----
+
+// The tensor holds no elements, so output dim 1 need not have the size of
+// input dim 1.
+// CHECK-LABEL: func.func @torch.aten.view$zeroSizeWithUnknownSize(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[0,?],f32>, %{{.*}}: !torch.int) -> !torch.vtensor<[0,?],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[0,?],f32> -> tensor<0x?xf32>
+// CHECK:     %[[RESHAPE:.*]] = tensor.reshape %[[BUILTIN_TENSOR]]
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[RESHAPE]] : tensor<0x?xf32> -> !torch.vtensor<[0,?],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[0,?],f32>
+
+func.func @torch.aten.view$zeroSizeWithUnknownSize(%arg0: !torch.vtensor<[0,?],f32>, %arg1: !torch.int) -> !torch.vtensor<[0,?],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int0 = torch.constant.int 0
+  %0 = torch.prim.ListConstruct %int0, %arg1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.view %arg0, %0 : !torch.vtensor<[0,?],f32>, !torch.list<int> -> !torch.vtensor<[0,?],f32>
+  return %1 : !torch.vtensor<[0,?],f32>
+}
+
+// -----
+
+// The tensor holds no elements, so the trailing dims need not hold as many on
+// both sides.
+// CHECK-LABEL: func.func @torch.aten.view$zeroSizeStatic(
+// CHECK-SAME:    %[[ARG:.*]]: !torch.vtensor<[0,2,3],f32>) -> !torch.vtensor<[0,7],f32>
+// CHECK:     %[[BUILTIN_TENSOR:.*]] = torch_c.to_builtin_tensor %[[ARG]] : !torch.vtensor<[0,2,3],f32> -> tensor<0x2x3xf32>
+// CHECK:     %[[RESHAPE:.*]] = tensor.reshape %[[BUILTIN_TENSOR]]
+// CHECK:     %[[BUILTIN_TENSOR_CAST:.*]] = torch_c.from_builtin_tensor %[[RESHAPE]] : tensor<0x7xf32> -> !torch.vtensor<[0,7],f32>
+// CHECK:     return %[[BUILTIN_TENSOR_CAST]] : !torch.vtensor<[0,7],f32>
+
+func.func @torch.aten.view$zeroSizeStatic(%arg0: !torch.vtensor<[0,2,3],f32>) -> !torch.vtensor<[0,7],f32>
+  attributes {torch.assume_strict_symbolic_shapes}
+{
+  %int0 = torch.constant.int 0
+  %int7 = torch.constant.int 7
+  %0 = torch.prim.ListConstruct %int0, %int7 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.aten.view %arg0, %0 : !torch.vtensor<[0,2,3],f32>, !torch.list<int> -> !torch.vtensor<[0,7],f32>
+  return %1 : !torch.vtensor<[0,7],f32>
 }
