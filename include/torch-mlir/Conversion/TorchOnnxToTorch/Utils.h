@@ -242,6 +242,26 @@ createDequantizePerChannelTensor(ConversionPatternRewriter &rewriter,
                                  Value zeroPoints, int64_t axis, Value &output,
                                  FloatType outFloatTy = nullptr);
 
+/// Reshapes the quantization parameter `param`, whose `size` values lie along
+/// one dim, to the rank-1 shape that `dequantize_per_channel` takes. Returns
+/// `param` itself if it already has rank 1.
+Value reshapeQuantParamToRank1(ConversionPatternRewriter &rewriter,
+                               Location loc, Value param, int64_t size);
+
+/// This utility dequantizes the integer tensor `input` with scale 1 to element
+/// type `outFloatTy`. `input` must have sizes and an integer dtype that
+/// isSupportedQuantizeDequantizeLinearDtype accepts.
+/// - Without `axis`, it emits `quantized_decomposed.dequantize_per_tensor`.
+///   `zeroPoint` holds one value, or is null for 0.
+/// - With `axis`, it emits `quantized_decomposed.dequantize_per_channel`.
+///   `zeroPoint` must be set and hold one value per index of the static dim
+///   `axis` of `input`. Its other dims, if any, have size 1.
+Value createUnitScaleDequantizeTensor(ConversionPatternRewriter &rewriter,
+                                      Location loc, Value input,
+                                      Value zeroPoint,
+                                      std::optional<int64_t> axis,
+                                      FloatType outFloatTy);
+
 /// This utility dequantizes an integer tensor `input` (rank >= 2) whose
 /// quantization parameters vary along the batch dims (all dims before
 /// rank-2) and along dim rank-2, which must have a static size. `scale` and
@@ -259,6 +279,32 @@ createDequantizePerChannelTensor(ConversionPatternRewriter &rewriter,
 LogicalResult createDequantizePerTokenTensor(
     ConversionPatternRewriter &rewriter, Location loc, Value input, Value scale,
     Value zeroPoint, Value &output, FloatType outFloatTy = nullptr);
+
+/// How a quantization parameter of a matmul operand varies.
+enum class MatMulQuantKind { PerTensor, PerAxis, Batched };
+
+/// The layout of a quantization parameter of a matmul operand. `axis` is the
+/// operand dim the parameter varies along, and `axisSize` its static size.
+/// Both are unused for per-tensor parameters. Batched parameters also vary
+/// along batch dims.
+struct MatMulQuantInfo {
+  MatMulQuantKind kind;
+  int64_t axis;
+  int64_t axisSize;
+};
+
+/// Classifies the quantization parameter of shape `paramShape` of the matmul
+/// operand of shape `operandShape`, as QLinearMatMul and MatMulInteger define
+/// it. A parameter whose dims are all 1 is per tensor. Any other parameter of
+/// `a` (`isA`) varies along the rows (rank-2) and of `b` along the columns
+/// (rank-1). A 1-D parameter holds one value per row or column. For `a` this
+/// follows the spec, while numpy broadcasting would align it with K. Other
+/// parameters align with the trailing dims of the operand and may also vary
+/// along batch dims. A parameter that is not per tensor fails for operands of
+/// rank below 2, for dynamic rows or columns and for any other layout.
+FailureOr<MatMulQuantInfo>
+classifyMatMulQuantParam(ArrayRef<int64_t> operandShape,
+                         ArrayRef<int64_t> paramShape, bool isA);
 
 } // namespace mlir::torch::onnx_c
 
